@@ -32,6 +32,7 @@ export class PostgresConfigurationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'PostgresConfigurationError';
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
@@ -158,7 +159,7 @@ function resolvePostgresTlsConfig(
   const isProd = (config?.nodeEnv ?? env.NODE_ENV) === 'production';
   const urlSslModes = getQueryParamsCaseInsensitive(parsedUrl, 'sslmode').map((v) => v.toLowerCase());
   const envSslMode = (env.PGSSLMODE ?? '').trim().toLowerCase();
-  const effectiveSslModes = urlSslModes.length > 0 ? urlSslModes : envSslMode ? [envSslMode] : [];
+  const effectiveSslModes = envSslMode ? [...urlSslModes, envSslMode] : urlSslModes;
   const urlSslValues = getQueryParamsCaseInsensitive(parsedUrl, 'ssl').map((v) => v.toLowerCase());
   const urlLibpqCompatValues = getQueryParamsCaseInsensitive(parsedUrl, 'uselibpqcompat').map((v) =>
     v.toLowerCase()
@@ -167,6 +168,11 @@ function resolvePostgresTlsConfig(
   const ca = resolveTrustedCaPem(parsedUrl, config, env);
 
   if (isProd) {
+    if (envSslMode && INSECURE_PROD_SSL_MODES.has(envSslMode)) {
+      throw new PostgresConfigurationError(
+        `Production PostgreSQL connections must enforce TLS certificate verification; insecure PGSSLMODE (${envSslMode}) is not permitted.`
+      );
+    }
     if (effectiveSslModes.some((mode) => INSECURE_PROD_SSL_MODES.has(mode))) {
       throw new PostgresConfigurationError(
         'Production PostgreSQL connections must enforce TLS certificate verification; insecure sslmode is not permitted.'

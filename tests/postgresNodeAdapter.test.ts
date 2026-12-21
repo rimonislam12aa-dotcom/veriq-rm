@@ -118,6 +118,15 @@ describe('PostgresNodeAdapter Unit Tests', () => {
           }),
         PostgresConfigurationError
       );
+      assert.throws(
+        () =>
+          new PostgresNodeAdapter({
+            connectionString: prodDsn,
+            nodeEnv: 'production',
+            env: { NODE_ENV: 'production', PGSSLMODE: mode },
+          }),
+        PostgresConfigurationError
+      );
     }
 
     assert.throws(
