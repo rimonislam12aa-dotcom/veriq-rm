@@ -1,0 +1,185 @@
+# VERIQ Hybrid Database Backup & Recovery Strategy
+
+This document defines the operational backup, integrity verification, role separation, and recovery procedures for VERIQ's hybrid database architecture:
+
+- **Target Hosted Database:** **PostgreSQL 18.7 on Neon** (with a separate disposable `migration-test` staging branch before any production change).
+- **CI Verification Environment:** Isolated ephemeral `postgres:18.7-alpine` container (`.github/workflows/pg16-verify.yml` / `scripts/verify-pg16.sh`).
+- **Local Development / Preview:** SQLite (`data/veriq_crawler_temp.sqlite3`). *(Note: the optional local `docker-compose.yml` profile still pins `postgres:16-alpine`; it is not the Neon PostgreSQL 18.7 target.)*
+
+> **Verification Status Notice:** No backup, restore, branch rollback, or migration test has been executed against live Neon PostgreSQL 18.7 or Render from this documentation update. All hosted backup and recovery procedures below remain **`PENDING`** staging validation on an isolated Neon branch (such as `migration-test`).
+
+---
+
+## 1. Role Separation & Repository Permission Matrix
+
+VERIQ enforces strict separation between runtime application roles, migration administration roles, and backup/recovery roles. All privileges below reflect `db/roles/002_provision_roles.sql`, `db/roles/003_phase2_admin_roles.sql`, `db/roles/provision_all_roles.sql`, and `db/migrations/001`–`005`.
+
+### A. Runtime Application Roles (Cannot Run Full `pg_dump` or Migrations)
+
+All three runtime roles are created with `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION` and have **no** access to `public.schema_migrations` or DDL privileges.
+
+| Role | Default Mode | Allowed Privileges (`public` schema) | Explicitly Denied | Suitable for Full `pg_dump`? |
+| :--- | :--- | :--- | :--- | :--- |
+| `veriq_api_ro` | `default_transaction_read_only = on` | `SELECT` on `documents`, `crawl_domains` | `crawl_urls`, `crawl_runs`, `crawl_jobs`, `crawler_workers`, `revoked_tokens`, `audit_logs`, `schema_migrations`, all sequences, all writes | **NO** — lacks `SELECT` on 7 of 9 tables |
+| `veriq_crawler_rw` | Read/write (bounded) | `SELECT, INSERT, UPDATE` on `crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawler_workers`; `SELECT, UPDATE` on `crawl_jobs`; append-only `INSERT` on `audit_logs`; `USAGE, SELECT` on `crawl_domains_id_seq`, `crawl_urls_id_seq` | `SELECT`/`UPDATE`/`DELETE` on `audit_logs`; all access to `revoked_tokens` and `schema_migrations`; `DELETE` on `documents` | **NO** — lacks `SELECT` on `audit_logs`, `revoked_tokens`, `schema_migrations` |
+| `veriq_api_admin` | Read/write (admin API) | `SELECT, INSERT, UPDATE` on `crawl_jobs`, `crawl_domains`; `SELECT, INSERT, DELETE` on `revoked_tokens`; `SELECT, INSERT` on `audit_logs`; `SELECT` on `crawl_runs`, `documents`, `crawler_workers`; `USAGE, SELECT` on `crawl_domains_id_seq` | `crawl_urls`, `schema_migrations`, `DELETE` on `documents` or `audit_logs`, DDL | **NO** — lacks `SELECT` on `crawl_urls` and `schema_migrations` |
+
+> **Important Correction:** Never use `veriq_api_ro` (or any other runtime application role) to perform a complete `pg_dump` backup. Doing so fails with permission errors or omits critical operational, audit, and migration-tracking tables.
+
+### B. Migration Administration Role
+
+- **Purpose:** Applying forward-only schema migrations (`db/migrations/001`–`005`) and provisioning roles (`db/roles/provision_all_roles.sql`).
+- **Required capabilities:** Database owner role (e.g., Neon's default owner role) or dedicated admin role capable of:
+  - Creating required extensions (`pgcrypto`, `pg_trgm`).
+  - Executing DDL (`CREATE`/`ALTER` tables, indexes, triggers, constraints) and writing to `public.schema_migrations`.
+  - Creating/altering roles (`CREATEROLE`) and granting/revoking privileges in `public`.
+- **Execution requirement for role scripts (`psql` only):**
+  - `db/roles/002_provision_roles.sql`, `db/roles/003_phase2_admin_roles.sql`, and `db/roles/provision_all_roles.sql` rely on **`psql`-specific meta-commands** (`\set`, `\if`, `\getenv`, `\gexec`, `\ir`).
+  - They **must** be executed via the `psql` CLI against Neon's **direct (non-pooler) endpoint** using TLS verification (`sslmode=verify-full`) and pre-hashed `SCRAM-SHA-256` verifiers exported in the shell environment (`VERIQ_CRAWLER_PG_VERIFIER`, `VERIQ_API_RO_PG_VERIFIER`, `VERIQ_API_ADMIN_PG_VERIFIER`, generated with `npx tsx scripts/hash-pg-scram.ts`).
+  - Do **not** paste `db/roles/*.sql` verbatim into the Neon web SQL Editor.
+
+### C. Backup & Recovery Roles
+
+- **Dedicated Logical Backup Role (recommended for automated `pg_dump`) — or Database Owner Role:**
+  - Must have `CONNECT` on the target database, `USAGE` on schema `public`, `SELECT` on **all 9 tables** (`crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawl_jobs`, `revoked_tokens`, `audit_logs`, `crawler_workers`, `schema_migrations`), and `USAGE, SELECT` on sequences (`crawl_domains_id_seq`, `crawl_urls_id_seq`).
+  - A dedicated backup-only role should **not** hold `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or DDL privileges. *(Note: no SQL script in `db/roles/` currently creates a dedicated backup-only role; until one is designed and approved, logical backups require the database owner role.)*
+- **Restore Role (`pg_restore`):**
+  - Requires the database owner or migration administration role capable of creating extensions (`pgcrypto`, `pg_trgm`), schema objects, triggers, indexes, constraints, and loading table data into an empty target database or branch.
+  - After restoring data/schema into a new database or cluster, re-run `db/roles/provision_all_roles.sql` via `psql` on the direct endpoint (if roles/verifiers are not already provisioned at the cluster level) so runtime least-privilege boundaries remain intact.
+
+---
+
+## 2. Neon PostgreSQL 18.7 Backup & Recovery Strategy
+
+### A. Endpoint & Client Version Requirements
+
+- Always run `pg_dump`, `pg_restore`, migrations, and `db/roles/*.sql` against the **direct (non-pooler)** Neon connection string with TLS certificate and hostname verification (`sslmode=verify-full`). Do **not** use the PgBouncer/pooled endpoint for DDL, advisory-locked migrations, role scripts, or logical dumps.
+- Use **PostgreSQL 18 client utilities** (`psql`, `pg_dump`, `pg_restore` major version 18) matching the PostgreSQL 18.7 server version. Verify versions before running:
+  ```bash
+  psql --version
+  pg_dump --version
+  pg_restore --version
+  ```
+
+### B. Logical Backups (`pg_dump` Custom Format)
+
+Perform compressed custom-format (`-Fc`) logical backups using an owner or dedicated read-all backup role supplied solely via environment variable (never hardcoded or printed):
+
+```bash
+# BACKUP_DATABASE_URL must point to the DIRECT (non-pooler) Neon endpoint
+# with sslmode=verify-full and a role with SELECT on all 9 tables + sequences.
+pg_dump \
+  --format=custom \
+  --compress=9 \
+  --no-owner \
+  --no-acl \
+  --file="/backups/veriq_pg18_$(date -u +%Y%m%d_%H%M%S).dump" \
+  "$BACKUP_DATABASE_URL"
+```
+
+- `--no-owner --no-acl` keeps dumps portable across Neon branches/databases where owner names differ, while explicit least-privilege roles and grants are re-applied via `db/roles/provision_all_roles.sql`.
+- Custom format (`-Fc`) preserves schema DDL, constraints, indexes, generated full-text search vectors (`search_vector_en`, `search_vector_simple`), and data.
+- Store dump files outside the repository (`.gitignore` excludes `*.dump` and `backups/`) with encryption at rest (e.g., AES-256).
+
+### C. Neon Branching & Point-In-Time Recovery (PITR)
+
+- **Copy-on-write branching:** Before any staging or production migration, create an isolated Neon branch from the current source branch. This provides a fast pre-migration rollback snapshot and a safe `migration-test` environment without touching production data.
+- **Neon PITR / History Retention:** Neon provides WAL-backed point-in-time restore within the branch's configured history retention window.
+- **Recovery limitations (do not assume unlimited retention):**
+  - Exact PITR retention duration, branch count limits, and storage quotas depend on the active Neon project plan and settings — **confirm actual retention values directly in the Neon Console** before relying on PITR as your sole rollback mechanism (`PENDING`).
+  - Neon branches share the same Neon platform/project control plane; **off-platform logical backups (`pg_dump -Fc`) are still required** to guard against accidental project deletion, branch cleanup, or account-level issues.
+  - Because VERIQ migrations `001`–`005` are **forward-only** (no `down` SQL scripts exist), committed schema changes cannot be undone by a reverse migration script — recovery requires restoring from a pre-migration Neon branch, PITR timestamp, or verified `pg_dump` archive.
+  - Role definitions (`pg_roles`) and `SCRAM-SHA-256` verifiers are cluster/branch-level metadata outside `--no-owner --no-acl` dumps; keep the `db/roles/provision_all_roles.sql` execution procedure and verifier generation workflow documented separately from the dump file.
+
+---
+
+## 3. Pre-Migration Backup & Post-Migration Recovery Checkpoints
+
+Follow these mandatory checkpoints before and after any schema migration on staging (`migration-test`) or production:
+
+### Checkpoint 1 — Pre-Migration Baseline & Backup
+1. Run the read-only diagnostic (`scripts/phase0-db-diagnostic.ts`) against the target branch and record the current PostgreSQL version, extensions (`pgcrypto`, `pg_trgm`), existing tables, and applied `public.schema_migrations` versions.
+2. Create a labeled **pre-migration Neon branch snapshot** (e.g., `pre-mig-<YYYYMMDD-UTC>`).
+3. Capture a full logical backup (`pg_dump -Fc`) via the **direct** endpoint using the owner or dedicated read-all backup role, and immediately inspect its archive Table of Contents (see Section 4A).
+4. Record pre-migration row counts for all 9 tables in `public` (`crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawl_jobs`, `revoked_tokens`, `audit_logs`, `crawler_workers`, `schema_migrations`).
+5. Confirm that `db/migrations/` changes are being applied in strict order (`001` → `002` → `003` → `004` → `005`). *(Note: migrations `003`–`005` take table-level locks without built-in `lock_timeout`/`statement_timeout` — run on isolated staging first and evaluate lock duration before any busy production window.)*
+
+### Checkpoint 2 — Post-Migration Verification & Recovery Hold
+1. Confirm `public.schema_migrations` lists the expected versions (`001,002,003,004,005`) with no unexpected errors.
+2. Verify all 9 tables, generated FTS columns (`search_vector_en`, `search_vector_simple`), GIN/unique indexes, and `public.veriq_set_updated_at()` (`SECURITY INVOKER`, fixed `search_path`).
+3. Re-run `db/roles/provision_all_roles.sql` via `psql` on the direct endpoint (if roles/grants were initialized or refreshed) and confirm runtime least-privilege boundaries:
+   - `veriq_api_ro` has `default_transaction_read_only = on` and can read only `documents` and `crawl_domains`.
+   - `veriq_crawler_rw` has append-only `INSERT` on `audit_logs` and no access to `revoked_tokens` or `schema_migrations`.
+   - `veriq_api_admin` has no access to `crawl_urls` or `schema_migrations`.
+4. Confirm row counts on existing tables match pre-migration counts (zero unintended data loss).
+5. Capture a fresh **post-migration `pg_dump -Fc`** archive and retain the pre-migration Neon branch snapshot and backup dump until staging/production soak checks (`/api/health`, search retrieval, TLS `verify-full`) pass cleanly.
+
+---
+
+## 4. Backup Integrity & Restore Verification Procedures
+
+### A. Archive Table-of-Contents (TOC) Validation
+
+Immediately after creating any `.dump` file, verify it is readable and contains all core VERIQ objects:
+
+```bash
+pg_restore --list "/backups/veriq_pg18_latest.dump" > /tmp/veriq_dump_toc.txt
+```
+
+Confirm the TOC includes all **9 tables** and core database objects:
+- `TABLE public crawl_domains`
+- `TABLE public crawl_urls`
+- `TABLE public documents`
+- `TABLE public crawl_runs`
+- `TABLE public crawl_jobs`
+- `TABLE public revoked_tokens`
+- `TABLE public audit_logs`
+- `TABLE public crawler_workers`
+- `TABLE public schema_migrations`
+- Indexes including `idx_documents_search_en`, `idx_documents_search_simple`, `idx_crawl_jobs_single_active`, `idx_crawl_urls_frontier_eligible`
+- Function `veriq_set_updated_at`
+
+### B. Isolated Restore Drill (Never Test Restore Over Production)
+
+1. Provision an empty, disposable target database or Neon test branch (using the direct endpoint and owner/migration role).
+2. Restore with strict error handling:
+   ```bash
+   pg_restore \
+     --exit-on-error \
+     --no-owner \
+     --no-acl \
+     --dbname="$RESTORE_TARGET_DATABASE_URL" \
+     "/backups/veriq_pg18_latest.dump"
+   ```
+3. Verify `public.schema_migrations` matches the source versions (`001`–`005` once all five are applied).
+4. Compare row counts on all 9 tables between source and restored database (`COUNT(*)` exact match for static snapshots).
+5. Verify required extensions (`pgcrypto`, `pg_trgm`) and `veriq_set_updated_at()` security attributes (`prosecdef = false`, `search_path=pg_catalog, public`).
+6. Re-apply least-privilege roles via `psql` (`db/roles/provision_all_roles.sql`) on the direct endpoint and validate negative permission denials for `veriq_api_ro`, `veriq_crawler_rw`, and `veriq_api_admin`.
+7. Validate read-only connectivity over verified TLS (`sslmode=verify-full` + `pg_catalog.pg_stat_ssl`), `SELECT 1 AS health;`, and application `/api/health` against the restored staging instance.
+8. Destroy or clean up temporary test artifacts (`/tmp/veriq_dump_toc.txt` and disposable restore DB/branch) once evidence is recorded.
+
+*(Note: Automated backup/restore TOC and disposable restore testing exist in `scripts/verify-pg16.sh` Step 9 for the isolated CI `postgres:18.7-alpine` container; hosted Neon backup/restore drills remain **`PENDING`**.)*
+
+---
+
+## 5. SQLite Backup & Recovery Strategy (Local Development / Preview)
+
+### A. Backup Approach
+- Use SQLite's online backup API (`.backup`) rather than naive file copies while WAL writes are active:
+  ```bash
+  sqlite3 data/veriq_crawler_temp.sqlite3 ".backup 'data/backups/veriq_sqlite_backup_$(date -u +%Y%m%d_%H%M%S).db'"
+  ```
+
+### B. Recovery Procedure
+1. Stop the application server and any local crawler workers.
+2. Replace `data/veriq_crawler_temp.sqlite3` with the verified backup snapshot (remove stale `-wal`/`-shm` sidecars only after the server is stopped and before restarting).
+3. Restart the application and verify integrity (`PRAGMA integrity_check;`).
+
+---
+
+## 6. Security & Credential Protection
+
+- **Environment variables only:** Pass `BACKUP_DATABASE_URL`, `RESTORE_TARGET_DATABASE_URL`, and SCRAM verifier variables (`VERIQ_CRAWLER_PG_VERIFIER`, `VERIQ_API_RO_PG_VERIFIER`, `VERIQ_API_ADMIN_PG_VERIFIER`) through secure runtime environment variables or secret managers. Never hardcode connection strings, hostnames, passwords, or tokens in scripts, docs, or version control.
+- **No secret logging:** Mask credentials in CI logs, avoid `set -x` during DB operations, and avoid passing plaintext passwords via CLI flags or SQL literals.
+- **Encryption & access control:** Encrypt all backup archives at rest (AES-256), restrict access to authorized operators, and enforce TLS (`sslmode=verify-full`) for all Neon network transfers.
+- **No unintended production exposure:** Never connect CI workflows or disposable restore tests to the production Neon branch.

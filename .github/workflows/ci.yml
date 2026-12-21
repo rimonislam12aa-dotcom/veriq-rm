@@ -1,0 +1,78 @@
+name: VERIQ CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Validate PostgreSQL verification shell script syntax
+        run: bash -n scripts/verify-pg16.sh
+
+      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (11 files)
+        run: |
+          npx tsx --test \
+            tests/searchQuality.test.ts \
+            tests/phase2bSecurity.test.ts \
+            tests/dbSchemaStatic.test.ts \
+            tests/crawlerPhase2Api.test.ts \
+            tests/phase0DbDiagnostic.test.ts \
+            tests/redaction.test.ts \
+            tests/postgresNodeAdapter.test.ts \
+            tests/corpusIntegration.test.ts \
+            tests/crossServiceCompatibility.test.ts \
+            tests/evidenceIntelligence.test.ts \
+            tests/healthEndpoint.test.ts
+
+      - name: Run offline Python crawler, worker, metadata, robots & adapter tests (5 files)
+        run: |
+          python3 -m unittest \
+            tests/crawler_phase1_test.py \
+            tests/frontier_worker_test.py \
+            tests/postgres_adapter_test.py \
+            tests/extraction_metadata_test.py \
+            tests/robots_compliance_test.py -v
+
+      - name: Verify root production build
+        run: npm run build
+
+      - name: Run automated release-readiness & bundle hygiene check
+        run: npm run release:check -- --require-dist
+
+      - name: Verify subpath production build
+        env:
+          VITE_BASE_PATH: /veriq/
+        run: npm run build

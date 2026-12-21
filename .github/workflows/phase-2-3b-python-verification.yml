@@ -1,0 +1,108 @@
+name: VERIQ Phase 2.3B Python 3.14.2 Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase-2-3b-python314-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-python-3142:
+    name: Verify Phase 2.3B on Python 3.14.2
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.14.2
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.2'
+
+      - name: Confirm exact Python 3.14.2 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python -c "import sys; print(sys.executable); assert sys.version_info[:3] == (3, 14, 2), f'Expected Python 3.14.2, got {sys.version}'"
+
+      - name: Verify Phase 2.3B file SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c - <<'EOF'
+          c6c3efc0896687c1701ac06174c1ed61ba4893efccfc170a173d49b1932e0142  crawler/extractor.py
+          8d4ca38d807968c7b8b03ff289627894df9fcdf200925dc2bba6e54fca98cbf1  tests/extraction_metadata_test.py
+          EOF
+
+      - name: Run targeted extraction metadata tests
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          VERIQ_PG16_LIVE_TESTS: '0'
+        run: |
+          set -euo pipefail
+          OUT="$(mktemp)"
+          trap 'rm -f "$OUT"' EXIT
+
+          set +e
+          python -m unittest tests.extraction_metadata_test -q 2>&1 | tee "$OUT"
+          TEST_RC=${PIPESTATUS[0]}
+          set -e
+
+          python - "$OUT" "$TEST_RC" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace')
+          rc = int(sys.argv[2])
+          ran_m = re.search(r'Ran (\d+) tests?', text)
+          skip_m = re.search(r'skipped=(\d+)', text)
+          ran = int(ran_m.group(1)) if ran_m else 0
+          skipped = int(skip_m.group(1)) if skip_m else 0
+          passed = max(0, ran - skipped) if rc == 0 else 0
+          print('### Targeted Suite (`tests.extraction_metadata_test`)')
+          print(f'- Exit code: `{rc}` | Discovered/Ran: `{ran}` | Executed & Passed: `{passed}` | Skipped: `{skipped}`')
+          if ran == 0:
+              print('ERROR: Zero tests were discovered in tests.extraction_metadata_test.', file=sys.stderr)
+              sys.exit(1)
+          PY
+
+          exit "$TEST_RC"
+
+      - name: Run complete offline Python test discovery
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          VERIQ_PG16_LIVE_TESTS: '0'
+        run: |
+          set -euo pipefail
+          OUT="$(mktemp)"
+          trap 'rm -f "$OUT"' EXIT
+
+          set +e
+          python -m unittest discover -s tests -p '*_test.py' -q 2>&1 | tee "$OUT"
+          TEST_RC=${PIPESTATUS[0]}
+          set -e
+
+          python - "$OUT" "$TEST_RC" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace')
+          rc = int(sys.argv[2])
+          ran_m = re.search(r'Ran (\d+) tests?', text)
+          skip_m = re.search(r'skipped=(\d+)', text)
+          ran = int(ran_m.group(1)) if ran_m else 0
+          skipped = int(skip_m.group(1)) if skip_m else 0
+          passed = max(0, ran - skipped) if rc == 0 else 0
+          print('### Complete Offline Python Discovery (`tests/*_test.py`)')
+          print(f'- Exit code: `{rc}` | Discovered/Ran: `{ran}` | Executed & Passed: `{passed}` | Skipped (live PostgreSQL integration tests gated by VERIQ_PG16_LIVE_TESTS=0 — NOT counted as passed): `{skipped}`')
+          if ran == 0:
+              print('ERROR: Zero tests were discovered by unittest discovery.', file=sys.stderr)
+              sys.exit(1)
+          PY
+
+          exit "$TEST_RC"

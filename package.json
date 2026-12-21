@@ -1,0 +1,53 @@
+{
+  "name": "veriq",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "NODE_ENV=production vite build",
+    "start": "NODE_ENV=production tsx server.ts",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit",
+    "release:check": "tsx scripts/check-release-readiness.ts",
+    "db:migrate": "tsx scripts/run-migrations.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/cors": "2.8.19",
+    "@types/pg": "^8.23.1",
+    "@vitejs/plugin-react": "^6.1.1",
+    "cors": "2.8.6",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "helmet": "^9.0.0",
+    "jose": "^6.3.1",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "pg": "^8.23.1",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "tsx": "^4.21.0",
+    "vite": "^8.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=22.12.0",
+    "npm": ">=10.0.0"
+  },
+  "optionalDependencies": {
+    "@rolldown/binding-linux-x64-gnu": "1.5.0",
+    "@rolldown/binding-linux-x64-musl": "1.5.0"
+  }
+}

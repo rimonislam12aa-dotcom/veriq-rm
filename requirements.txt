@@ -1,0 +1,5 @@
+# Optional PostgreSQL 16/18 storage adapter dependencies for VERIQ crawler.
+# Required when running VERIQ_STORAGE_BACKEND=postgres or CI pg16-verify.yml.
+# Offline SQLite crawler execution and tests require Python 3.11+ standard library only.
+psycopg[binary]>=3.2.0,<4.0
+psycopg-pool>=3.2.0,<4.0

@@ -1,0 +1,47 @@
+[
+  {
+    "domain": "sreda.gov.bd",
+    "display_name": "Sustainable and Renewable Energy Development Authority (SREDA)",
+    "base_url": "https://sreda.gov.bd",
+    "category_hint": "Government & Official",
+    "primary_language": "bilingual",
+    "is_enabled": false,
+    "crawl_delay_ms": 2000,
+    "max_pages_per_run": 50,
+    "authority_score": 90,
+    "notes": "Disabled by default for direct HTML crawling: upstream server omits intermediate CA ('Sectigo Public Server Authentication CA DV R36', leaf CN=ndmis.gov.bd) causing strict TLS verification failure (ssl_incomplete_cert_chain). Covered via BD Government RSS in server/institutionalSources.ts."
+  },
+  {
+    "domain": "who.int",
+    "display_name": "World Health Organization",
+    "base_url": "https://www.who.int",
+    "category_hint": "International Organization",
+    "primary_language": "en",
+    "is_enabled": true,
+    "crawl_delay_ms": 2000,
+    "max_pages_per_run": 50,
+    "authority_score": 92
+  },
+  {
+    "domain": "worldbank.org",
+    "display_name": "The World Bank",
+    "base_url": "https://www.worldbank.org",
+    "category_hint": "International Organization",
+    "primary_language": "en",
+    "is_enabled": true,
+    "crawl_delay_ms": 2000,
+    "max_pages_per_run": 50,
+    "authority_score": 92
+  },
+  {
+    "domain": "bn.wikipedia.org",
+    "display_name": "Bangla Wikipedia",
+    "base_url": "https://bn.wikipedia.org",
+    "category_hint": "Other Web Source",
+    "primary_language": "bn",
+    "is_enabled": true,
+    "crawl_delay_ms": 1500,
+    "max_pages_per_run": 50,
+    "authority_score": 65
+  }
+]

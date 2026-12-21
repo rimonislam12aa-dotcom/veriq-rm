@@ -1,0 +1,29 @@
+# Strictly OPTIONAL local PostgreSQL 16 service for future multi-host scaling (profile: "postgres").
+# Default VERIQ runtime uses local SQLite automatically with ZERO PostgreSQL env vars.
+# Never commit .env with real passwords. Binds strictly to localhost (127.0.0.1).
+
+services:
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    container_name: veriq-postgres16
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${VERIQ_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-veriq_hybrid}
+      POSTGRES_USER: ${POSTGRES_USER:-veriq_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your local .env before starting Docker}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    volumes:
+      - veriq_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-veriq_admin} -d ${POSTGRES_DB:-veriq_hybrid}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  veriq_pgdata:
+    name: veriq_pgdata

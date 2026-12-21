@@ -1,0 +1,22 @@
+providers = ["node"]
+
+[variables]
+NODE_VERSION = "22"
+NIXPACKS_NODE_VERSION = "22"
+
+[phases.setup]
+nixPkgs = ["nodejs_22"]
+
+[phases.install]
+cmds = [
+  "npm install --include=optional",
+  "node -e 'try { require(\"@rolldown/binding-linux-x64-gnu\"); } catch(e) { console.log(\"Ensuring rolldown native binding...\"); require(\"child_process\").execSync(\"npm install @rolldown/binding-linux-x64-gnu@1.5.0 --no-save\", { stdio: \"inherit\" }); }'"
+]
+
+[phases.build]
+cmds = [
+  "npm run build"
+]
+
+[start]
+cmd = "npm start"

@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: veriq-backend
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VERIQ_STORAGE_BACKEND
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: PGSSLMODE
+        value: verify-full
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGIN
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: ENABLE_GEMINI_GROUNDING
+        value: 'false'
+      - key: NCBI_CONTACT_EMAIL
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD_HASH
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: JWT_EXPIRES_IN_SEC
+        value: '900'
+      - key: CRAWLER_WORKER_URL
+        sync: false
+      - key: CRAWLER_WORKER_HMAC_SECRET
+        sync: false
+      - key: STRICT_ENV_VALIDATION
+        value: 'false'
