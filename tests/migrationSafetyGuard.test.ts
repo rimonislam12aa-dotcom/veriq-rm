@@ -1,0 +1,487 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { PostgresNodeAdapter } from '../server/postgresAdapter.js';
+import {
+  MIGRATION_ALLOWED_HOST_ENV,
+  MIGRATION_BLOCKED_HOSTS_ENV,
+  MIGRATION_CONFIRM_ENV,
+  MIGRATION_CONFIRM_VALUE,
+  MigrationSafetyError,
+  runMigrations,
+  validateMigrationTarget,
+} from '../scripts/run-migrations.js';
+
+const TEST_HOST = 'ep-veriq-rm-test.us-east-2.aws.neon.tech';
+const TEST_SECRET = 'UltraSecretTestPw_9988';
+const TEST_URL = `postgresql://test_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+
+function makeValidEnv(overrides?: Partial<Record<string, string>>): NodeJS.ProcessEnv {
+  return {
+    DATABASE_URL: TEST_URL,
+    [MIGRATION_ALLOWED_HOST_ENV]: TEST_HOST,
+    [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+    ...overrides,
+  } as NodeJS.ProcessEnv;
+}
+
+describe('Migration runner production safety guard', () => {
+  it('accepts an exact approved Test hostname with explicit authorization', () => {
+    const validated = validateMigrationTarget(
+      makeValidEnv({
+        [MIGRATION_ALLOWED_HOST_ENV]: `  ${TEST_HOST.toUpperCase()}. `,
+      })
+    );
+    assert.equal(validated.hostname, TEST_HOST);
+    assert.equal(validated.allowedHostname, TEST_HOST);
+    assert.equal(validated.databaseName, 'neondb');
+  });
+
+  it('allows dry-run without database credentials, expected hostname, or authorization', async () => {
+    const result = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
+    assert.equal(result.dryRun, true);
+    assert.equal(result.total, 5);
+    assert.deepEqual(result.applied, []);
+    assert.deepEqual(result.skipped, []);
+  });
+
+  it('rejects missing authorization before opening any connection', async () => {
+    let connectCalled = false;
+    const adapter = new PostgresNodeAdapter({ connectionString: TEST_URL, nodeEnv: 'test' });
+    const pool = adapter.getPool();
+    const origConnect = pool.connect;
+    (pool as any).connect = async () => {
+      connectCalled = true;
+      throw new Error('should never connect');
+    };
+
+    try {
+      await assert.rejects(
+        () =>
+          runMigrations({
+            adapter,
+            env: makeValidEnv({ [MIGRATION_CONFIRM_ENV]: '' }),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof MigrationSafetyError);
+          assert.match(err.message, /VERIQ_MIGRATION_CONFIRM/);
+          assert.equal(err.message.includes(TEST_SECRET), false);
+          return true;
+        }
+      );
+
+      await assert.rejects(
+        () =>
+          runMigrations({
+            adapter,
+            env: makeValidEnv({ [MIGRATION_CONFIRM_ENV]: 'yes' }),
+          }),
+        MigrationSafetyError
+      );
+      assert.equal(connectCalled, false);
+    } finally {
+      pool.connect = origConnect;
+      await adapter.close();
+    }
+  });
+
+  it('rejects missing, wildcard, URL-formatted, or credential-bearing expected hostnames', () => {
+    for (const badAllowedHost of [
+      '',
+      '   ',
+      'CHANGE_ME',
+      '*.neon.tech',
+      `https://${TEST_HOST}`,
+      `${TEST_HOST}:5432`,
+      `${TEST_HOST}/neondb`,
+      `user@${TEST_HOST}`,
+      `${TEST_HOST},other.example.com`,
+      `${TEST_HOST}..`,
+    ]) {
+      assert.throws(
+        () =>
+          validateMigrationTarget(
+            makeValidEnv({
+              [MIGRATION_ALLOWED_HOST_ENV]: badAllowedHost,
+            })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof MigrationSafetyError);
+          assert.equal(err.message.includes(TEST_SECRET), false);
+          return true;
+        },
+        `Expected rejection for VERIQ_MIGRATION_ALLOWED_HOST="${badAllowedHost}"`
+      );
+    }
+  });
+
+  it('rejects mismatched, pooled-vs-direct, and Production-designated hostnames without leaking credentials', async () => {
+    const prodHost = 'ep-veriq-prod-main.us-east-2.aws.neon.tech';
+    const prodSecret = 'LiveProdSecret_7766';
+    const prodUrl = `postgresql://prod_owner:${prodSecret}@${prodHost}:5432/neondb?sslmode=verify-full`;
+
+    // Mismatched production target against approved test host
+    let connectCalled = false;
+    const adapter = new PostgresNodeAdapter({ connectionString: prodUrl, nodeEnv: 'test' });
+    const pool = adapter.getPool();
+    const origConnect = pool.connect;
+    (pool as any).connect = async () => {
+      connectCalled = true;
+      throw new Error('should never connect');
+    };
+
+    try {
+      await assert.rejects(
+        () =>
+          runMigrations({
+            adapter,
+            env: makeValidEnv({ DATABASE_URL: prodUrl }),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof MigrationSafetyError);
+          assert.match(err.message, /Production\/blocked/i);
+          assert.equal(err.message.includes(prodSecret), false);
+          assert.equal(err.message.includes(prodUrl), false);
+          return true;
+        }
+      );
+      assert.equal(connectCalled, false);
+    } finally {
+      pool.connect = origConnect;
+      await adapter.close();
+    }
+
+    // Even if an operator accidentally copies a prod-designated hostname into VERIQ_MIGRATION_ALLOWED_HOST
+    assert.throws(
+      () =>
+        validateMigrationTarget(
+          makeValidEnv({
+            DATABASE_URL: prodUrl,
+            [MIGRATION_ALLOWED_HOST_ENV]: prodHost,
+          })
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof MigrationSafetyError);
+        assert.match(err.message, /Production\/blocked/i);
+        assert.equal(err.message.includes(prodSecret), false);
+        return true;
+      }
+    );
+
+    // Explicit VERIQ_MIGRATION_BLOCKED_HOSTS denies even a non-prod-named host
+    assert.throws(
+      () =>
+        validateMigrationTarget(
+          makeValidEnv({
+            [MIGRATION_BLOCKED_HOSTS_ENV]: `other.example.com, ${TEST_HOST}`,
+          })
+        ),
+      /Production\/blocked/i
+    );
+
+    // Pooled hostname does not match unpooled approved hostname
+    const pooledUrl = `postgresql://test_owner:${TEST_SECRET}@ep-veriq-rm-test-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () =>
+        validateMigrationTarget(
+          makeValidEnv({
+            DATABASE_URL: pooledUrl,
+          })
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof MigrationSafetyError);
+        assert.match(err.message, /does not match/i);
+        assert.equal(err.message.includes(TEST_SECRET), false);
+        return true;
+      }
+    );
+
+    // PGHOST fallback cannot bypass hostname validation
+    assert.throws(
+      () =>
+        validateMigrationTarget({
+          PGHOST: 'ep-other-db.us-east-2.aws.neon.tech',
+          PGDATABASE: 'neondb',
+          PGUSER: 'test_owner',
+          PGPASSWORD: TEST_SECRET,
+          [MIGRATION_ALLOWED_HOST_ENV]: TEST_HOST,
+          [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+        } as NodeJS.ProcessEnv),
+      (err: unknown) => {
+        assert.ok(err instanceof MigrationSafetyError);
+        assert.equal(err.message.includes(TEST_SECRET), false);
+        return true;
+      }
+    );
+  });
+
+  it('rejects malformed DATABASE_URL values and host-override query parameters without leaking secrets', () => {
+    const secret = 'MalformedSecret_4455';
+    const badUrls = [
+      `not-a-valid-url-${secret}`,
+      `mysql://user:${secret}@${TEST_HOST}:3306/neondb`,
+      `postgresql://user:${secret}@:5432/neondb`,
+      `postgresql://user:${secret}@${TEST_HOST}:5432/`,
+      `postgresql://user:${secret}@${TEST_HOST}:5432/neondb?host=evil-prod.neon.tech`,
+      `postgresql://user:${secret}@${TEST_HOST}:5432/neondb?hostaddr=203.0.113.10`,
+      `postgresql://user:${secret}@${TEST_HOST}:5432/neondb?service=prod_service`,
+      `postgresql://user:${secret}@${TEST_HOST}:5432/neondb\n`,
+    ];
+
+    for (const badUrl of badUrls) {
+      assert.throws(
+        () =>
+          validateMigrationTarget(
+            makeValidEnv({
+              DATABASE_URL: badUrl,
+            })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof MigrationSafetyError);
+          assert.equal(err.message.includes(secret), false);
+          assert.equal(err.message.includes(badUrl), false);
+          return true;
+        },
+        'Expected malformed DATABASE_URL rejection without secret leakage'
+      );
+    }
+
+    assert.throws(
+      () =>
+        validateMigrationTarget(
+          makeValidEnv({
+            DATABASE_URL: `postgresql://user:CHANGE_ME@${TEST_HOST}:5432/neondb`,
+          })
+        ),
+      /not configured/i
+    );
+  });
+
+  it('supports exact Neon pooler hostname format when explicitly approved and rejects insecure sslmode', () => {
+    const poolerHost = 'ep-veriq-rm-test-pooler.c-11.us-east-2.aws.neon.tech';
+    const poolerUrl = `postgresql://test_owner:${TEST_SECRET}@${poolerHost}:5432/neondb?sslmode=verify-full`;
+    const validated = validateMigrationTarget({
+      DATABASE_URL: poolerUrl,
+      [MIGRATION_ALLOWED_HOST_ENV]: poolerHost,
+      [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+    } as NodeJS.ProcessEnv);
+    assert.equal(validated.hostname, poolerHost);
+
+    // Substring / different endpoint must fail closed
+    assert.throws(
+      () =>
+        validateMigrationTarget({
+          DATABASE_URL: `postgresql://test_owner:${TEST_SECRET}@ep-unknown-host.c-11.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`,
+          [MIGRATION_ALLOWED_HOST_ENV]: poolerHost,
+          [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+        } as NodeJS.ProcessEnv),
+      MigrationSafetyError
+    );
+
+    // Missing DATABASE_URL blocks before connection
+    assert.throws(
+      () =>
+        validateMigrationTarget({
+          [MIGRATION_ALLOWED_HOST_ENV]: poolerHost,
+          [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+        } as NodeJS.ProcessEnv),
+      /not configured/i
+    );
+
+    // Insecure sslmode query param or PGSSLMODE blocks
+    for (const mode of ['disable', 'allow', 'prefer', 'no-verify']) {
+      assert.throws(
+        () =>
+          validateMigrationTarget({
+            DATABASE_URL: `postgresql://test_owner:${TEST_SECRET}@${poolerHost}:5432/neondb?sslmode=${mode}`,
+            [MIGRATION_ALLOWED_HOST_ENV]: poolerHost,
+            [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+          } as NodeJS.ProcessEnv),
+        /insecure sslmode/i
+      );
+      assert.throws(
+        () =>
+          validateMigrationTarget({
+            DATABASE_URL: poolerUrl,
+            PGSSLMODE: mode,
+            [MIGRATION_ALLOWED_HOST_ENV]: poolerHost,
+            [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+          } as NodeJS.ProcessEnv),
+        /insecure PGSSLMODE/i
+      );
+    }
+  });
+
+  it('dry-run performs static safety checks on 001..005 with zero database connections or SQL executions', async () => {
+    let connectCalled = false;
+    let queryCalled = false;
+    const adapter = new PostgresNodeAdapter({ connectionString: TEST_URL, nodeEnv: 'test' });
+    const pool = adapter.getPool();
+    const origConnect = pool.connect;
+    const origQuery = pool.query;
+    (pool as any).connect = async () => {
+      connectCalled = true;
+      throw new Error('must never connect during dry-run');
+    };
+    (pool as any).query = async () => {
+      queryCalled = true;
+      throw new Error('must never execute SQL during dry-run');
+    };
+
+    try {
+      const result = await runMigrations({
+        dryRun: true,
+        adapter,
+        env: {} as NodeJS.ProcessEnv,
+      });
+      assert.equal(result.dryRun, true);
+      assert.equal(result.total, 5);
+      assert.equal(connectCalled, false);
+      assert.equal(queryCalled, false);
+      assert.ok(result.staticChecks);
+      assert.deepEqual(
+        result.staticChecks.map((c) => c.version),
+        ['001', '002', '003', '004', '005']
+      );
+      assert.ok(
+        result.staticChecks.every((c) => c.passed),
+        `Unexpected static check issues: ${JSON.stringify(result.staticChecks)}`
+      );
+    } finally {
+      pool.connect = origConnect;
+      pool.query = origQuery;
+      await adapter.close();
+    }
+  });
+
+  it('blocks on database identity mismatch or unavailability before running any migration SQL', async () => {
+    const adapter = new PostgresNodeAdapter({ connectionString: TEST_URL, nodeEnv: 'test' });
+    const pool = adapter.getPool();
+    const origConnect = pool.connect;
+    let executedStatements: string[] = [];
+    let mockIdentityMode: 'mismatch_db' | 'mismatch_schema' | 'unavailable' | 'throw' | 'mismatch_branch' = 'mismatch_db';
+
+    (pool as any).connect = async () => ({
+      query: async (sql: string) => {
+        executedStatements.push(sql);
+        if (sql.includes('current_database()')) {
+          if (mockIdentityMode === 'throw') {
+            throw new Error(`connection error secret=${TEST_SECRET}`);
+          }
+          if (mockIdentityMode === 'unavailable') {
+            return { rows: [], rowCount: 0 };
+          }
+          if (mockIdentityMode === 'mismatch_schema') {
+            return {
+              rows: [{ db_name: 'neondb', schema_name: 'private', db_user: 'test_owner', neon_project_id: null, neon_branch_id: null }],
+              rowCount: 1,
+            };
+          }
+          if (mockIdentityMode === 'mismatch_branch') {
+            return {
+              rows: [{ db_name: 'neondb', schema_name: 'public', db_user: 'test_owner', neon_project_id: 'proj_test', neon_branch_id: 'br_wrong' }],
+              rowCount: 1,
+            };
+          }
+          return {
+            rows: [{ db_name: 'other_prod_db', schema_name: 'public', db_user: 'test_owner', neon_project_id: null, neon_branch_id: null }],
+            rowCount: 1,
+          };
+        }
+        throw new Error(`Unexpected SQL executed after identity failure: ${sql.slice(0, 60)}`);
+      },
+      release: () => {},
+    });
+
+    try {
+      for (const mode of ['mismatch_db', 'mismatch_schema', 'unavailable', 'throw'] as const) {
+        mockIdentityMode = mode;
+        executedStatements = [];
+        await assert.rejects(
+          () => runMigrations({ adapter, env: makeValidEnv() }),
+          (err: unknown) => {
+            assert.ok(err instanceof MigrationSafetyError);
+            assert.equal(err.message.includes(TEST_SECRET), false);
+            return true;
+          }
+        );
+        assert.equal(executedStatements.length, 1);
+      }
+
+      mockIdentityMode = 'mismatch_branch';
+      executedStatements = [];
+      await assert.rejects(
+        () =>
+          runMigrations({
+            adapter,
+            env: makeValidEnv({
+              VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: 'proj_test',
+              VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: 'br_expected_test',
+            }),
+          }),
+        MigrationSafetyError
+      );
+      assert.equal(executedStatements.length, 1);
+    } finally {
+      pool.connect = origConnect;
+      await adapter.close();
+    }
+  });
+
+  it('issues ROLLBACK and executes migrations strictly in 001..005 order using mocks', async () => {
+    const adapter = new PostgresNodeAdapter({ connectionString: TEST_URL, nodeEnv: 'test' });
+    const pool = adapter.getPool();
+    const origConnect = pool.connect;
+    const queries: string[] = [];
+    let releasedWithError: unknown = undefined;
+
+    (pool as any).connect = async () => ({
+      query: async (sql: string) => {
+        queries.push(sql);
+        if (sql.includes('current_database()')) {
+          return {
+            rows: [{ db_name: 'neondb', schema_name: 'public', db_user: 'test_owner', neon_project_id: 'proj_test', neon_branch_id: 'br_test' }],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("to_regclass('public.schema_migrations')")) {
+          return { rows: [{ tbl: null }], rowCount: 1 };
+        }
+        if (sql.includes('002_phase2_jobs_audit.sql')) {
+          throw new Error('simulated migration 002 failure');
+        }
+        if (sql === 'ROLLBACK;') {
+          throw new Error('simulated rollback failure');
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: (err?: unknown) => {
+        releasedWithError = err;
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          runMigrations({
+            adapter,
+            env: makeValidEnv({
+              VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: 'proj_test',
+              VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: 'br_test',
+            }),
+          }),
+        /simulated migration 002 failure/
+      );
+      // Order: identity -> to_regclass -> 001 -> 002 (throws) -> ROLLBACK
+      assert.ok(queries[0].includes('current_database()'));
+      assert.ok(queries[1].includes("to_regclass('public.schema_migrations')"));
+      assert.ok(queries[2].includes('001_init_hybrid_schema.sql'));
+      assert.ok(queries[3].includes('002_phase2_jobs_audit.sql'));
+      assert.equal(queries[4], 'ROLLBACK;');
+      // If ROLLBACK itself fails, client must be destroyed (released with error)
+      assert.ok(releasedWithError instanceof Error);
+    } finally {
+      pool.connect = origConnect;
+      await adapter.close();
+    }
+  });
+});

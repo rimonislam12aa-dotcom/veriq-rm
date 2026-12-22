@@ -265,6 +265,20 @@ describe('PostgreSQL migration runner (001..005)', () => {
 
     (pool as any).connect = async () => ({
       query: async (sql: string) => {
+        if (sql.includes('current_database()')) {
+          return {
+            rows: [
+              {
+                db_name: 'veriq_hybrid',
+                schema_name: 'public',
+                db_user: 'veriq_admin',
+                neon_project_id: null,
+                neon_branch_id: null,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
         if (sql.includes("to_regclass('public.schema_migrations')")) {
           return { rows: [{ tbl: 'schema_migrations' }], rowCount: 1 };
         }
@@ -286,7 +300,14 @@ describe('PostgreSQL migration runner (001..005)', () => {
     });
 
     try {
-      const res = await runMigrations({ adapter });
+      const res = await runMigrations({
+        adapter,
+        env: {
+          DATABASE_URL: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid',
+          VERIQ_MIGRATION_ALLOWED_HOST: '127.0.0.1',
+          VERIQ_MIGRATION_CONFIRM: 'RUN_MIGRATIONS',
+        } as NodeJS.ProcessEnv,
+      });
       assert.equal(res.dryRun, false);
       assert.equal(res.skipped.length, 2);
       assert.equal(res.applied.length, 3);
