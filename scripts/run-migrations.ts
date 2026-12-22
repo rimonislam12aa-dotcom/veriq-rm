@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { PoolClient } from 'pg';
 import {
   PostgresConfigurationError,
   PostgresNodeAdapter,
@@ -15,6 +16,13 @@ export const MIGRATION_ALLOWED_HOST_ENV = 'VERIQ_MIGRATION_ALLOWED_HOST';
 export const MIGRATION_BLOCKED_HOSTS_ENV = 'VERIQ_MIGRATION_BLOCKED_HOSTS';
 export const MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV = 'VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID';
 export const MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV = 'VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID';
+export const MIGRATION_LOCK_TIMEOUT_MS_ENV = 'VERIQ_MIGRATION_LOCK_TIMEOUT_MS';
+export const MIGRATION_STATEMENT_TIMEOUT_MS_ENV = 'VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS';
+
+const MAX_LOCK_TIMEOUT_MS = 300_000;
+const MAX_STATEMENT_TIMEOUT_MS = 3_600_000;
+const POSITIVE_INT_RE = /^\d+$/;
+const PG_SQLSTATE_RE = /^[0-9A-Z]{5}$/;
 
 const PROD_HOST_TOKEN_RE = /(?:^|[.\-_])(prod|production)(?:$|[.\-_])/i;
 const DNS_HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/;
@@ -28,6 +36,92 @@ export class MigrationSafetyError extends Error {
     this.name = 'MigrationSafetyError';
     Object.setPrototypeOf(this, new.target.prototype);
   }
+}
+
+export type MigrationRollbackStatus = 'ok' | 'failed' | 'not_needed';
+
+export class MigrationExecutionError extends Error {
+  readonly version: string;
+  readonly filename: string;
+  readonly rollbackStatus: MigrationRollbackStatus;
+  readonly sqlState: string | null;
+
+  constructor(params: {
+    version: string;
+    filename: string;
+    rollbackStatus: MigrationRollbackStatus;
+    sqlState: string | null;
+    causeMessage: string;
+    rollbackErrorMessage?: string | null;
+  }) {
+    const safeCause = redactSensitiveText(params.causeMessage || 'Unknown migration error.');
+    const sqlStateTag = params.sqlState ? `, sqlstate=${params.sqlState}` : '';
+    const rbSuffix = params.rollbackErrorMessage
+      ? ` (rollback error: ${redactSensitiveText(params.rollbackErrorMessage)})`
+      : '';
+    super(
+      `Migration ${params.version} (${params.filename}) failed [rollback=${params.rollbackStatus}${sqlStateTag}]: ${safeCause}${rbSuffix}`
+    );
+    this.name = 'MigrationExecutionError';
+    this.version = params.version;
+    this.filename = params.filename;
+    this.rollbackStatus = params.rollbackStatus;
+    this.sqlState = params.sqlState;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface MigrationExecutionTimeouts {
+  lockTimeoutMs: number | null;
+  statementTimeoutMs: number | null;
+}
+
+function parseOptionalTimeoutMs(
+  env: NodeJS.ProcessEnv,
+  envName: string,
+  maxMs: number
+): number | null {
+  const raw = env[envName];
+  if (raw === undefined || raw.trim() === '') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!POSITIVE_INT_RE.test(trimmed)) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${envName} must be a positive integer in milliseconds (1..${maxMs}).`
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maxMs) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${envName} must be between 1 and ${maxMs} milliseconds.`
+    );
+  }
+  return parsed;
+}
+
+export function parseMigrationExecutionTimeouts(
+  env: NodeJS.ProcessEnv = process.env
+): MigrationExecutionTimeouts {
+  return {
+    lockTimeoutMs: parseOptionalTimeoutMs(env, MIGRATION_LOCK_TIMEOUT_MS_ENV, MAX_LOCK_TIMEOUT_MS),
+    statementTimeoutMs: parseOptionalTimeoutMs(
+      env,
+      MIGRATION_STATEMENT_TIMEOUT_MS_ENV,
+      MAX_STATEMENT_TIMEOUT_MS
+    ),
+  };
+}
+
+function extractSqlState(err: unknown): string | null {
+  if (!err || typeof err !== 'object') {
+    return null;
+  }
+  const candidate = (err as { code?: unknown }).code;
+  if (typeof candidate === 'string' && PG_SQLSTATE_RE.test(candidate)) {
+    return candidate;
+  }
+  return null;
 }
 
 export interface ValidatedMigrationTarget {
@@ -448,8 +542,9 @@ export async function runMigrations(options?: {
     };
   }
 
-  // Fail-closed target hostname & authorization guard BEFORE opening any connection
+  // Fail-closed target hostname, authorization, and optional timeout guards BEFORE opening any connection
   const target = validateMigrationTarget(env);
+  const timeouts = parseMigrationExecutionTimeouts(env);
 
   let adapter = options?.adapter;
   let ownsAdapter = false;
@@ -460,21 +555,59 @@ export async function runMigrations(options?: {
   }
 
   const pool = adapter.getPool();
-  const client = await pool.connect();
+  let client: PoolClient;
+  try {
+    client = await pool.connect();
+  } catch (err) {
+    if (ownsAdapter) {
+      await adapter.close();
+    }
+    if (err instanceof MigrationSafetyError) {
+      throw err;
+    }
+    const causeMessage = err instanceof Error ? err.message : String(err);
+    throw new MigrationExecutionError({
+      version: 'runner',
+      filename: 'pool.connect',
+      rollbackStatus: 'not_needed',
+      sqlState: extractSqlState(err),
+      causeMessage,
+    });
+  }
+
   const applied: string[] = [];
   const skipped: string[] = [];
   let activeMigration = false;
+  let currentMigration: DiscoveredMigration | null = null;
+  let currentStage = 'verify_identity';
+  let appliedLockTimeout = false;
+  let appliedStatementTimeout = false;
   let rollbackError: unknown;
+  let cleanupError: unknown;
 
   try {
     // Independently confirm server-side database identity before any schema query or migration
     await verifyConnectedDatabaseIdentity(client, target, env);
 
+    // Apply session-level timeouts ONLY when explicitly configured so default query order stays unchanged
+    if (timeouts.lockTimeoutMs !== null) {
+      currentStage = 'set_lock_timeout';
+      await client.query(`SET lock_timeout = '${timeouts.lockTimeoutMs}ms';`);
+      appliedLockTimeout = true;
+    }
+    if (timeouts.statementTimeoutMs !== null) {
+      currentStage = 'set_statement_timeout';
+      await client.query(`SET statement_timeout = '${timeouts.statementTimeoutMs}ms';`);
+      appliedStatementTimeout = true;
+    }
+
+    currentStage = 'table_check';
     const tableCheck = await client.query<{ tbl: string | null }>(
       "SELECT to_regclass('public.schema_migrations')::text AS tbl;"
     );
     const existingVersions = new Set<string>();
     if (tableCheck.rows[0]?.tbl) {
+      currentStage = 'read_ledger';
       const rows = await client.query<{ version: string }>(
         'SELECT version FROM public.schema_migrations ORDER BY version ASC;'
       );
@@ -489,12 +622,16 @@ export async function runMigrations(options?: {
         continue;
       }
       const sql = fs.readFileSync(mig.fullPath, 'utf8');
+      currentStage = `migration_${mig.version}`;
+      currentMigration = mig;
       activeMigration = true;
       await client.query(sql);
       activeMigration = false;
+      currentMigration = null;
       applied.push(mig.filename);
     }
 
+    currentStage = 'verify_ledger';
     const verifyRows = await client.query<{ version: string }>(
       'SELECT version FROM public.schema_migrations ORDER BY version ASC;'
     );
@@ -514,21 +651,61 @@ export async function runMigrations(options?: {
       dryRun: false,
     };
   } catch (err) {
+    let rollbackStatus: MigrationRollbackStatus = 'not_needed';
     if (activeMigration) {
       try {
         await client.query('ROLLBACK;');
+        rollbackStatus = 'ok';
       } catch (rbErr) {
         rollbackError = rbErr;
+        rollbackStatus = 'failed';
       }
     }
-    throw err;
+    if (err instanceof MigrationSafetyError) {
+      throw err;
+    }
+    const causeMessage = err instanceof Error ? err.message : String(err);
+    const rollbackErrorMessage =
+      rollbackError === undefined
+        ? null
+        : rollbackError instanceof Error
+          ? rollbackError.message
+          : String(rollbackError);
+    throw new MigrationExecutionError({
+      version: currentMigration ? currentMigration.version : 'runner',
+      filename: currentMigration ? currentMigration.filename : currentStage,
+      rollbackStatus,
+      sqlState: extractSqlState(err),
+      causeMessage,
+      rollbackErrorMessage,
+    });
   } finally {
-    if (rollbackError !== undefined) {
-      const destroyErr =
-        rollbackError instanceof Error
-          ? rollbackError
-          : new Error('Migration rollback failed.');
-      client.release(destroyErr);
+    if (rollbackError === undefined) {
+      if (appliedLockTimeout) {
+        try {
+          await client.query('RESET lock_timeout;');
+        } catch (err) {
+          cleanupError = err;
+        }
+      }
+      if (appliedStatementTimeout && cleanupError === undefined) {
+        try {
+          await client.query('RESET statement_timeout;');
+        } catch (err) {
+          cleanupError = err;
+        }
+      }
+    }
+
+    const fatalClientError = rollbackError ?? cleanupError;
+    if (fatalClientError !== undefined) {
+      const rawDestroyMsg =
+        fatalClientError instanceof Error
+          ? fatalClientError.message
+          : rollbackError !== undefined
+            ? 'Migration rollback failed.'
+            : 'Session timeout reset failed.';
+      client.release(new Error(redactSensitiveText(rawDestroyMsg || 'Migration client cleanup failed.')));
     } else {
       client.release();
     }
@@ -557,6 +734,7 @@ async function main() {
   }
 
   const target = validateMigrationTarget(process.env);
+  parseMigrationExecutionTimeouts(process.env);
   console.log(
     `Running ${migrations.length} VERIQ PostgreSQL migrations on approved target host "${target.hostname}"...`
   );

@@ -42,7 +42,7 @@ All three runtime roles are created with `LOGIN NOSUPERUSER NOCREATEDB NOCREATER
 
 - **Dedicated Logical Backup Role (recommended for automated `pg_dump`) — or Database Owner Role:**
   - Must have `CONNECT` on the target database, `USAGE` on schema `public`, `SELECT` on **all 9 tables** (`crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawl_jobs`, `revoked_tokens`, `audit_logs`, `crawler_workers`, `schema_migrations`), and `USAGE, SELECT` on sequences (`crawl_domains_id_seq`, `crawl_urls_id_seq`).
-  - A dedicated backup-only role should **not** hold `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or DDL privileges. *(Note: no SQL script in `db/roles/` currently creates a dedicated backup-only role; until one is designed and approved, logical backups require the database owner role.)*
+  - A dedicated backup-only role should **not** hold `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or DDL privileges. An **optional, standalone** provisioning script is provided at `db/roles/004_backup_readonly_role.sql` (role: `veriq_backup_ro`, `default_transaction_read_only = on`, `SCRAM-SHA-256` verifier via `VERIQ_BACKUP_RO_PG_VERIFIER`, `SELECT` on all 9 canonical tables + `USAGE, SELECT` on both ID sequences). It is **not** wired into `db/roles/provision_all_roles.sql` and has **not** been executed on live Neon; until approved and provisioned on a target branch, logical backups require the database owner role. *(Security note: PostgreSQL `default_transaction_read_only` is a `USERSET` parameter and can be overridden in-session by the role itself — it is **defense-in-depth only**. Actual write protection comes from `veriq_backup_ro` holding zero `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`CREATE`, ownership, or administrative privileges.)*
 - **Restore Role (`pg_restore`):**
   - Requires the database owner or migration administration role capable of creating extensions (`pgcrypto`, `pg_trgm`), schema objects, triggers, indexes, constraints, and loading table data into an empty target database or branch.
   - After restoring data/schema into a new database or cluster, re-run `db/roles/provision_all_roles.sql` via `psql` on the direct endpoint (if roles/verifiers are not already provisioned at the cluster level) so runtime least-privilege boundaries remain intact.
@@ -98,11 +98,11 @@ pg_dump \
 Follow these mandatory checkpoints before and after any schema migration on staging (`migration-test`) or production:
 
 ### Checkpoint 1 — Pre-Migration Baseline & Backup
-1. Run the read-only diagnostic (`scripts/phase0-db-diagnostic.ts`) against the target branch and record the current PostgreSQL version, extensions (`pgcrypto`, `pg_trgm`), existing tables, and applied `public.schema_migrations` versions.
+1. Run the standalone read-only catalog audit SQL (`db/audit/neon_test_branch_readonly_audit.sql` for `migration-test`, or `db/audit/neon_production_readonly_audit.sql` for Production — both use `BEGIN READ ONLY; ... ROLLBACK;` and resolve `SQL-01`–`SQL-08`) plus optionally `scripts/phase0-db-diagnostic.ts` against the target branch. When running via `psql`, always pass **`-v ON_ERROR_STOP=1`** so execution halts immediately on any unexpected SQL error instead of silently continuing with aborted-transaction (`25P02`) skips across subsequent audit queries. Record PostgreSQL version, extensions (`pgcrypto`, `pg_trgm`), all public tables, `crawler_workers` vs `crawl_workers` status, roles/memberships/ACLs/`pg_default_acl`, and `public.schema_migrations` existence/shape (only run Block B ledger row read if Query A19/A12 confirms existence and caller `SELECT` privilege).
 2. Create a labeled **pre-migration Neon branch snapshot** (e.g., `pre-mig-<YYYYMMDD-UTC>`).
-3. Capture a full logical backup (`pg_dump -Fc`) via the **direct** endpoint using the owner or dedicated read-all backup role, and immediately inspect its archive Table of Contents (see Section 4A).
-4. Record pre-migration row counts for all 9 tables in `public` (`crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawl_jobs`, `revoked_tokens`, `audit_logs`, `crawler_workers`, `schema_migrations`).
-5. Confirm that `db/migrations/` changes are being applied in strict order (`001` → `002` → `003` → `004` → `005`). *(Note: migrations `003`–`005` take table-level locks without built-in `lock_timeout`/`statement_timeout` — run on isolated staging first and evaluate lock duration before any busy production window.)*
+3. Capture a full logical backup (`pg_dump -Fc`) via the **direct** endpoint using the owner or `veriq_backup_ro` role, and immediately inspect its archive Table of Contents (see Section 4A).
+4. Record pre-migration row counts for all existing tables in `public` (expected 9 for `001`–`005`: `crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawl_jobs`, `revoked_tokens`, `audit_logs`, `crawler_workers`, `schema_migrations`).
+5. Confirm that `db/migrations/` changes are being applied in strict order (`001` → `002` → `003` → `004` → `005`). *(Optional safety timeouts: `scripts/run-migrations.ts` supports `VERIQ_MIGRATION_LOCK_TIMEOUT_MS` and `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS` — both disabled by default so existing test behavior is preserved; recommended values for staging/busy windows are e.g. `5000` and `60000`.)*
 
 ### Checkpoint 2 — Post-Migration Verification & Recovery Hold
 1. Confirm `public.schema_migrations` lists the expected versions (`001,002,003,004,005`) with no unexpected errors.
@@ -183,3 +183,55 @@ Confirm the TOC includes all **9 tables** and core database objects:
 - **No secret logging:** Mask credentials in CI logs, avoid `set -x` during DB operations, and avoid passing plaintext passwords via CLI flags or SQL literals.
 - **Encryption & access control:** Encrypt all backup archives at rest (AES-256), restrict access to authorized operators, and enforce TLS (`sslmode=verify-full`) for all Neon network transfers.
 - **No unintended production exposure:** Never connect CI workflows or disposable restore tests to the production Neon branch.
+
+---
+
+## 7. Controlled Test Branch Migration Checklist (`001` → `005`)
+
+Use this checklist when explicitly authorized to run migrations on the isolated **Neon Test Branch** (`migration-test` / `VERIQ RM`). Never run against Production without completing every item below on the Test Branch first.
+
+### Pre-Flight (Zero Writes)
+1. Confirm in the Neon Console that the selected branch is **`migration-test`** (record Project ID, Branch ID, non-pooler direct compute hostname, database name, PostgreSQL `18.7`, and history retention window).
+2. Run `db/audit/neon_test_branch_readonly_audit.sql` Block A (and Block B only if A12 confirms `public.schema_migrations` exists and caller has `SELECT`). Reconcile the `9` expected tables vs any reported extra tables (e.g., `13` tables) and confirm `crawler_workers` vs `crawl_workers` status before writing.
+3. Capture a pre-migration Neon branch snapshot AND off-platform `pg_dump -Fc` backup (Section 2B) + TOC verification (Section 4A).
+4. Run connection-free static verification:
+   ```bash
+   env -i PATH="$PATH" HOME="$HOME" node --import tsx scripts/run-migrations.ts --dry-run
+   ```
+
+### Execution (Direct Non-Pooler Endpoint, TLS `verify-full`)
+Set all safety guard variables explicitly (never save in `.env`, never commit, never set on Render Production):
+- `DATABASE_URL` — direct (non-pooler) Test Branch DSN with `sslmode=verify-full` and owner/migration role.
+- `VERIQ_MIGRATION_CONFIRM=RUN_MIGRATIONS`
+- `VERIQ_MIGRATION_ALLOWED_HOST=<exact-test-branch-direct-hostname>`
+- `VERIQ_MIGRATION_BLOCKED_HOSTS=<exact-production-direct-hostname>,<exact-production-pooler-hostname>`
+- `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID=<neon-project-id>`
+- `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID=<test-branch-id>`
+- *(Optional recommended)* `VERIQ_MIGRATION_LOCK_TIMEOUT_MS=5000`
+- *(Optional recommended)* `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS=60000`
+
+Run:
+```bash
+npm run db:migrate
+```
+On failure, `scripts/run-migrations.ts` automatically issues `ROLLBACK;`, destroys the connection if rollback itself fails, and emits a redacted `MigrationExecutionError` naming the version, filename, rollback status (`ok`/`failed`/`not_needed`), and PostgreSQL SQLSTATE (e.g., `55P03` lock timeout). Restore from the pre-migration branch snapshot if partial committed migrations need to be reverted.
+
+### Post-Migration & Role Validation
+1. Re-run `db/audit/neon_test_branch_readonly_audit.sql` Block A **and** Block B; confirm `001`–`005` are recorded, all 9 tables, columns, indexes (`indisvalid = true`), constraints (`convalidated = true`, `conenforced = true`), and `veriq_set_updated_at()` (`is_security_definer = false`, fixed `search_path`).
+2. Provision least-privilege runtime roles via `psql` on the direct endpoint using `db/roles/provision_all_roles.sql` and SCRAM verifiers (and optionally `db/roles/004_backup_readonly_role.sql` for `veriq_backup_ro`).
+3. Note known runtime role boundary: `veriq_api_admin` intentionally lacks `SELECT` on `public.crawl_urls`; verify `/api/admin` frontier observability behavior (`Phase2PostgresStore.getFrontierObservability()`) when running under `veriq_api_admin`.
+4. Test logical backup (`pg_dump -Fc`) and isolated restore drill (Section 4B) on a disposable branch/database.
+5. Verify Render Test Service `/api/health` (`adminStoreBackend: "postgres"`) and bilingual Bengali/English UI smoke checks.
+
+---
+
+## 8. Render Read-Only Environment Verification Checklist (Zero Secret Exposure)
+
+Perform manually inside the Render Dashboard — **never** print or screenshot full `DATABASE_URL` values, passwords, or API keys:
+
+1. **Service & Branch Mapping:** Confirm which Render service maps to `main` (Production) vs `Migration_test` (Test), and record latest deployed commit SHA + `Live` status.
+2. **Database Target Mapping (masked only):** Confirm `DATABASE_URL` hostname/project corresponds to the intended Neon branch (Production vs Test), confirm `sslmode=verify-full` / `PGSSLMODE=verify-full`, and confirm which role name (`veriq_api_admin`, `veriq_api_ro`, or owner — **do not log password**) is used.
+3. **Migration Guard Safety:** Confirm **no** `VERIQ_MIGRATION_CONFIRM`, `VERIQ_MIGRATION_ALLOWED_HOST`, or `VERIQ_MIGRATION_EXPECTED_NEON_*` variables are persisted in Render Production.
+4. **Runtime Backend Flags:** Confirm `NODE_ENV=production`, `VERIQ_STORAGE_BACKEND=postgres`, and `preDeployCommand` status (`render.yaml` declares `plan: free` with zero `preDeployCommand`).
+5. **Safe Health Check:** Issue a read-only `GET /api/health` request against the target Render service and confirm HTTP `200`, storage backend mode, and zero credential leakage.
+
