@@ -484,4 +484,81 @@ describe('Migration runner production safety guard', () => {
       await adapter.close();
     }
   });
+
+  it('decodes percent-encoded database names to match current_database() and rejects malformed encodings', async () => {
+    const cases = [
+      { encoded: 'veriq%20test', decoded: 'veriq test' },
+      { encoded: 'my%2Ddb', decoded: 'my-db' },
+    ];
+
+    for (const tc of cases) {
+      const encodedUrl = `postgresql://test_owner:${TEST_SECRET}@${TEST_HOST}:5432/${tc.encoded}?sslmode=verify-full`;
+      const target = validateMigrationTarget(makeValidEnv({ DATABASE_URL: encodedUrl }));
+      assert.equal(target.databaseName, tc.decoded);
+
+      const adapter = new PostgresNodeAdapter({ connectionString: encodedUrl, nodeEnv: 'test' });
+      const pool = adapter.getPool();
+      const origConnect = pool.connect;
+      const queries: string[] = [];
+
+      (pool as any).connect = async () => ({
+        query: async (sql: string) => {
+          queries.push(sql);
+          if (sql.includes('current_database()')) {
+            return {
+              rows: [
+                {
+                  db_name: tc.decoded,
+                  schema_name: 'public',
+                  db_user: 'test_owner',
+                  neon_project_id: null,
+                  neon_branch_id: null,
+                },
+              ],
+              rowCount: 1,
+            };
+          }
+          if (sql.includes("to_regclass('public.schema_migrations')")) {
+            return { rows: [{ tbl: 'public.schema_migrations' }], rowCount: 1 };
+          }
+          if (sql.includes('SELECT version FROM public.schema_migrations')) {
+            return {
+              rows: ['001', '002', '003', '004', '005'].map((version) => ({ version })),
+              rowCount: 5,
+            };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release: () => {},
+      });
+
+      try {
+        const result = await runMigrations({
+          adapter,
+          env: makeValidEnv({ DATABASE_URL: encodedUrl }),
+        });
+        assert.equal(result.total, 5);
+        assert.equal(result.skipped.length, 5);
+        assert.equal(result.applied.length, 0);
+        assert.ok(queries[0].includes('current_database()'));
+      } finally {
+        pool.connect = origConnect;
+        await adapter.close();
+      }
+    }
+
+    for (const badEncodedDb of ['bad%ZZdb', 'veriq%2Fother', 'veriq%5Cother', 'veriq%0Adb', '%20', '%20veriq']) {
+      const badUrl = `postgresql://test_owner:${TEST_SECRET}@${TEST_HOST}:5432/${badEncodedDb}?sslmode=verify-full`;
+      assert.throws(
+        () => validateMigrationTarget(makeValidEnv({ DATABASE_URL: badUrl })),
+        (err: unknown) => {
+          assert.ok(err instanceof MigrationSafetyError);
+          assert.equal(err.message.includes(TEST_SECRET), false);
+          assert.equal(err.message.includes(badUrl), false);
+          return true;
+        },
+        `Expected rejection for malformed encoded database name "${badEncodedDb}"`
+      );
+    }
+  });
 });

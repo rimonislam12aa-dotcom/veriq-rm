@@ -204,7 +204,7 @@ export interface HealthStatus {
   backend?: 'sqlite' | 'postgres';
   corpusBackend?: 'sqlite' | 'postgres';
   corpusHealthy?: boolean;
-  adminStoreBackend?: 'sqlite';
+  adminStoreBackend?: 'sqlite' | 'postgres';
   adminStoreHealthy?: boolean;
   postgresConfigured?: boolean;
   postgresHealthy?: boolean | null;

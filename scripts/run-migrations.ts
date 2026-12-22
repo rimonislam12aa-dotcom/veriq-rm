@@ -218,8 +218,27 @@ export function validateMigrationTarget(
 
   const hostname = extractSafeHostnameFromUrl(parsed);
 
-  const rawPath = (parsed.pathname ?? '').replace(/^\/+/, '').trim();
-  if (!rawPath || rawPath.includes('/')) {
+  const rawPath = (parsed.pathname ?? '').replace(/^\/+/, '');
+  if (!rawPath) {
+    throw new MigrationSafetyError('DATABASE_URL is malformed (missing or invalid database name).');
+  }
+
+  let databaseName: string;
+  try {
+    databaseName = decodeURIComponent(rawPath);
+  } catch {
+    throw new MigrationSafetyError(
+      'DATABASE_URL is malformed (invalid percent-encoding in database name).'
+    );
+  }
+
+  if (
+    !databaseName ||
+    databaseName !== databaseName.trim() ||
+    databaseName.includes('/') ||
+    databaseName.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(databaseName)
+  ) {
     throw new MigrationSafetyError('DATABASE_URL is malformed (missing or invalid database name).');
   }
 
@@ -239,7 +258,7 @@ export function validateMigrationTarget(
     connectionString: dsn,
     hostname,
     allowedHostname,
-    databaseName: rawPath,
+    databaseName,
   };
 }
 
