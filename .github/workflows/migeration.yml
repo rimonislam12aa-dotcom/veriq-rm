@@ -1,0 +1,88 @@
+name: VERIQ Database Migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type RUN_TEST_MIGRATION to authorize test database migration'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veriq-test-database-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Guarded PostgreSQL Migration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'RUN_TEST_MIGRATION'
+
+    env:
+      NODE_ENV: production
+
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+      VERIQ_MIGRATION_CONFIRM: RUN_MIGRATIONS
+
+      VERIQ_MIGRATION_ALLOWED_HOST: ${{ secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
+
+      VERIQ_MIGRATION_BLOCKED_HOSTS: ${{ secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
+
+      VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
+
+      VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Validate required configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REQUIRED_VARS=(
+            DATABASE_URL
+            VERIQ_MIGRATION_ALLOWED_HOST
+            VERIQ_MIGRATION_BLOCKED_HOSTS
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID
+          )
+
+          for VAR_NAME in "${REQUIRED_VARS[@]}"; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              echo "::error::Required migration configuration is missing: $VAR_NAME"
+              exit 1
+            fi
+          done
+
+          echo "Required migration configuration is present."
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify migration files (offline dry-run)
+        run: npm run db:migrate -- --dry-run
+
+      - name: Execute guarded database migrations
+        run: npm run db:migrate
+
+      - name: Migration completed
+        if: success()
+        run: |
+          echo "VERIQ migration workflow completed successfully."
+          echo "Migration ledger verification was completed by the migration runner."
