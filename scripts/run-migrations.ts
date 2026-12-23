@@ -25,9 +25,13 @@ const POSITIVE_INT_RE = /^\d+$/;
 const PG_SQLSTATE_RE = /^[0-9A-Z]{5}$/;
 
 const PROD_HOST_TOKEN_RE = /(?:^|[.\-_])(prod|production)(?:$|[.\-_])/i;
+const NEON_POOLER_HOST_RE = /(?:^|[.-])pooler\./i;
 const DNS_HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/;
 const FORBIDDEN_DSN_QUERY_PARAMS = new Set(['host', 'hostaddr', 'service']);
 const INSECURE_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'no-verify']);
+const INSECURE_SSL_VALUES = new Set(['false', '0', 'no', 'off', 'no-verify']);
+const TRUTHY_COMPAT_VALUES = new Set(['true', '1', 'yes']);
+const REQUIRED_SSL_MODE = 'verify-full';
 const CONTROL_OR_SPACE_RE = /[\s\x00-\x1f\x7f]/;
 
 export class MigrationSafetyError extends Error {
@@ -72,23 +76,25 @@ export class MigrationExecutionError extends Error {
 }
 
 export interface MigrationExecutionTimeouts {
-  lockTimeoutMs: number | null;
-  statementTimeoutMs: number | null;
+  lockTimeoutMs: number;
+  statementTimeoutMs: number;
 }
 
-function parseOptionalTimeoutMs(
+function parseRequiredTimeoutMs(
   env: NodeJS.ProcessEnv,
   envName: string,
   maxMs: number
-): number | null {
+): number {
   const raw = env[envName];
   if (raw === undefined || raw.trim() === '') {
-    return null;
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${envName} must be set to a positive safe integer in milliseconds (1..${maxMs}).`
+    );
   }
   const trimmed = raw.trim();
   if (!POSITIVE_INT_RE.test(trimmed)) {
     throw new MigrationSafetyError(
-      `Migration execution blocked: ${envName} must be a positive integer in milliseconds (1..${maxMs}).`
+      `Migration execution blocked: ${envName} must be a positive safe integer in milliseconds (1..${maxMs}).`
     );
   }
   const parsed = Number.parseInt(trimmed, 10);
@@ -104,8 +110,8 @@ export function parseMigrationExecutionTimeouts(
   env: NodeJS.ProcessEnv = process.env
 ): MigrationExecutionTimeouts {
   return {
-    lockTimeoutMs: parseOptionalTimeoutMs(env, MIGRATION_LOCK_TIMEOUT_MS_ENV, MAX_LOCK_TIMEOUT_MS),
-    statementTimeoutMs: parseOptionalTimeoutMs(
+    lockTimeoutMs: parseRequiredTimeoutMs(env, MIGRATION_LOCK_TIMEOUT_MS_ENV, MAX_LOCK_TIMEOUT_MS),
+    statementTimeoutMs: parseRequiredTimeoutMs(
       env,
       MIGRATION_STATEMENT_TIMEOUT_MS_ENV,
       MAX_STATEMENT_TIMEOUT_MS
@@ -129,6 +135,8 @@ export interface ValidatedMigrationTarget {
   hostname: string;
   allowedHostname: string;
   databaseName: string;
+  expectedNeonProjectId: string;
+  expectedNeonBranchId: string;
 }
 
 export interface DatabaseIdentity {
@@ -196,17 +204,69 @@ function normalizeBareHostname(raw: string, label: string): string {
 }
 
 function parseBlockedHosts(env: NodeJS.ProcessEnv): Set<string> {
-  const raw = (env[MIGRATION_BLOCKED_HOSTS_ENV] ?? '').trim();
-  const blocked = new Set<string>();
-  if (!raw) {
-    return blocked;
+  const raw = env[MIGRATION_BLOCKED_HOSTS_ENV];
+  if (raw === undefined || raw.trim() === '') {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${MIGRATION_BLOCKED_HOSTS_ENV} is mandatory and must list Production/blocked hostnames.`
+    );
   }
+  const blocked = new Set<string>();
   for (const part of raw.split(',')) {
     const candidate = part.trim();
-    if (!candidate) continue;
-    blocked.add(normalizeBareHostname(candidate, MIGRATION_BLOCKED_HOSTS_ENV));
+    if (!candidate) {
+      throw new MigrationSafetyError(
+        `Migration execution blocked: ${MIGRATION_BLOCKED_HOSTS_ENV} contains an empty or ambiguous host entry.`
+      );
+    }
+    const normalized = normalizeBareHostname(candidate, MIGRATION_BLOCKED_HOSTS_ENV);
+    if (blocked.has(normalized)) {
+      throw new MigrationSafetyError(
+        `Migration execution blocked: ${MIGRATION_BLOCKED_HOSTS_ENV} contains duplicate or ambiguous host entries.`
+      );
+    }
+    blocked.add(normalized);
+  }
+  if (blocked.size === 0) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${MIGRATION_BLOCKED_HOSTS_ENV} must contain at least one blocked hostname.`
+    );
   }
   return blocked;
+}
+
+function parseRequiredNeonId(env: NodeJS.ProcessEnv, envName: string): string {
+  const raw = env[envName];
+  if (raw === undefined || raw.trim() === '') {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${envName} is mandatory and must be set to the exact expected Neon identifier.`
+    );
+  }
+  const trimmed = raw.trim();
+  if (/change_me/i.test(trimmed)) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${envName} contains a placeholder value.`
+    );
+  }
+  if (CONTROL_OR_SPACE_RE.test(trimmed)) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${envName} must not contain whitespace or control characters.`
+    );
+  }
+  return trimmed;
+}
+
+function parseExpectedNeonIdentity(env: NodeJS.ProcessEnv): {
+  expectedNeonProjectId: string;
+  expectedNeonBranchId: string;
+} {
+  return {
+    expectedNeonProjectId: parseRequiredNeonId(env, MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV),
+    expectedNeonBranchId: parseRequiredNeonId(env, MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV),
+  };
+}
+
+function isNeonPoolerHost(hostname: string): boolean {
+  return NEON_POOLER_HOST_RE.test(hostname);
 }
 
 function extractSafeHostnameFromUrl(parsed: URL): string {
@@ -260,10 +320,17 @@ export function validateMigrationTarget(
   }
   const allowedHostname = normalizeBareHostname(rawAllowedHost, MIGRATION_ALLOWED_HOST_ENV);
   const blockedHosts = parseBlockedHosts(env);
+  const { expectedNeonProjectId, expectedNeonBranchId } = parseExpectedNeonIdentity(env);
 
   if (isProductionDesignatedHost(allowedHostname, blockedHosts)) {
     throw new MigrationSafetyError(
       `Migration execution blocked: ${MIGRATION_ALLOWED_HOST_ENV} ("${allowedHostname}") is designated as a Production/blocked database target.`
+    );
+  }
+
+  if (isNeonPoolerHost(allowedHostname)) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: ${MIGRATION_ALLOWED_HOST_ENV} ("${allowedHostname}") is a pooler endpoint; a direct (non-pooler) endpoint is required.`
     );
   }
 
@@ -289,24 +356,65 @@ export function validateMigrationTarget(
     );
   }
 
+  const urlSslModes: string[] = [];
   for (const [key, value] of parsed.searchParams.entries()) {
     const lowerKey = key.toLowerCase();
+    const trimmedLowerValue = value.trim().toLowerCase();
     if (FORBIDDEN_DSN_QUERY_PARAMS.has(lowerKey)) {
       throw new MigrationSafetyError(
         `DATABASE_URL must not contain the "${lowerKey}" query parameter (host override is forbidden).`
       );
     }
-    if (lowerKey === 'sslmode' && INSECURE_SSL_MODES.has(value.trim().toLowerCase())) {
+    if (lowerKey === 'sslmode') {
+      urlSslModes.push(trimmedLowerValue);
+      if (INSECURE_SSL_MODES.has(trimmedLowerValue)) {
+        throw new MigrationSafetyError(
+          `Migration execution blocked: insecure sslmode "${trimmedLowerValue}" is not permitted.`
+        );
+      }
+      if (trimmedLowerValue !== REQUIRED_SSL_MODE) {
+        throw new MigrationSafetyError(
+          `Migration execution blocked: sslmode "${trimmedLowerValue || '(empty)'}" is not permitted; explicit sslmode=${REQUIRED_SSL_MODE} is required.`
+        );
+      }
+    }
+    if (lowerKey === 'ssl' && INSECURE_SSL_VALUES.has(trimmedLowerValue)) {
       throw new MigrationSafetyError(
-        `Migration execution blocked: insecure sslmode "${value.trim().toLowerCase()}" is not permitted.`
+        `Migration execution blocked: insecure ssl parameter "${trimmedLowerValue}" is not permitted.`
+      );
+    }
+    if (lowerKey === 'uselibpqcompat' && TRUTHY_COMPAT_VALUES.has(trimmedLowerValue)) {
+      throw new MigrationSafetyError(
+        'Migration execution blocked: uselibpqcompat=true is not permitted; explicit sslmode=verify-full is required.'
       );
     }
   }
 
-  const envSslMode = (env.PGSSLMODE ?? '').trim().toLowerCase();
-  if (envSslMode && INSECURE_SSL_MODES.has(envSslMode)) {
+  const rawEnvSslMode = env.PGSSLMODE;
+  const envSslMode = typeof rawEnvSslMode === 'string' ? rawEnvSslMode.trim().toLowerCase() : '';
+  if (envSslMode) {
+    if (INSECURE_SSL_MODES.has(envSslMode)) {
+      throw new MigrationSafetyError(
+        `Migration execution blocked: insecure PGSSLMODE "${envSslMode}" is not permitted.`
+      );
+    }
+    if (envSslMode !== REQUIRED_SSL_MODE) {
+      throw new MigrationSafetyError(
+        `Migration execution blocked: PGSSLMODE "${envSslMode}" is not permitted; explicit PGSSLMODE=${REQUIRED_SSL_MODE} is required.`
+      );
+    }
+  }
+
+  if (urlSslModes.length === 0 && !envSslMode) {
     throw new MigrationSafetyError(
-      `Migration execution blocked: insecure PGSSLMODE "${envSslMode}" is not permitted.`
+      `Migration execution blocked: explicit sslmode=${REQUIRED_SSL_MODE} is required via DATABASE_URL or PGSSLMODE.`
+    );
+  }
+
+  const rejectEnv = (env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase();
+  if (rejectEnv === 'false' || rejectEnv === '0' || rejectEnv === 'no') {
+    throw new MigrationSafetyError(
+      'Migration execution blocked: disabling TLS certificate verification via DATABASE_SSL_REJECT_UNAUTHORIZED is not permitted.'
     );
   }
 
@@ -342,6 +450,12 @@ export function validateMigrationTarget(
     );
   }
 
+  if (isNeonPoolerHost(hostname)) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: target hostname "${hostname}" is a pooler endpoint; a direct (non-pooler) endpoint is required.`
+    );
+  }
+
   if (hostname !== allowedHostname) {
     throw new MigrationSafetyError(
       `Migration execution blocked: target hostname "${hostname}" does not match ${MIGRATION_ALLOWED_HOST_ENV} ("${allowedHostname}").`
@@ -353,6 +467,8 @@ export function validateMigrationTarget(
     hostname,
     allowedHostname,
     databaseName,
+    expectedNeonProjectId,
+    expectedNeonBranchId,
   };
 }
 
@@ -398,38 +514,34 @@ export async function verifyConnectedDatabaseIdentity(
     );
   }
 
-  if (schemaName && schemaName !== 'public') {
+  if (schemaName !== 'public') {
     throw new MigrationSafetyError(
-      `Migration execution blocked: connected default schema "${schemaName}" is not "public".`
+      `Migration execution blocked: connected default schema "${schemaName ?? '(unavailable)'}" is not "public".`
     );
   }
 
-  const expectedProjectId = (env[MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV] ?? '').trim();
-  if (expectedProjectId) {
-    if (!neonProjectId) {
-      throw new MigrationSafetyError(
-        `Migration execution blocked: ${MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV} is configured, but server did not report neon.project_id.`
-      );
-    }
-    if (neonProjectId !== expectedProjectId) {
-      throw new MigrationSafetyError(
-        `Migration execution blocked: connected Neon project ID does not match ${MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV}.`
-      );
-    }
+  const { expectedNeonProjectId, expectedNeonBranchId } = parseExpectedNeonIdentity(env);
+
+  if (!neonProjectId) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: unable to verify Neon identity (server did not report neon.project_id).`
+    );
+  }
+  if (neonProjectId !== expectedNeonProjectId) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: connected Neon project ID does not match ${MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV}.`
+    );
   }
 
-  const expectedBranchId = (env[MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV] ?? '').trim();
-  if (expectedBranchId) {
-    if (!neonBranchId) {
-      throw new MigrationSafetyError(
-        `Migration execution blocked: ${MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV} is configured, but server did not report neon.branch_id.`
-      );
-    }
-    if (neonBranchId !== expectedBranchId) {
-      throw new MigrationSafetyError(
-        `Migration execution blocked: connected Neon branch ID does not match ${MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV}.`
-      );
-    }
+  if (!neonBranchId) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: unable to verify Neon identity (server did not report neon.branch_id).`
+    );
+  }
+  if (neonBranchId !== expectedNeonBranchId) {
+    throw new MigrationSafetyError(
+      `Migration execution blocked: connected Neon branch ID does not match ${MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV}.`
+    );
   }
 
   return {
@@ -550,7 +662,11 @@ export async function runMigrations(options?: {
   let ownsAdapter = false;
 
   if (!adapter) {
-    adapter = new PostgresNodeAdapter({ connectionString: target.connectionString, env });
+    adapter = new PostgresNodeAdapter({
+      connectionString: target.connectionString,
+      nodeEnv: 'production',
+      env,
+    });
     ownsAdapter = true;
   }
 
@@ -589,17 +705,14 @@ export async function runMigrations(options?: {
     // Independently confirm server-side database identity before any schema query or migration
     await verifyConnectedDatabaseIdentity(client, target, env);
 
-    // Apply session-level timeouts ONLY when explicitly configured so default query order stays unchanged
-    if (timeouts.lockTimeoutMs !== null) {
-      currentStage = 'set_lock_timeout';
-      await client.query(`SET lock_timeout = '${timeouts.lockTimeoutMs}ms';`);
-      appliedLockTimeout = true;
-    }
-    if (timeouts.statementTimeoutMs !== null) {
-      currentStage = 'set_statement_timeout';
-      await client.query(`SET statement_timeout = '${timeouts.statementTimeoutMs}ms';`);
-      appliedStatementTimeout = true;
-    }
+    // Mandatory session-level timeouts are always applied after identity verification and reset in finally
+    currentStage = 'set_lock_timeout';
+    await client.query(`SET lock_timeout = '${timeouts.lockTimeoutMs}ms';`);
+    appliedLockTimeout = true;
+
+    currentStage = 'set_statement_timeout';
+    await client.query(`SET statement_timeout = '${timeouts.statementTimeoutMs}ms';`);
+    appliedStatementTimeout = true;
 
     currentStage = 'table_check';
     const tableCheck = await client.query<{ tbl: string | null }>(

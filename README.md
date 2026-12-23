@@ -140,29 +140,37 @@ Instead of acting as an ungrounded chatbot, VERIQ separates **live multi-channel
 
 > **Security Rule:** Private credentials (`GEMINI_API_KEY`, `DATABASE_URL`, `DATABASE_URL_READONLY`, `NCBI_CONTACT_EMAIL`) must **only** be configured on the backend server. Never prefix private values with `VITE_`.
 >
-> **Production Migration Guard Warning:** Never configure `VERIQ_MIGRATION_CONFIRM`, `VERIQ_MIGRATION_ALLOWED_HOST`, `VERIQ_MIGRATION_BLOCKED_HOSTS`, `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID`, or `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID` on **Render Production web or worker services**. These variables are strictly for controlled, manual CLI runs of `scripts/run-migrations.ts` against an explicitly approved non-production database.
+> **Production Migration Guard Warning:** Never configure `VERIQ_MIGRATION_CONFIRM`, `VERIQ_MIGRATION_ALLOWED_HOST`, `VERIQ_MIGRATION_BLOCKED_HOSTS`, `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID`, `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID`, `VERIQ_MIGRATION_LOCK_TIMEOUT_MS`, or `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS` on **Render Production web or worker services**. These variables are strictly for controlled, manual CLI runs of `scripts/run-migrations.ts` against an explicitly approved non-production database.
 
 | Variable | Scope | Required | Default | Description |
 |---|---|---|---|---|
-| `GEMINI_API_KEY` | Backend (Private) | **Yes** | — | Server-side API key for Gemini Search & Investigation synthesis |
+| `GEMINI_API_KEY` | Backend (Private) | Local dev / AI features | — | Server-side API key for Gemini Search & Investigation synthesis (app health starts without it) |
 | `ALLOWED_ORIGIN` | Backend (Private) | Split hosting | `""` | Comma-separated allowed frontend origins for CORS (e.g. `https://<user>.github.io`). Use scheme + host only, no path |
 | `APP_URL` | Backend (Private) | No | `""` | Public URL of the deployed backend/unified app (also accepted by CORS allowlist) |
 | `ENABLE_GEMINI_GROUNDING` | Backend (Private) | No | `false` | Set `"true"` to enable Gemini Google Search Grounding (off by default to protect free-tier quota) |
 | `NCBI_CONTACT_EMAIL` | Backend (Private) | No | `""` | Optional maintainer email sent server-side to NCBI E-utilities (PubMed works publicly without a key at <= 3 req/s) |
 | `VERIQ_STORAGE_BACKEND` | Backend (Private) | No | `"postgres"` | Storage backend (`"postgres"` default; set `"sqlite"` only for explicit local/offline runs) |
-| `DATABASE_URL` | Backend (Private) | Postgres mode | — | PostgreSQL connection string (`postgresql://...`; alternative standard `PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`/`PGSSLMODE` vars also supported) |
+| `DATABASE_URL` | Backend (Private) | Postgres mode / **Migration exec** | — | PostgreSQL connection string (`postgresql://...`). For real migrations, must point to a **direct (non-pooler)** endpoint with explicit `sslmode=verify-full` (or `PGSSLMODE=verify-full`) |
+| `PGHOST`, `PGDATABASE` | Backend (Private) | If `DATABASE_URL` unset | — | Standard libpq fallback host and database name used when `DATABASE_URL` is unset (still subject to all migration safety guards) |
+| `PGPORT` | Backend (Private) | No | `5432` | Standard libpq port (`1..65535`) used when `DATABASE_URL` is unset |
+| `PGUSER`, `PGPASSWORD` | Backend (Private) | Role auth (if `DATABASE_URL` unset) | — | Standard libpq role name and password used when `DATABASE_URL` is unset |
+| `PGSSLMODE` | Backend (Private) | **Migration exec** (if DSN omits `sslmode`) | — | For real migration execution, only `verify-full` is permitted (`disable`/`allow`/`prefer`/`no-verify`/`require`/`verify-ca` are rejected; if both DSN `sslmode` and `PGSSLMODE` are set, both must equal `verify-full`) |
+| `DATABASE_SSL_REJECT_UNAUTHORIZED` | Backend (Private) | No (forbidden to disable) | — | Must **not** be set to `false`, `0`, or `no`; explicitly rejected by the migration runner and production PostgreSQL adapter |
 | `DATABASE_URL_READONLY` | Backend (Private) | No | — | Optional dedicated read-only PostgreSQL DSN for corpus retrieval (fails closed if set but invalid; never falls back to `DATABASE_URL`) |
-| `VERIQ_MIGRATION_CONFIRM` | CLI Only (`scripts/run-migrations.ts`) | Migration exec | — | Must equal `"RUN_MIGRATIONS"` to run migrations (not needed for `--dry-run`). **Never set on Render Production web/worker services** |
-| `VERIQ_MIGRATION_ALLOWED_HOST` | CLI Only (`scripts/run-migrations.ts`) | Migration exec | — | Exact approved non-production bare Test DB hostname (no scheme, port, wildcard, path, or credentials). **Never set on Render Production web/worker services** |
-| `VERIQ_MIGRATION_BLOCKED_HOSTS` | CLI Only (`scripts/run-migrations.ts`) | No | `""` | Optional comma-separated hostnames explicitly denied by the migration runner |
-| `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID` | CLI Only (`scripts/run-migrations.ts`) | No | `""` | Optional exact server-reported `neon.project_id` check before running migrations |
-| `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID` | CLI Only (`scripts/run-migrations.ts`) | No | `""` | Optional exact server-reported `neon.branch_id` check before running migrations |
+| `VERIQ_MIGRATION_CONFIRM` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Must equal `"RUN_MIGRATIONS"` to run migrations (not needed for `--dry-run`). **Never set on Render Production** |
+| `VERIQ_MIGRATION_ALLOWED_HOST` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Exact approved non-production **direct (non-pooler)** bare hostname (no scheme, port, wildcard, path, or credentials). Pooler endpoints are rejected |
+| `VERIQ_MIGRATION_BLOCKED_HOSTS` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Comma-separated bare Production/blocked hostnames explicitly denied (no empty, malformed, or duplicate entries; target must not match) |
+| `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Exact server-reported `neon.project_id` verified before running any SQL (fails closed if missing or mismatched) |
+| `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Exact server-reported `neon.branch_id` verified before running any SQL (fails closed if missing or mismatched) |
+| `VERIQ_MIGRATION_LOCK_TIMEOUT_MS` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Positive safe integer in milliseconds (`1..300000`; e.g., `5000`). Always applied and `RESET` after run |
+| `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS` | CLI Only (`scripts/run-migrations.ts`) | **Migration exec** | — | **Mandatory.** Positive safe integer in milliseconds (`1..3600000`; e.g., `60000`). Always applied and `RESET` after run |
 | `PORT` | Backend (Server) | No | `3000` | HTTP listen port |
-| `NODE_ENV` | Backend (Server) | Production | `development` | Set `"production"` to serve prebuilt `dist/` assets |
+| `NODE_ENV` | Backend (Server) | Production | `development` | Set `"production"` to serve prebuilt `dist/` assets (migration runner internally enforces production-mode TLS regardless of shell `NODE_ENV`) |
 | `VITE_API_BASE_URL` | Frontend (Public) | Split hosting | `""` | Public backend origin URL baked into static frontend (e.g. `https://veriq-api.onrender.com`). Leave empty for unified hosting |
 | `VITE_BASE_PATH` | Frontend (Public) | Subpath hosting | `"/"` | Public asset base path (e.g. `"/veriq/"` for GitHub Pages project sites) |
 
-> See `.env.example` for optional `PG*` connection params, TLS CA overrides (`DATABASE_SSL_CA`, `DATABASE_SSL_CA_FILE`), Phase 2 admin auth (`ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH`, `JWT_SECRET`), crawler worker (`CRAWLER_WORKER_URL`, `CRAWLER_WORKER_HMAC_SECRET`), and offline SCRAM role-provisioning verifier variables.
+> **Connection-free dry-run:** `node --import tsx scripts/run-migrations.ts --dry-run` requires **none** of the database, TLS, confirmation, host allowlist/blocklist, Neon identity, or timeout variables above — it opens zero database connections and runs static SQL checks only.  
+> See `.env.example` for optional TLS CA/cert overrides (`DATABASE_SSL_CA`, `DATABASE_SSL_CA_FILE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`), explicit local SQLite overrides (`CRAWLER_DATA_DIR`, `VERIQ_SQLITE_PATH`), local Docker Postgres bootstrap vars (`POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `VERIQ_PG_PORT`), Phase 2 admin auth (`ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH`, `JWT_SECRET`), crawler worker (`CRAWLER_WORKER_URL`, `CRAWLER_WORKER_HMAC_SECRET`), and offline SCRAM role-provisioning verifier variables.
 
 ---
 
@@ -231,10 +239,36 @@ VERIQ-এর Phase 2.3C হলো Database Governance, Historical Recovery, Evid
 ### PostgreSQL 18.7 Schema, Migration Guard & Security Verification
 - Offline SQL & role static checks run automatically in `tests/dbSchemaStatic.test.ts`, and migration safety guard tests run in `tests/migrationSafetyGuard.test.ts`.
 - Full live PostgreSQL 18.7 migration (`001`–`005`), `SCRAM-SHA-256` authentication, least-privilege ACL (`veriq_crawler_rw`, `veriq_api_ro`, `veriq_api_admin`), weighted FTS, concurrency lock, and `pg_dump`/`pg_restore` verification runs inside GitHub Actions via `.github/workflows/pg16-verify.yml` (`scripts/verify-pg16.sh`; legacy `pg16` filenames retained for compatibility).
-- `scripts/run-migrations.ts` (`npm run db:migrate`) is fail-closed by default and refuses to open a database connection unless `VERIQ_MIGRATION_CONFIRM=RUN_MIGRATIONS` and an exact approved non-production `VERIQ_MIGRATION_ALLOWED_HOST` are set (optional additional guards: `VERIQ_MIGRATION_BLOCKED_HOSTS`, `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID`, `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID`). `--dry-run` is completely connection-free and performs static checks only. Never configure these migration guard variables on Render runtime services or enable automatic migrations on startup.
+- `scripts/run-migrations.ts` (`npm run db:migrate`) is **fail-closed** and refuses to open a database connection unless **all** Phase 3E mandatory guards are set and valid:
+  - `DATABASE_URL` (or `PGHOST` + `PGDATABASE` with optional `PGPORT`/`PGUSER`/`PGPASSWORD`) pointing to a **direct (non-pooler)** endpoint with explicit `sslmode=verify-full` (or `PGSSLMODE=verify-full`). Weaker/insecure/duplicate TLS modes, `ssl=false|0|no|off|no-verify`, `uselibpqcompat=true|1|yes`, and `DATABASE_SSL_REJECT_UNAUTHORIZED=false|0|no` are rejected.
+  - `VERIQ_MIGRATION_CONFIRM=RUN_MIGRATIONS`
+  - `VERIQ_MIGRATION_ALLOWED_HOST` (exact approved non-production direct bare hostname; pooler hostnames are rejected)
+  - `VERIQ_MIGRATION_BLOCKED_HOSTS` (mandatory non-empty comma-separated Production/blocked bare hostnames; no empty, malformed, or duplicate entries)
+  - `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID` and `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID` (mandatory; verified server-side via `neon.project_id` and `neon.branch_id` before any migration SQL runs)
+  - `VERIQ_MIGRATION_LOCK_TIMEOUT_MS` (`1..300000`) and `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS` (`1..3600000`) (mandatory positive safe integers; always applied after identity verification and `RESET` on cleanup)
+  - `--dry-run` is completely connection-free and performs static SQL checks only.
+  - On migration failure, the runner issues `ROLLBACK;`, reports version/filename/SQLSTATE/rollback status with secret redaction, and destroys the client if rollback or timeout reset fails.
+
+### Manual-Only Migration Policy & Execution Boundaries
+- **No automatic migrations:** VERIQ does **not** run database migrations automatically during builds, server startup (`server.ts` / `server/phase2Db.ts`), or Render deployments (`render.yaml` has no `preDeployCommand`).
+- **CI dry-run does not touch Neon:** `.github/workflows/ci.yml` executes `node --import tsx scripts/run-migrations.ts --dry-run` only (zero database connections).
+- **Docker verification is disposable and local:** `.github/workflows/pg16-verify.yml` runs against a temporary ephemeral `postgres:18.7-alpine` container destroyed when the job finishes — it does not migrate Neon.
+- **Separate explicit authorizations required:** Running migrations on a **Neon Test Branch** and running migrations on **Neon Production** are separate decisions, each requiring explicit approval. **Production migration is NOT currently authorized.**
+- **Never set migration variables on Render Production:** Keep all `VERIQ_MIGRATION_*` variables strictly out of Render runtime services.
+
+### Beginner-Friendly Migration Preparation Guide
+Before anyone runs a real database migration on an approved **Neon Test Branch**:
+1. **Confirm the branch safely (read-only first):** Check in the Neon Console which branch is Test vs Production, and run the read-only audit script (`db/audit/neon_test_branch_readonly_audit.sql` Block A) with `psql -v ON_ERROR_STOP=1` to confirm what already exists in the database.
+2. **Create recoverable backups:** Follow `docs/DATABASE_BACKUP_AND_RECOVERY.md` to take a Neon branch snapshot, capture an external `pg_dump -Fc` backup from the direct endpoint, generate and verify its SHA-256 checksum, and inspect the archive TOC (`pg_restore --list`).
+3. **Run the safe offline check:** Execute `node --import tsx scripts/run-migrations.ts --dry-run` locally to confirm migration files `001`–`005` pass static checks with zero database connections.
+4. **Prepare a direct non-pooler connection and all mandatory guards:** Obtain the Test Branch's direct (non-pooler) hostname with `sslmode=verify-full`, the Production direct and pooler hostnames for `VERIQ_MIGRATION_BLOCKED_HOSTS`, the exact Neon Project ID and Test Branch ID, and explicit positive timeouts (`VERIQ_MIGRATION_LOCK_TIMEOUT_MS=5000`, `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS=60000`).
+5. **Get explicit approval before running:** Export those variables only in your temporary local shell (never save them in `.env` or Git), set `VERIQ_MIGRATION_CONFIRM=RUN_MIGRATIONS`, and run `npm run db:migrate` only after explicit sign-off.
+6. **Verify afterwards:** Re-run the read-only audit to confirm `001`–`005` in `public.schema_migrations`, provision least-privilege roles via `db/roles/provision_all_roles.sql`, and verify Render Test `/api/health`. Do not touch Production.
+
+### Additional Runtime & Tooling Notes
 - Optional Python PostgreSQL dependencies are declared in `requirements.txt` (`psycopg[binary]`, `psycopg-pool`).
 - Runtime storage selection routes through `VERIQ_STORAGE_BACKEND` (default `postgres`; explicit `sqlite` is available for local development/testing). Selecting `postgres` requires a valid `DATABASE_URL` and fails closed without falling back to SQLite. Node.js Phase 2 admin/audit persistence (`server/phase2Db.ts`) supports both `Phase2PostgresStore` and SQLite. In the Python crawler worker (`crawler/worker.py`), startup/heartbeat maintenance and `GET /health` work with both SQLite and PostgreSQL adapters, whereas PostgreSQL job-queue execution (`run_crawl_job`) intentionally fails closed with `POSTGRES_JOB_LIFECYCLE_UNSUPPORTED` until full `crawl_jobs`/`audit_logs` lifecycle support is implemented.
-- Backup, restore drill, and rollback procedures are documented in `docs/DATABASE_BACKUP_AND_RECOVERY.md`.
+- Backup, restore drill, SHA-256 checksum verification, and rollback procedures are documented in `docs/DATABASE_BACKUP_AND_RECOVERY.md`.
 - Generate PostgreSQL `SCRAM-SHA-256` verifiers offline via `npx tsx scripts/hash-pg-scram.ts` (see `docs/HYBRID_DATABASE_SETUP_BN.md`).
 
 ---

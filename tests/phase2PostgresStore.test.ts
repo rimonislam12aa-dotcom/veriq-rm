@@ -272,12 +272,20 @@ describe('PostgreSQL migration runner (001..005)', () => {
                 db_name: 'veriq_hybrid',
                 schema_name: 'public',
                 db_user: 'veriq_admin',
-                neon_project_id: null,
-                neon_branch_id: null,
+                neon_project_id: 'proj_test',
+                neon_branch_id: 'br_test',
               },
             ],
             rowCount: 1,
           };
+        }
+        if (
+          sql.startsWith('SET lock_timeout =') ||
+          sql.startsWith('SET statement_timeout =') ||
+          sql === 'RESET lock_timeout;' ||
+          sql === 'RESET statement_timeout;'
+        ) {
+          return { rows: [], rowCount: 0 };
         }
         if (sql.includes("to_regclass('public.schema_migrations')")) {
           return { rows: [{ tbl: 'schema_migrations' }], rowCount: 1 };
@@ -303,8 +311,13 @@ describe('PostgreSQL migration runner (001..005)', () => {
       const res = await runMigrations({
         adapter,
         env: {
-          DATABASE_URL: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid',
+          DATABASE_URL: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid?sslmode=verify-full',
           VERIQ_MIGRATION_ALLOWED_HOST: '127.0.0.1',
+          VERIQ_MIGRATION_BLOCKED_HOSTS: 'ep-blocked-prod.us-east-2.aws.neon.tech',
+          VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: 'proj_test',
+          VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: 'br_test',
+          VERIQ_MIGRATION_LOCK_TIMEOUT_MS: '5000',
+          VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS: '60000',
           VERIQ_MIGRATION_CONFIRM: 'RUN_MIGRATIONS',
         } as NodeJS.ProcessEnv,
       });

@@ -21,6 +21,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "cors": "2.8.6",
     "dotenv": "^17.2.3",
+    "drizzle-orm": "0.45.4",
     "express": "^4.21.2",
     "helmet": "^9.0.0",
     "jose": "^6.3.1",
@@ -39,6 +40,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "drizzle-kit": "0.31.11",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2"
   },

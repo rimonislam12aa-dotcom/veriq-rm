@@ -79,7 +79,12 @@ pg_dump \
 
 - `--no-owner --no-acl` keeps dumps portable across Neon branches/databases where owner names differ, while explicit least-privilege roles and grants are re-applied via `db/roles/provision_all_roles.sql`.
 - Custom format (`-Fc`) preserves schema DDL, constraints, indexes, generated full-text search vectors (`search_vector_en`, `search_vector_simple`), and data.
-- Store dump files outside the repository (`.gitignore` excludes `*.dump` and `backups/`) with encryption at rest (e.g., AES-256).
+- **Backup archive handling & safe external storage:**
+  - Write dumps directly to a dedicated, restricted-access directory **outside the repository** (`.gitignore` excludes `*.dump` and `backups/`). Set restrictive permissions immediately (`umask 077` / `chmod 600` on both the `.dump` archive and its `.sha256` sidecar).
+  - Never commit dump files, TOC listings, checksums containing sensitive metadata, or logs to Git.
+  - Encrypt archives at rest (AES-256 via managed KMS/object storage SSE or operator-managed encryption such as `gpg --symmetric --cipher-algo AES256` / `age`) and store an off-platform copy in versioned, access-controlled external storage separate from the Neon project.
+  - Generate a **SHA-256 checksum** immediately after creating the archive (before transfer or encryption, and separately for the encrypted artifact when encrypted at rest) — see Section 4A.
+  - Retain archives according to the approved recovery retention policy; record backup timestamp (UTC), source branch ID, database name, PostgreSQL version, operator identity, storage path (never credentials), and checksum value.
 
 ### C. Neon Branching & Point-In-Time Recovery (PITR)
 
@@ -100,9 +105,9 @@ Follow these mandatory checkpoints before and after any schema migration on stag
 ### Checkpoint 1 — Pre-Migration Baseline & Backup
 1. Run the standalone read-only catalog audit SQL (`db/audit/neon_test_branch_readonly_audit.sql` for `migration-test`, or `db/audit/neon_production_readonly_audit.sql` for Production — both use `BEGIN READ ONLY; ... ROLLBACK;` and resolve `SQL-01`–`SQL-08`) plus optionally `scripts/phase0-db-diagnostic.ts` against the target branch. When running via `psql`, always pass **`-v ON_ERROR_STOP=1`** so execution halts immediately on any unexpected SQL error instead of silently continuing with aborted-transaction (`25P02`) skips across subsequent audit queries. Record PostgreSQL version, extensions (`pgcrypto`, `pg_trgm`), all public tables, `crawler_workers` vs `crawl_workers` status, roles/memberships/ACLs/`pg_default_acl`, and `public.schema_migrations` existence/shape (only run Block B ledger row read if Query A19/A12 confirms existence and caller `SELECT` privilege).
 2. Create a labeled **pre-migration Neon branch snapshot** (e.g., `pre-mig-<YYYYMMDD-UTC>`).
-3. Capture a full logical backup (`pg_dump -Fc`) via the **direct** endpoint using the owner or `veriq_backup_ro` role, and immediately inspect its archive Table of Contents (see Section 4A).
+3. Capture a full logical backup (`pg_dump -Fc`) via the **direct** endpoint using the owner or `veriq_backup_ro` role, generate its SHA-256 checksum, verify the checksum, and immediately inspect its archive Table of Contents (see Section 4A and 4B).
 4. Record pre-migration row counts for all existing tables in `public` (expected 9 for `001`–`005`: `crawl_domains`, `crawl_urls`, `documents`, `crawl_runs`, `crawl_jobs`, `revoked_tokens`, `audit_logs`, `crawler_workers`, `schema_migrations`).
-5. Confirm that `db/migrations/` changes are being applied in strict order (`001` → `002` → `003` → `004` → `005`). *(Optional safety timeouts: `scripts/run-migrations.ts` supports `VERIQ_MIGRATION_LOCK_TIMEOUT_MS` and `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS` — both disabled by default so existing test behavior is preserved; recommended values for staging/busy windows are e.g. `5000` and `60000`.)*
+5. Confirm that `db/migrations/` changes are being applied in strict order (`001` → `002` → `003` → `004` → `005`). *(Phase 3E mandatory safety timeouts: `scripts/run-migrations.ts` **requires** positive safe integer values for both `VERIQ_MIGRATION_LOCK_TIMEOUT_MS` (1..300000) and `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS` (1..3600000); recommended values for staging/busy windows are `5000` and `60000`.)*
 
 ### Checkpoint 2 — Post-Migration Verification & Recovery Hold
 1. Confirm `public.schema_migrations` lists the expected versions (`001,002,003,004,005`) with no unexpected errors.
@@ -118,9 +123,30 @@ Follow these mandatory checkpoints before and after any schema migration on stag
 
 ## 4. Backup Integrity & Restore Verification Procedures
 
-### A. Archive Table-of-Contents (TOC) Validation
+### A. SHA-256 Checksum Generation & Verification
 
-Immediately after creating any `.dump` file, verify it is readable and contains all core VERIQ objects:
+> **Note:** Documentation only — do **not** run backup/restore commands against live Neon until explicitly authorized.
+
+Immediately after creating a `.dump` archive (and again after downloading or retrieving it before any restore drill), generate and verify a SHA-256 checksum sidecar:
+
+```bash
+# 1. Generate SHA-256 checksum sidecar immediately after pg_dump completes
+cd /backups
+sha256sum "veriq_pg18_latest.dump" > "veriq_pg18_latest.dump.sha256"
+chmod 600 "veriq_pg18_latest.dump" "veriq_pg18_latest.dump.sha256"
+
+# 2. Verify checksum integrity before upload, archival, or restore (exits non-zero on mismatch)
+sha256sum --check "veriq_pg18_latest.dump.sha256"
+```
+
+- On macOS (if `sha256sum` is unavailable), use `shasum -a 256` to generate and `shasum -a 256 -c` to verify.
+- **Stop immediately on checksum mismatch** — do not proceed with migration or restore from a corrupted or tampered archive.
+- If the archive is encrypted before off-platform storage (e.g., `veriq_pg18_latest.dump.enc`), record SHA-256 checksums for **both** the plaintext archive (stored alongside encrypted metadata) and the encrypted object (verified upon download before decryption).
+- Store checksum records separately from the backup file (e.g., in the change-ticket evidence log or immutable audit record) so silent bit-rot or unauthorized replacement is detectable.
+
+### B. Archive Table-of-Contents (TOC) Validation
+
+After checksum verification passes, confirm the `.dump` archive is readable and contains all core VERIQ objects:
 
 ```bash
 pg_restore --list "/backups/veriq_pg18_latest.dump" > /tmp/veriq_dump_toc.txt
@@ -139,10 +165,11 @@ Confirm the TOC includes all **9 tables** and core database objects:
 - Indexes including `idx_documents_search_en`, `idx_documents_search_simple`, `idx_crawl_jobs_single_active`, `idx_crawl_urls_frontier_eligible`
 - Function `veriq_set_updated_at`
 
-### B. Isolated Restore Drill (Never Test Restore Over Production)
+### C. Isolated Restore Drill (Never Test Restore Over Production)
 
-1. Provision an empty, disposable target database or Neon test branch (using the direct endpoint and owner/migration role).
-2. Restore with strict error handling:
+1. Verify `sha256sum --check` passes on the retrieved archive before restoring (Section 4A).
+2. Provision an empty, disposable target database or Neon test branch (using the direct endpoint and owner/migration role).
+3. Restore with strict error handling:
    ```bash
    pg_restore \
      --exit-on-error \
@@ -151,12 +178,25 @@ Confirm the TOC includes all **9 tables** and core database objects:
      --dbname="$RESTORE_TARGET_DATABASE_URL" \
      "/backups/veriq_pg18_latest.dump"
    ```
-3. Verify `public.schema_migrations` matches the source versions (`001`–`005` once all five are applied).
-4. Compare row counts on all 9 tables between source and restored database (`COUNT(*)` exact match for static snapshots).
-5. Verify required extensions (`pgcrypto`, `pg_trgm`) and `veriq_set_updated_at()` security attributes (`prosecdef = false`, `search_path=pg_catalog, public`).
-6. Re-apply least-privilege roles via `psql` (`db/roles/provision_all_roles.sql`) on the direct endpoint and validate negative permission denials for `veriq_api_ro`, `veriq_crawler_rw`, and `veriq_api_admin`.
-7. Validate read-only connectivity over verified TLS (`sslmode=verify-full` + `pg_catalog.pg_stat_ssl`), `SELECT 1 AS health;`, and application `/api/health` against the restored staging instance.
-8. Destroy or clean up temporary test artifacts (`/tmp/veriq_dump_toc.txt` and disposable restore DB/branch) once evidence is recorded.
+4. Verify `public.schema_migrations` matches the source versions (`001`–`005` once all five are applied).
+5. Compare row counts on all 9 tables between source and restored database (`COUNT(*)` exact match for static snapshots).
+6. Verify required extensions (`pgcrypto`, `pg_trgm`) and `veriq_set_updated_at()` security attributes (`prosecdef = false`, `search_path=pg_catalog, public`).
+7. Re-apply least-privilege roles via `psql` (`db/roles/provision_all_roles.sql`) on the direct endpoint and validate negative permission denials for `veriq_api_ro`, `veriq_crawler_rw`, and `veriq_api_admin`.
+8. Validate read-only connectivity over verified TLS (`sslmode=verify-full` + `pg_catalog.pg_stat_ssl`), `SELECT 1 AS health;`, and application `/api/health` against the restored staging instance.
+9. Destroy or clean up temporary test artifacts (`/tmp/veriq_dump_toc.txt` and disposable restore DB/branch) once evidence is recorded.
+
+### D. Restore Drill Evidence Requirements
+
+Before authorizing any production schema change, retain a **redacted** restore drill evidence record (zero DSNs, passwords, tokens, or row-level PII) containing:
+- Backup date/time (UTC), operator identifier, and Neon source Project ID / Branch ID (non-secret identifiers only).
+- `pg_dump` / `pg_restore` / `psql` client major/minor versions (must match PostgreSQL 18.x).
+- Archive filename, byte size, encryption method used, external storage tier/retention window, and verified **SHA-256 checksum** (plus `sha256sum --check` `OK` result).
+- Redacted `pg_restore --list` TOC confirmation listing all 9 canonical tables, core indexes, and `veriq_set_updated_at`.
+- Disposable restore target Branch ID / database name (confirming it is **not** Production) and `pg_restore --exit-on-error` exit code `0`.
+- Total restore elapsed duration (validates actual RTO).
+- `public.schema_migrations` version list and exact per-table row count comparison (source vs restored).
+- Extension (`pgcrypto`, `pg_trgm`) and least-privilege role/negative-denial verification summary.
+- Confirmation of temporary artifact cleanup and disposable target deletion.
 
 *(Note: Automated backup/restore TOC and disposable restore testing exist in `scripts/verify-pg16.sh` Step 9 for the isolated CI `postgres:18.7-alpine` container; hosted Neon backup/restore drills remain **`PENDING`**.)*
 
@@ -200,15 +240,15 @@ Use this checklist when explicitly authorized to run migrations on the isolated 
    ```
 
 ### Execution (Direct Non-Pooler Endpoint, TLS `verify-full`)
-Set all safety guard variables explicitly (never save in `.env`, never commit, never set on Render Production):
-- `DATABASE_URL` — direct (non-pooler) Test Branch DSN with `sslmode=verify-full` and owner/migration role.
+Set **all mandatory** safety guard variables explicitly (never save in `.env`, never commit, never set on Render Production). Since Phase 3E, `scripts/run-migrations.ts` fails closed before opening a connection if any variable below is missing, empty, malformed, duplicated, or designates a pooler/Production endpoint or weaker TLS mode:
+- `DATABASE_URL` — direct (non-pooler) Test Branch DSN with **explicit `sslmode=verify-full`** (or `PGSSLMODE=verify-full` with no weakening overrides such as `ssl=false`, `uselibpqcompat=true`, or `DATABASE_SSL_REJECT_UNAUTHORIZED=false`) and owner/migration role.
 - `VERIQ_MIGRATION_CONFIRM=RUN_MIGRATIONS`
-- `VERIQ_MIGRATION_ALLOWED_HOST=<exact-test-branch-direct-hostname>`
-- `VERIQ_MIGRATION_BLOCKED_HOSTS=<exact-production-direct-hostname>,<exact-production-pooler-hostname>`
-- `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID=<neon-project-id>`
-- `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID=<test-branch-id>`
-- *(Optional recommended)* `VERIQ_MIGRATION_LOCK_TIMEOUT_MS=5000`
-- *(Optional recommended)* `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS=60000`
+- `VERIQ_MIGRATION_ALLOWED_HOST=<exact-test-branch-direct-hostname>` *(pooler hostnames are rejected)*
+- `VERIQ_MIGRATION_BLOCKED_HOSTS=<exact-production-direct-hostname>,<exact-production-pooler-hostname>` *(mandatory; no empty/duplicate/malformed entries)*
+- `VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID=<neon-project-id>` *(mandatory; verified server-side)*
+- `VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID=<test-branch-id>` *(mandatory; verified server-side)*
+- `VERIQ_MIGRATION_LOCK_TIMEOUT_MS=5000` *(mandatory positive safe integer, `1..300000`)*
+- `VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS=60000` *(mandatory positive safe integer, `1..3600000`)*
 
 Run:
 ```bash
