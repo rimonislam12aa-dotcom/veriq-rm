@@ -368,6 +368,14 @@ test('Phase 2.3A migration defines persistent frontier columns, crawler_workers 
   assert.match(mig004, /CREATE TABLE IF NOT EXISTS public\.crawler_workers/i);
   assert.match(mig004, /idx_crawl_urls_frontier_eligible/i);
   assert.match(mig004, /idx_crawl_urls_processing_lease/i);
+  assert.match(
+    mig004,
+    /CREATE OR REPLACE FUNCTION public\.veriq_set_updated_at\(\)\s+RETURNS TRIGGER\s+LANGUAGE plpgsql\s+SECURITY INVOKER\s+SET search_path = pg_catalog,\s*public/is
+  );
+  assert.match(
+    mig004,
+    /CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at\s+BEFORE UPDATE ON public\.crawler_workers\s+FOR EACH ROW EXECUTE FUNCTION public\.veriq_set_updated_at\(\);/is
+  );
   assert.match(mig004, /GRANT SELECT, INSERT, UPDATE ON TABLE public\.crawler_workers TO veriq_crawler_rw/i);
   assert.match(mig004, /REVOKE ALL ON TABLE public\.crawler_workers FROM veriq_api_ro/i);
   assert.match(mig004, /GRANT SELECT ON TABLE public\.crawler_workers TO veriq_api_admin/i);
@@ -377,6 +385,7 @@ test('Phase 2.3A migration defines persistent frontier columns, crawler_workers 
   assert.match(verifyScript, /004_phase23a_persistent_frontier\.sql/);
   assert.match(verifyScript, /crawler_workers[\s\S]*veriq_api_ro/);
   assert.match(verifyScript, /veriq_api_admin[\s\S]*crawler_workers/);
+  assert.match(verifyScript, /trg_crawler_workers_updated_at/);
 });
 
 test('Phase 2.3B migration defines fetched_url, authors_json, metadata_json, constraints, and verification wiring', () => {
@@ -392,6 +401,14 @@ test('Phase 2.3B migration defines fetched_url, authors_json, metadata_json, con
 
   assert.doesNotMatch(mig005, /SECURITY\s+DEFINER/i);
   assert.match(mig005, /to_regclass\('public\.documents'\)\s+IS NULL/i);
+  assert.match(
+    mig005,
+    /CREATE OR REPLACE FUNCTION public\.veriq_set_updated_at\(\)\s+RETURNS TRIGGER\s+LANGUAGE plpgsql\s+SECURITY INVOKER\s+SET search_path = pg_catalog,\s*public/is
+  );
+  assert.match(
+    mig005,
+    /CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at\s+BEFORE UPDATE ON public\.crawler_workers\s+FOR EACH ROW EXECUTE FUNCTION public\.veriq_set_updated_at\(\);/is
+  );
   assert.match(mig005, /fetched_url\s+TEXT/i);
   assert.match(mig005, /authors_json\s+JSONB\s+NOT NULL\s+DEFAULT\s+'\[\]'::jsonb/i);
   assert.match(mig005, /metadata_json\s+JSONB/i);
@@ -402,7 +419,9 @@ test('Phase 2.3B migration defines fetched_url, authors_json, metadata_json, con
 
   const verifyScript = readRepoFile('scripts/verify-pg16.sh');
   assert.match(verifyScript, /005_phase23b_metadata_enrichment\.sql/);
-  assert.match(verifyScript, /001,002,003,004,005/);
+  assert.match(verifyScript, /006_anonymous_investigation_history\.sql/);
+  assert.match(verifyScript, /001,002,003,004,005,006/);
+  assert.match(verifyScript, /RESTORED_MIGS="\s*=\s*"\$\{#MIGRATION_FILES\[@\]\}"|\[ "\$RESTORED_MIGS" = "\$\{#MIGRATION_FILES\[@\]\}" \]/);
 });
 
 
