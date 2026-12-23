@@ -10,8 +10,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('veriq_schema_migrations', 0));
 DO $$
 BEGIN
   IF to_regclass('public.documents') IS NULL
-     OR to_regclass('public.crawler_workers') IS NULL
-     OR to_regprocedure('public.veriq_set_updated_at()') IS NULL THEN
+     OR to_regclass('public.crawler_workers') IS NULL THEN
     RAISE EXCEPTION
       'Prerequisites missing: apply 001, 002, 003, and 004 migrations before 005_phase23b_metadata_enrichment.sql.';
   END IF;
@@ -30,6 +29,25 @@ REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC;
 
 DO $$
 BEGIN
+  -- Ensure shared updated_at trigger function and crawler_workers trigger exist cleanly
+  EXECUTE $ddl$
+    CREATE OR REPLACE FUNCTION public.veriq_set_updated_at()
+    RETURNS TRIGGER
+    LANGUAGE plpgsql
+    SECURITY INVOKER
+    SET search_path = pg_catalog, public
+    AS $fn$
+    BEGIN
+      NEW.updated_at = NOW();
+      RETURN NEW;
+    END;
+    $fn$;
+  $ddl$;
+
+  CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at
+    BEFORE UPDATE ON public.crawler_workers
+    FOR EACH ROW EXECUTE FUNCTION public.veriq_set_updated_at();
+
   IF EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = '005') THEN
     RAISE NOTICE 'Migration 005 already recorded in schema_migrations — skipping duplicate execution.';
     RETURN;
