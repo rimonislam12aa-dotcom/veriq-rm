@@ -38,6 +38,10 @@ jobs:
 
       VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
 
+      VERIQ_MIGRATION_LOCK_TIMEOUT_MS: '5000'
+
+      VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS: '60000'
+
     steps:
       - name: Checkout main branch
         uses: actions/checkout@v4
