@@ -21,6 +21,8 @@ import {
   runEvidenceInvestigationWithMeta,
   translateInvestigationReport,
 } from './server/investigator.js';
+import { createHistoryRouter } from './server/historyRoutes.js';
+import { createHistoryStore, type HistoryStore } from './server/historyStore.js';
 import { createPhase2Store, type Phase2Store } from './server/phase2Db.js';
 import {
   type PostgresNodeAdapter,
@@ -56,6 +58,7 @@ function isValidReportPayload(val: unknown): val is InvestigationReport {
 export interface CreateVeriqAppOptions {
   sqlitePath?: string;
   postgresAdapter?: PostgresNodeAdapter;
+  historyStore?: HistoryStore;
   skipFrontendMiddleware?: boolean;
   getEnv?: () => NodeJS.ProcessEnv;
   adminRouteOptions?: CrawlerAdminRoutesOptions;
@@ -90,6 +93,7 @@ function resolveTrustProxySetting(
 export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   app: express.Express;
   store: Phase2Store;
+  historyStore: HistoryStore;
 }> {
   const getEnv = options?.getEnv ?? (() => process.env);
   const env = getEnv();
@@ -100,6 +104,14 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     postgresAdapter: options?.postgresAdapter,
     getEnv,
   });
+
+  const historyStore =
+    options?.historyStore ??
+    createHistoryStore({
+      sqlitePath: options?.sqlitePath,
+      postgresAdapter: options?.postgresAdapter,
+      getEnv,
+    });
 
   const app = express();
   app.disable('x-powered-by');
@@ -261,6 +273,14 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     createCrawlerAdminRouter(store, {
       getEnv,
       ...options?.adminRouteOptions,
+    })
+  );
+
+  // Persistent anonymous Search & Investigation History (session-isolated)
+  app.use(
+    '/api/history',
+    createHistoryRouter(historyStore, {
+      getEnv,
     })
   );
 
@@ -440,7 +460,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   }
 
   void secStatus;
-  return { app, store };
+  return { app, store, historyStore };
 }
 
 async function startServer() {

@@ -81,8 +81,10 @@ export function runReleaseReadinessChecks(options?: { rootDir?: string; requireD
     'db/migrations/003_phase1b_hardening_and_fts.sql',
     'db/migrations/004_phase23a_persistent_frontier.sql',
     'db/migrations/005_phase23b_metadata_enrichment.sql',
+    'db/migrations/006_anonymous_investigation_history.sql',
     'db/roles/002_provision_roles.sql',
     'db/roles/003_phase2_admin_roles.sql',
+    'db/roles/005_history_role_grants.sql',
     'db/roles/provision_all_roles.sql',
     'scripts/hash-pg-scram.ts',
     'scripts/verify-pg16.sh',
@@ -296,7 +298,7 @@ export function runReleaseReadinessChecks(options?: { rootDir?: string; requireD
       { name: 'scrypt hash literal', regex: /scrypt\$[0-9a-f]{16,}/ },
       {
         name: 'Database role/credential identifier',
-        regex: /POSTGRES_PASSWORD|DATABASE_URL_READONLY|CRAWLER_DATABASE_URL|VITE_DATABASE_URL|VERIQ_CRAWLER_PG_VERIFIER|VERIQ_API_RO_PG_VERIFIER|VERIQ_API_ADMIN_PG_VERIFIER|veriq_crawler_rw|veriq_api_ro|veriq_api_admin/,
+        regex: /POSTGRES_PASSWORD|DATABASE_URL_READONLY|DATABASE_URL_HISTORY|CRAWLER_DATABASE_URL|VITE_DATABASE_URL|VERIQ_CRAWLER_PG_VERIFIER|VERIQ_API_RO_PG_VERIFIER|VERIQ_API_ADMIN_PG_VERIFIER|VERIQ_API_HISTORY_PG_VERIFIER|veriq_crawler_rw|veriq_api_ro|veriq_api_admin|veriq_api_history/,
       },
       { name: 'Local container path', regex: /\/app\/applet\b/ },
     ];

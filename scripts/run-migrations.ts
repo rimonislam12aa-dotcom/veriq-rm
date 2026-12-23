@@ -8,7 +8,7 @@ import {
 } from '../server/postgresAdapter.js';
 import { redactSensitiveText } from '../server/redaction.js';
 
-const REQUIRED_VERSIONS = ['001', '002', '003', '004', '005'] as const;
+const REQUIRED_VERSIONS = ['001', '002', '003', '004', '005', '006'] as const;
 
 export const MIGRATION_CONFIRM_ENV = 'VERIQ_MIGRATION_CONFIRM';
 export const MIGRATION_CONFIRM_VALUE = 'RUN_MIGRATIONS';
@@ -860,7 +860,7 @@ async function main() {
   } else {
     console.log('Database schema is already up to date (0 new migrations applied).');
   }
-  console.log('Verified public.schema_migrations contains versions 001..005.');
+  console.log('Verified public.schema_migrations contains versions 001..006.');
 }
 
 const isDirectEntry =

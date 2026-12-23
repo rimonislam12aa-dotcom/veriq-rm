@@ -70,9 +70,21 @@ export const TRANSLATIONS = {
       featuredDemoLabel: 'প্রস্তাবিত পূর্ণাঙ্গ যাচাই',
       recentHeading: 'সাম্প্রতিক অনুসন্ধান ইতিহাস',
       localNotice:
-        'দ্রষ্টব্য: আপনার অনুসন্ধানের ইতিহাস শুধুমাত্র এই ব্রাউজারে (স্থানীয়ভাবে) সংরক্ষিত থাকে; কোনো ক্লাউড অ্যাকাউন্টে সিঙ্ক হয় না।',
+        'আপনার অনুসন্ধান ও যাচাই ইতিহাস নিরাপদ বিচ্ছিন্ন সেশনে সার্ভারে সংরক্ষিত থাকে; সার্ভার সংযোগ না থাকলে ব্রাউজারে স্থানীয় ব্যাকআপ রাখা হয়।',
       clearHistory: 'ইতিহাস মুছুন',
+      deleteHistoryItem: 'মুছুন',
+      syncLocalHistory: 'স্থানীয় ইতিহাস সার্ভারে সংরক্ষণ করুন',
+      syncingHistory: 'সংরক্ষণ হচ্ছে...',
       noHistory: 'এখনো কোনো অনুসন্ধান সংরক্ষিত হয়নি। ওপরের সার্চ বক্সে প্রশ্ন লিখে শুরু করুন।',
+      historyStatus: {
+        checking: 'সার্ভারের সংরক্ষিত ইতিহাস যাচাই হচ্ছে...',
+        serverSyncedPostgres: 'PostgreSQL ডেটাবেজে (এই ব্রাউজার সেশনে) সংরক্ষিত।',
+        serverSyncedSqlite: 'স্থানীয় সার্ভার স্টোরেজে (এই ব্রাউজার সেশনে) সংরক্ষিত।',
+        syncing: 'ইতিহাস সার্ভারে সংরক্ষণ করা হচ্ছে...',
+        syncPending: 'কিছু ইতিহাস এখনো সার্ভারে সংরক্ষিত হয়নি; ব্রাউজারে নিরাপদ ব্যাকআপ আছে।',
+        localOnly: 'সার্ভারের সাথে সংযোগ নেই; বর্তমানে শুধু এই ব্রাউজারে ব্যাকআপ হিসেবে সংরক্ষিত।',
+        syncError: 'সার্ভারে সিঙ্ক সম্পন্ন হয়নি; আপনার স্থানীয় ডেটা নিরাপদ আছে। আবার চেষ্টা করুন।',
+      },
     },
     loading: {
       investigatingTitle: 'প্রমাণভিত্তিক অনুসন্ধান চলছে...',
@@ -190,7 +202,7 @@ export const TRANSLATIONS = {
         'কোনো ভুয়া উৎস, বানানো URL বা অস্তিত্বহীন গবেষণাপত্র তৈরি করা হয় না।',
         'মূল উৎসের তথ্য এবং এআই বিশ্লেষণ স্পষ্টভাবে আলাদা রাখা হয়।',
         'প্রমাণ অপর্যাপ্ত হলে সরাসরি তা জানানো হয় — কখনোই নিশ্চিত বলে দাবি করা হয় না।',
-        'ইতিহাস ও সংরক্ষিত প্রতিবেদন কেবল আপনার ব্রাউজারে (localStorage) থাকে।',
+        'ইতিহাস ও সংরক্ষিত প্রতিবেদন নিরাপদ, বিচ্ছিন্ন সেশনের অধীনে সংরক্ষিত থাকে (অন্য ব্যবহারকারীর সাথে ভাগ করা হয় না)।',
       ],
     },
     assessments: {
@@ -283,9 +295,21 @@ export const TRANSLATIONS = {
       featuredDemoLabel: 'Featured Full Lifecycle Demonstration',
       recentHeading: 'Recent Investigation History',
       localNotice:
-        'Note: Search and investigation history is stored locally in this browser only and is not synchronized across devices.',
+        'Search and investigation history is saved in an isolated server session; if unavailable, a local browser fallback is used.',
       clearHistory: 'Clear History',
+      deleteHistoryItem: 'Delete',
+      syncLocalHistory: 'Sync local history to server',
+      syncingHistory: 'Syncing...',
       noHistory: 'No saved investigations yet. Enter a question or claim above to begin.',
+      historyStatus: {
+        checking: 'Checking saved server history...',
+        serverSyncedPostgres: 'Saved to PostgreSQL database (this browser session only).',
+        serverSyncedSqlite: 'Saved to local server storage (this browser session only).',
+        syncing: 'Saving history to server...',
+        syncPending: 'Some entries are pending server sync; local browser backup is preserved.',
+        localOnly: 'Server unavailable; showing local browser fallback backup only.',
+        syncError: 'Server sync did not complete; local data is preserved. Please retry.',
+      },
     },
     loading: {
       investigatingTitle: 'Running structured evidence investigation...',
@@ -403,7 +427,7 @@ export const TRANSLATIONS = {
         'Never fabricates sources, URLs, research papers, or quotations.',
         'Clearly separates retrieved source findings from AI analytical interpretation.',
         'Never claims certainty when available evidence is incomplete or conflicting.',
-        'Investigation history is stored strictly in local browser storage with zero hidden cloud tracking.',
+        'Investigation history is isolated per anonymous secure session with strict origin checks and local browser fallback.',
       ],
     },
     assessments: {

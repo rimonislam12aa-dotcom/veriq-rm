@@ -71,7 +71,7 @@ describe('Migration runner production safety guard', () => {
   it('allows dry-run without database credentials, expected hostname, or authorization', async () => {
     const result = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(result.dryRun, true);
-    assert.equal(result.total, 5);
+    assert.equal(result.total, 6);
     assert.deepEqual(result.applied, []);
     assert.deepEqual(result.skipped, []);
   });
@@ -522,7 +522,7 @@ describe('Migration runner production safety guard', () => {
     }
   });
 
-  it('dry-run performs static safety checks on 001..005 with zero database connections or SQL executions', async () => {
+  it('dry-run performs static safety checks on 001..006 with zero database connections or SQL executions', async () => {
     let connectCalled = false;
     let queryCalled = false;
     const adapter = new PostgresNodeAdapter({ connectionString: TEST_URL, nodeEnv: 'test' });
@@ -545,13 +545,13 @@ describe('Migration runner production safety guard', () => {
         env: {} as NodeJS.ProcessEnv,
       });
       assert.equal(result.dryRun, true);
-      assert.equal(result.total, 5);
+      assert.equal(result.total, 6);
       assert.equal(connectCalled, false);
       assert.equal(queryCalled, false);
       assert.ok(result.staticChecks);
       assert.deepEqual(
         result.staticChecks.map((c) => c.version),
-        ['001', '002', '003', '004', '005']
+        ['001', '002', '003', '004', '005', '006']
       );
       assert.ok(
         result.staticChecks.every((c) => c.passed),
@@ -685,7 +685,7 @@ describe('Migration runner production safety guard', () => {
     }
   });
 
-  it('issues ROLLBACK and executes migrations strictly in 001..005 order using mocks', async () => {
+  it('issues ROLLBACK and executes migrations strictly in 001..006 order using mocks', async () => {
     const adapter = new PostgresNodeAdapter({ connectionString: TEST_URL, nodeEnv: 'test' });
     const pool = adapter.getPool();
     const origConnect = pool.connect;
@@ -783,8 +783,8 @@ describe('Migration runner production safety guard', () => {
           }
           if (sql.includes('SELECT version FROM public.schema_migrations')) {
             return {
-              rows: ['001', '002', '003', '004', '005'].map((version) => ({ version })),
-              rowCount: 5,
+              rows: ['001', '002', '003', '004', '005', '006'].map((version) => ({ version })),
+              rowCount: 6,
             };
           }
           return { rows: [], rowCount: 0 };
@@ -797,8 +797,8 @@ describe('Migration runner production safety guard', () => {
           adapter,
           env: makeValidEnv({ DATABASE_URL: encodedUrl }),
         });
-        assert.equal(result.total, 5);
-        assert.equal(result.skipped.length, 5);
+        assert.equal(result.total, 6);
+        assert.equal(result.skipped.length, 6);
         assert.equal(result.applied.length, 0);
         assert.ok(queries[0].includes('current_database()'));
       } finally {
@@ -1063,8 +1063,8 @@ describe('Migration runner production safety guard', () => {
           }
           if (sql.includes('SELECT version FROM public.schema_migrations')) {
             return {
-              rows: ['001', '002', '003', '004', '005'].map((version) => ({ version })),
-              rowCount: 5,
+              rows: ['001', '002', '003', '004', '005', '006'].map((version) => ({ version })),
+              rowCount: 6,
             };
           }
           return { rows: [], rowCount: 0 };
