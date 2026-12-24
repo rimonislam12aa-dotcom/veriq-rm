@@ -738,6 +738,7 @@ describe('VERIQ Durable Event Outbox, Retries, Fencing, Recovery & Queue Integra
       assert.equal(fetchedJob.result.processedCount, 1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await veriq.jobService.stopWorker();
       historyStore.close();
       phase2Store.close();
     }
@@ -886,6 +887,7 @@ describe('VERIQ End-to-End Correlation, Domain Resolver & Multi-Service Integrat
       );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await veriq.jobService.stopWorker();
       veriq.historyStore.close();
       veriq.store.close();
     }
