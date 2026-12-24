@@ -62,17 +62,42 @@ const UNRELATED_TABLES = [
   'public.schema_migrations',
 ] as const;
 
-function assertSafeTestDsn(dsn: string, label: string, requireDirect: boolean): URL {
-  const configuredRequiredRole = (process.env.HISTORY_REQUIRED_DB_ROLE ?? '').trim();
-  if (configuredRequiredRole && configuredRequiredRole !== HISTORY_DEFAULT_REQUIRED_DB_ROLE) {
+export const FORBIDDEN_ADMIN_ROLES = new Set([
+  'veriq_api_history',
+  'veriq_api_ro',
+  'veriq_backup_ro',
+  'veriq_crawler_rw',
+]);
+
+function extractCredentials(dsn: string): { user: string; password: string } | null {
+  try {
+    const parsed = new URL(dsn);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') return null;
+    return {
+      user: parsed.username ? decodeURIComponent(parsed.username).trim() : '',
+      password: parsed.password ? decodeURIComponent(parsed.password) : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function assertSafeTestDsn(
+  dsn: string,
+  label: string,
+  requireDirect: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): URL {
+  const configuredRequiredRole = (env.HISTORY_REQUIRED_DB_ROLE ?? '').trim();
+  if (!configuredRequiredRole || configuredRequiredRole !== HISTORY_DEFAULT_REQUIRED_DB_ROLE) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: HISTORY_REQUIRED_DB_ROLE must be "${HISTORY_DEFAULT_REQUIRED_DB_ROLE}".`
+      `Live test connection blocked: HISTORY_REQUIRED_DB_ROLE is mandatory and must be "${HISTORY_DEFAULT_REQUIRED_DB_ROLE}".`
     );
   }
 
   const isRuntimeHistoryDsn = label === 'VERIQ_HISTORY_LIVE_DB_URL';
   if (isRuntimeHistoryDsn) {
-    const runtimeDsn = (process.env.DATABASE_URL_HISTORY ?? '').trim();
+    const runtimeDsn = (env.DATABASE_URL_HISTORY ?? '').trim();
     if (runtimeDsn) {
       validateLiveNeonTarget({
         dsn: runtimeDsn,
@@ -80,13 +105,35 @@ function assertSafeTestDsn(dsn: string, label: string, requireDirect: boolean): 
         requireDirect: false,
         expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
         forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
-        env: process.env,
+        env,
       });
     }
-  } else if (label === 'VERIQ_HISTORY_LIVE_ADMIN_URL' && HISTORY_DSN && dsn === HISTORY_DSN) {
-    throw new NeonBranchGuardError(
-      'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from VERIQ_HISTORY_LIVE_DB_URL.'
-    );
+  } else if (label === 'VERIQ_HISTORY_LIVE_ADMIN_URL') {
+    const runtimeCandidates = [
+      (env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim(),
+      (env.DATABASE_URL_HISTORY ?? '').trim(),
+    ].filter(Boolean);
+    const adminCreds = extractCredentials(dsn);
+    for (const rt of runtimeCandidates) {
+      if (dsn === rt) {
+        throw new NeonBranchGuardError(
+          'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from runtime history credentials.'
+        );
+      }
+      const rtCreds = extractCredentials(rt);
+      if (adminCreds && rtCreds) {
+        if (adminCreds.user && rtCreds.user && adminCreds.user === rtCreds.user) {
+          throw new NeonBranchGuardError(
+            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history database role.'
+          );
+        }
+        if (adminCreds.password && rtCreds.password && adminCreds.password === rtCreds.password) {
+          throw new NeonBranchGuardError(
+            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history password.'
+          );
+        }
+      }
+    }
   }
 
   validateLiveNeonTarget({
@@ -96,8 +143,8 @@ function assertSafeTestDsn(dsn: string, label: string, requireDirect: boolean): 
     expectedUsername: isRuntimeHistoryDsn ? HISTORY_DEFAULT_REQUIRED_DB_ROLE : undefined,
     forbiddenUsernames: isRuntimeHistoryDsn
       ? FORBIDDEN_HISTORY_DB_ROLES
-      : [HISTORY_DEFAULT_REQUIRED_DB_ROLE],
-    env: process.env,
+      : FORBIDDEN_ADMIN_ROLES,
+    env,
   });
   return new URL(dsn);
 }
@@ -399,6 +446,7 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
           dsn: ADMIN_DSN,
           dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
           requireDirect: true,
+          forbiddenUsernames: FORBIDDEN_ADMIN_ROLES,
           env: process.env,
         });
         try {
@@ -616,6 +664,7 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
           dsn: ADMIN_DSN,
           dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
           requireDirect: true,
+          forbiddenUsernames: FORBIDDEN_ADMIN_ROLES,
           env: process.env,
         });
         try {
@@ -662,9 +711,26 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
   });
 
   it('smoke-checks live Render Test backend /api/history when VERIQ_HISTORY_LIVE_BASE_URL is set', {
-    skip: LIVE_BASE_URL ? false : 'Requires VERIQ_HISTORY_LIVE_BASE_URL (e.g. https://veriq-test.onrender.com)',
+    skip: (LIVE_ENABLED && Boolean(LIVE_BASE_URL))
+      ? false
+      : 'Requires VERIQ_HISTORY_LIVE_TESTS=1 and VERIQ_HISTORY_LIVE_BASE_URL (e.g. https://veriq-test.onrender.com)',
   }, async () => {
-    assert.ok(!PROD_HOST_TOKEN_RE.test(new URL(LIVE_BASE_URL).hostname), 'Refusing production host');
+    const smokeUrl = new URL(LIVE_BASE_URL);
+    const smokeHost = smokeUrl.hostname.toLowerCase();
+    assert.ok(
+      smokeUrl.protocol === 'https:' || smokeHost === '127.0.0.1' || smokeHost === 'localhost',
+      'Live smoke check requires HTTPS transport for remote hosts'
+    );
+    assert.ok(!PROD_HOST_TOKEN_RE.test(smokeHost), 'Refusing production host');
+    const blockedRaw = (process.env.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS ?? '').trim();
+    if (blockedRaw) {
+      for (const part of blockedRaw.split(',')) {
+        const candidate = part.trim().toLowerCase();
+        if (candidate) {
+          assert.notEqual(smokeHost, candidate, `Refusing blocked host ${candidate}`);
+        }
+      }
+    }
     const healthRes = await fetch(`${LIVE_BASE_URL}/api/health`);
     assert.equal(healthRes.status, 200);
 

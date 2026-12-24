@@ -40,6 +40,16 @@ import {
 } from '../scripts/provision-history-role.js';
 import { evaluateHistoryEnvReadiness } from '../scripts/validate-history-env.js';
 import {
+  FORBIDDEN_ADMIN_ROLES,
+  assertSafeTestDsn,
+} from './historyLiveIntegration.test.js';
+import {
+  parseAuditCliArgs,
+  redactAuditLogMessage,
+  runNeonTestBranchAudit,
+  validateNeonTestAuditConfig,
+} from '../scripts/audit-neon-history-role.js';
+import {
   EXPECTED_NEON_BRANCH_ID_ENV,
   EXPECTED_NEON_PROJECT_ID_ENV,
   HISTORY_LIVE_ALLOWED_HOST_ENV,
@@ -1815,4 +1825,281 @@ describe('Neon Test Branch Identity Guard (Offline, Fail-Closed)', () => {
       'FAIL'
     );
   });
+
+  it('11. assertSafeTestDsn enforces fail-closed branch guards, mandatory role, and admin/runtime separation', () => {
+    const RUNTIME_SECRET = 'DistinctRuntimePw_7788';
+    const ADMIN_DSN = `postgresql://neondb_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+    const RUNTIME_DSN = `postgresql://veriq_api_history:${RUNTIME_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+
+    const liveEnv: NodeJS.ProcessEnv = {
+      [EXPECTED_NEON_PROJECT_ID_ENV]: PROJECT_ID,
+      [EXPECTED_NEON_BRANCH_ID_ENV]: BRANCH_ID,
+      [HISTORY_LIVE_ALLOWED_HOST_ENV]: TEST_HOST,
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ep-veriq-prod-pooler.us-east-2.aws.neon.tech`,
+      VERIQ_HISTORY_LIVE_DB_URL: RUNTIME_DSN,
+      DATABASE_URL_HISTORY: RUNTIME_DSN,
+      VERIQ_HISTORY_LIVE_ADMIN_URL: ADMIN_DSN,
+      HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+    };
+
+    // 1. Valid DSNs parse safely
+    const parsedRt = assertSafeTestDsn(RUNTIME_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false, liveEnv);
+    assert.equal(parsedRt.hostname, TEST_HOST);
+    const parsedAdmin = assertSafeTestDsn(ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true, liveEnv);
+    assert.equal(parsedAdmin.hostname, TEST_HOST);
+
+    // 2. Missing or mismatched HISTORY_REQUIRED_DB_ROLE fails closed
+    assert.throws(
+      () => assertSafeTestDsn(RUNTIME_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false, { ...liveEnv, HISTORY_REQUIRED_DB_ROLE: undefined }),
+      /HISTORY_REQUIRED_DB_ROLE is mandatory/i
+    );
+    assert.throws(
+      () => assertSafeTestDsn(RUNTIME_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false, { ...liveEnv, HISTORY_REQUIRED_DB_ROLE: 'neondb_owner' }),
+      /HISTORY_REQUIRED_DB_ROLE is mandatory/i
+    );
+
+    // 3. Runtime DSN authenticating as neondb_owner or non-history role fails closed
+    assert.throws(
+      () => assertSafeTestDsn(ADMIN_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false, liveEnv),
+      /(?:must not authenticate as privileged or forbidden role|must authenticate as "veriq_api_history")/i
+    );
+    const unapprovedRuntimeDsn = `postgresql://random_user:${RUNTIME_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => assertSafeTestDsn(unapprovedRuntimeDsn, 'VERIQ_HISTORY_LIVE_DB_URL', false, liveEnv),
+      /must authenticate as "veriq_api_history"/i
+    );
+
+    // 4. Admin DSN reusing runtime role veriq_api_history or read-only role fails closed
+    assert.throws(
+      () => assertSafeTestDsn(RUNTIME_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true, liveEnv),
+      /(?:must remain separate from runtime history credentials|must not reuse the runtime history database role|must not authenticate as privileged or forbidden role)/i
+    );
+    const separateHistoryDsn = `postgresql://veriq_api_history:DifferentPw1234@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => assertSafeTestDsn(separateHistoryDsn, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true, liveEnv),
+      /(?:must not reuse the runtime history database role|must not authenticate as privileged or forbidden role "veriq_api_history")/i
+    );
+    const roAdminDsn = `postgresql://veriq_api_ro:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => assertSafeTestDsn(roAdminDsn, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true, liveEnv),
+      /must not authenticate as privileged or forbidden role "veriq_api_ro"/i
+    );
+
+    // 5. Shared password between admin and runtime fails closed
+    const sharedPwAdminDsn = `postgresql://neondb_owner:${RUNTIME_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => assertSafeTestDsn(sharedPwAdminDsn, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true, liveEnv),
+      /must not reuse the runtime history password/i
+    );
+
+    // 6. Blocked production host in live DSN fails closed
+    const prodAdminDsn = `postgresql://neondb_owner:${TEST_SECRET}@${PROD_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => assertSafeTestDsn(prodAdminDsn, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true, { ...liveEnv, [HISTORY_LIVE_ALLOWED_HOST_ENV]: PROD_HOST }),
+      /designated as a Production\/blocked database target/i
+    );
+  });
+
+  it('12. runNeonTestBranchAudit and audit CLI enforce strictly read-only execution, schema audits, and fail-closed guards', async () => {
+    const PROD_POOLER_HOST = 'ep-veriq-prod-pooler.us-east-2.aws.neon.tech';
+    const auditEnv: NodeJS.ProcessEnv = {
+      [EXPECTED_NEON_PROJECT_ID_ENV]: PROJECT_ID,
+      [EXPECTED_NEON_BRANCH_ID_ENV]: BRANCH_ID,
+      [HISTORY_LIVE_ALLOWED_HOST_ENV]: TEST_HOST,
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ${PROD_POOLER_HOST}`,
+      ADMIN_DIRECT_DATABASE_URL: `postgresql://neondb_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`,
+    };
+
+    // 1. Missing ADMIN_DIRECT_DATABASE_URL fails closed
+    assert.throws(
+      () => validateNeonTestAuditConfig({ ...auditEnv, ADMIN_DIRECT_DATABASE_URL: undefined, VERIQ_HISTORY_LIVE_ADMIN_URL: undefined }),
+      /Audit blocked: ADMIN_DIRECT_DATABASE_URL .* must be configured/i
+    );
+
+    // 2. Loopback host fails closed
+    assert.throws(
+      () =>
+        validateNeonTestAuditConfig({
+          ...auditEnv,
+          ADMIN_DIRECT_DATABASE_URL: `postgresql://neondb_owner:${TEST_SECRET}@127.0.0.1:5432/neondb?sslmode=verify-full`,
+          [HISTORY_LIVE_ALLOWED_HOST_ENV]: '127.0.0.1',
+        }),
+      /loopback is not permitted/i
+    );
+
+    // 3. Non-neon host fails closed
+    assert.throws(
+      () =>
+        validateNeonTestAuditConfig({
+          ...auditEnv,
+          ADMIN_DIRECT_DATABASE_URL: `postgresql://neondb_owner:${TEST_SECRET}@db.external.com:5432/neondb?sslmode=verify-full`,
+          [HISTORY_LIVE_ALLOWED_HOST_ENV]: 'db.external.com',
+        }),
+      /must target an isolated Neon/i
+    );
+
+    // 4. Missing pooler in blocked hosts fails closed
+    assert.throws(
+      () =>
+        validateNeonTestAuditConfig({
+          ...auditEnv,
+          [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: PROD_HOST,
+        }),
+      /must include both direct and pooler Production hostnames/i
+    );
+
+    // 5. Forbidden role (e.g. veriq_api_history) in admin DSN fails closed
+    assert.throws(
+      () =>
+        validateNeonTestAuditConfig({
+          ...auditEnv,
+          ADMIN_DIRECT_DATABASE_URL: `postgresql://veriq_api_history:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`,
+        }),
+      /must not authenticate as privileged or forbidden role "veriq_api_history"/i
+    );
+
+    // 6. Valid config parses successfully
+    const validated = validateNeonTestAuditConfig(auditEnv);
+    assert.equal(validated.target.hostname, TEST_HOST);
+    assert.equal(validated.target.databaseName, 'neondb');
+
+    // 7. CLI argument parsing
+    assert.deepEqual(parseAuditCliArgs([]), { dryRun: false, json: false });
+    assert.deepEqual(parseAuditCliArgs(['--dry-run']), { dryRun: true, json: false });
+    assert.deepEqual(parseAuditCliArgs(['--json']), { dryRun: false, json: true });
+    assert.deepEqual(parseAuditCliArgs(['--dry-run', '--json']), { dryRun: true, json: true });
+    assert.throws(() => parseAuditCliArgs(['--unknown']), /unrecognized CLI argument "--unknown"/i);
+
+    // 8. Log message redaction
+    const redacted = redactAuditLogMessage(`Failed to connect to ${VALID_DSN}`);
+    assert.equal(redacted.includes(TEST_HOST), false);
+    assert.equal(redacted.includes(TEST_SECRET), false);
+    assert.ok(redacted.includes('[REDACTED'));
+
+    // 9. Dry-run mode completes with zero connections opened
+    const dryReport = await runNeonTestBranchAudit({ env: auditEnv, dryRun: true });
+    assert.equal(dryReport.mode, 'dry_run');
+    assert.equal(dryReport.identity, null);
+    assert.equal(dryReport.migrations.ledgerTableExists, false);
+    assert.equal(dryReport.migrations.missingRequiredVersions.length, 8);
+    assert.equal(dryReport.historyRole, null);
+
+    // 10. Audited mode executes strictly read-only queries inside BEGIN READ ONLY ... ROLLBACK
+    const executedQueries: string[] = [];
+    let adapterClosed = false;
+    const auditReport = await runNeonTestBranchAudit({
+      env: auditEnv,
+      dryRun: false,
+      createAdapter: () => ({
+        async query(text: string) {
+          executedQueries.push(text.trim());
+          if (text.includes('current_database() AS db_name')) {
+            return {
+              rows: [
+                {
+                  db_name: 'neondb',
+                  schema_name: 'public',
+                  db_user: 'neondb_owner',
+                  neon_project_id: PROJECT_ID,
+                  neon_branch_id: BRANCH_ID,
+                },
+              ],
+            };
+          }
+          if (text.includes("to_regclass('public.schema_migrations')")) {
+            return { rows: [{ tbl: 'public.schema_migrations' }] };
+          }
+          if (text.includes('FROM public.schema_migrations')) {
+            return {
+              rows: [
+                { version: '001' },
+                { version: '002' },
+                { version: '003' },
+                { version: '004' },
+                { version: '005' },
+                { version: '006' },
+                { version: '007' },
+                { version: '008' },
+              ],
+            };
+          }
+          if (text.includes("to_regclass('public.client_sessions')")) {
+            return {
+              rows: [
+                {
+                  cs: 'public.client_sessions',
+                  ih: 'public.investigation_history',
+                  bj: 'public.background_jobs',
+                  de: 'public.domain_events',
+                },
+              ],
+            };
+          }
+          if (text.includes('FROM pg_catalog.pg_roles r') && text.includes("'veriq_api_history'")) {
+            return {
+              rows: [
+                {
+                  rolname: 'veriq_api_history',
+                  rolcanlogin: true,
+                  rolinherit: false,
+                  rolsuper: false,
+                  rolcreatedb: false,
+                  rolcreaterole: false,
+                  rolreplication: false,
+                  rolbypassrls: false,
+                  memberships_count: 0,
+                  owned_count: 0,
+                  can_connect_db: true,
+                  can_create_db: false,
+                  can_create_public: false,
+                },
+              ],
+            };
+          }
+          if (text.includes("has_table_privilege('veriq_api_history'")) {
+            return {
+              rows: [
+                {
+                  tbl_exists: true,
+                  can_select: true,
+                  can_insert: true,
+                  can_update: true,
+                  can_delete: false,
+                  can_truncate: false,
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        async close() {
+          adapterClosed = true;
+        },
+      }),
+    });
+
+    assert.equal(adapterClosed, true);
+    assert.equal(auditReport.mode, 'audited');
+    assert.equal(auditReport.identity?.neonProjectId, PROJECT_ID);
+    assert.equal(auditReport.identity?.neonBranchId, BRANCH_ID);
+    assert.equal(auditReport.migrations.ledgerTableExists, true);
+    assert.equal(auditReport.migrations.appliedVersions.length, 8);
+    assert.equal(auditReport.migrations.missingRequiredVersions.length, 0);
+    assert.equal(auditReport.tables.clientSessionsExists, true);
+    assert.equal(auditReport.tables.investigationHistoryExists, true);
+    assert.equal(auditReport.tables.backgroundJobsExists, true);
+    assert.equal(auditReport.tables.domainEventsExists, true);
+    assert.equal(auditReport.historyRole?.exists, true);
+    assert.equal(auditReport.historyRole?.canLogin, true);
+    assert.equal(auditReport.historyRole?.noInherit, true);
+    assert.equal(auditReport.historyRole?.isSuperuser, false);
+    assert.equal(auditReport.historyRole?.canCreateDb, false);
+    assert.equal(auditReport.historyRole?.canCreatePublicSchema, false);
+
+    // Strictly read-only query verification: BEGIN READ ONLY is the first query after identity check, and transaction is rolled back
+    const readOnlyIdx = executedQueries.indexOf('BEGIN READ ONLY;');
+    assert.ok(readOnlyIdx > 0, 'BEGIN READ ONLY; must be issued before any audit queries');
+    assert.ok(executedQueries.includes('ROLLBACK;'), 'ROLLBACK; must be issued to end the read-only transaction');
+  });
 });
+

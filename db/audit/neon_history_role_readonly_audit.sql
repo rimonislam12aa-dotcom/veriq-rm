@@ -139,4 +139,20 @@ FROM unnest(ARRAY[
   'public.schema_migrations'
 ]) AS t(tbl);
 
+-- 6. Applied schema migrations ledger audit (safe if table does not yet exist)
+DO $$
+DECLARE
+  v_rec RECORD;
+BEGIN
+  IF to_regclass('public.schema_migrations') IS NOT NULL THEN
+    RAISE NOTICE '=== Applied Schema Migrations (public.schema_migrations) ===';
+    FOR v_rec IN EXECUTE 'SELECT version, filename, applied_at, applied_by FROM public.schema_migrations ORDER BY version ASC' LOOP
+      RAISE NOTICE 'Migration %: % (applied: %, by: %)', v_rec.version, v_rec.filename, v_rec.applied_at, v_rec.applied_by;
+    END LOOP;
+  ELSE
+    RAISE NOTICE 'public.schema_migrations table does NOT exist in this database.';
+  END IF;
+END
+$$;
+
 ROLLBACK;
