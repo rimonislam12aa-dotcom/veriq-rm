@@ -22,7 +22,59 @@ import {
   translateInvestigationReport,
 } from './server/investigator.js';
 import { createHistoryRouter } from './server/historyRoutes.js';
-import { createHistoryStore, type HistoryStore } from './server/historyStore.js';
+import {
+  createHistoryStore,
+  HistorySqliteStore,
+  type HistoryStore,
+} from './server/historyStore.js';
+import { createJobRouter } from './server/jobRoutes.js';
+import {
+  createAuditService,
+  type AuditService,
+} from './server/services/auditService.js';
+import { hashForTelemetry } from './server/services/eventRegistry.js';
+import {
+  createDurableEventStore,
+  createEventService,
+  type DurableEventStore,
+  type EventService,
+} from './server/services/eventService.js';
+import {
+  createHistoryPersistenceService,
+  type HistoryPersistenceService,
+} from './server/services/historyPersistence.js';
+import {
+  createIdentityService,
+  type IdentityService,
+} from './server/services/identityService.js';
+import {
+  createBackgroundJobStore,
+  type BackgroundJobStore,
+} from './server/services/jobQueue.js';
+import {
+  createBackgroundJobService,
+  type BackgroundJobService,
+} from './server/services/jobService.js';
+import {
+  createSessionLifecycleService,
+  type SessionLifecycleService,
+} from './server/services/sessionLifecycle.js';
+import {
+  createEvidenceIntelligenceService,
+  type EvidenceIntelligenceService,
+} from './server/services/evidence/index.js';
+import {
+  createApiOrchestrator,
+  createOrchestratedApiRouter,
+  requestContextMiddleware,
+  centralApiErrorHandler,
+  type ApiOrchestrator,
+} from './server/services/api/index.js';
+import {
+  createUnifiedVerificationWorkflow,
+  type UnifiedVerificationWorkflow,
+} from './server/services/unifiedWorkflow.js';
+import { createSessionRouter } from './server/sessionRoutes.js';
 import { createPhase2Store, type Phase2Store } from './server/phase2Db.js';
 import {
   type PostgresNodeAdapter,
@@ -37,7 +89,12 @@ import {
 } from './server/security.js';
 import type { InvestigationReport, Language } from './src/types/veriq.js';
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  process.env.NODE_ENV === 'production'
+    ? Number(process.env.PORT) || 3000
+    : Number(process.env.DEV_PORT) ||
+      (process.env.PORT && process.env.PORT !== '8080' ? Number(process.env.PORT) : 3000) ||
+      3000;
 
 function parseLanguage(val: unknown): Language | undefined {
   return val === 'bn' || val === 'en' ? val : undefined;
@@ -59,11 +116,25 @@ export interface CreateVeriqAppOptions {
   sqlitePath?: string;
   postgresAdapter?: PostgresNodeAdapter;
   historyStore?: HistoryStore;
+  historyService?: HistoryPersistenceService;
+  identityService?: IdentityService;
+  sessionLifecycle?: SessionLifecycleService;
+  jobStore?: BackgroundJobStore;
+  jobService?: BackgroundJobService;
+  auditService?: AuditService;
+  durableEventStore?: DurableEventStore;
+  eventService?: EventService;
+  evidenceEngine?: EvidenceIntelligenceService;
+  unifiedWorkflow?: UnifiedVerificationWorkflow;
+  apiOrchestrator?: ApiOrchestrator;
+  autoStartJobWorker?: boolean;
   skipFrontendMiddleware?: boolean;
   getEnv?: () => NodeJS.ProcessEnv;
   adminRouteOptions?: CrawlerAdminRoutesOptions;
   loginRateLimitMax?: number;
   lockoutMaxAttempts?: number;
+  runSearch?: typeof runIntelligentWebSearchWithMeta;
+  runInvestigate?: typeof runEvidenceInvestigationWithMeta;
 }
 
 function resolveTrustProxySetting(
@@ -94,6 +165,17 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   app: express.Express;
   store: Phase2Store;
   historyStore: HistoryStore;
+  historyService: HistoryPersistenceService;
+  identityService: IdentityService;
+  sessionLifecycle: SessionLifecycleService;
+  jobStore: BackgroundJobStore;
+  jobService: BackgroundJobService;
+  auditService: AuditService;
+  durableEventStore: DurableEventStore;
+  eventService: EventService;
+  evidenceEngine: EvidenceIntelligenceService;
+  unifiedWorkflow: UnifiedVerificationWorkflow;
+  apiOrchestrator: ApiOrchestrator;
 }> {
   const getEnv = options?.getEnv ?? (() => process.env);
   const env = getEnv();
@@ -113,6 +195,122 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       getEnv,
     });
 
+  const auditService =
+    options?.auditService ?? createAuditService({ auditStore: store });
+
+  const durableEventStore =
+    options?.durableEventStore ??
+    createDurableEventStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      postgresAdapter: options?.postgresAdapter,
+      getEnv,
+    });
+
+  const eventService =
+    options?.eventService ??
+    createEventService({
+      auditService,
+      durableStore: durableEventStore,
+    });
+
+  const identityService =
+    options?.identityService ?? createIdentityService({ eventService });
+
+  const sessionLifecycle =
+    options?.sessionLifecycle ??
+    createSessionLifecycleService(historyStore, {
+      getEnv,
+      identityService,
+      auditStore: store,
+      auditService,
+      eventService,
+    });
+
+  const historyService =
+    options?.historyService ??
+    createHistoryPersistenceService(historyStore, {
+      getEnv,
+      identityService,
+      sessionLifecycle,
+      auditStore: store,
+      auditService,
+      eventService,
+    });
+
+  const runSearchFn = options?.runSearch ?? runIntelligentWebSearchWithMeta;
+  const runInvestigateFn = options?.runInvestigate ?? runEvidenceInvestigationWithMeta;
+
+  const jobStore =
+    options?.jobStore ??
+    createBackgroundJobStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      postgresAdapter: options?.postgresAdapter,
+      getEnv,
+    });
+
+  const jobService =
+    options?.jobService ??
+    createBackgroundJobService(jobStore, {
+      getEnv,
+      identityService,
+      sessionLifecycle,
+      historyStore,
+      auditStore: store,
+      auditService,
+      eventService,
+    });
+
+  jobService.registerDefaultSearchAndInvestigationHandlers({
+    runSearch: runSearchFn,
+    runInvestigate: runInvestigateFn,
+  });
+
+  if (options?.autoStartJobWorker === true) {
+    jobService.startWorker();
+  }
+
+  const evidenceEngine =
+    options?.evidenceEngine ??
+    createEvidenceIntelligenceService({
+      eventService,
+      auditService,
+      historyService,
+      jobService,
+    });
+
+  const unifiedWorkflow =
+    options?.unifiedWorkflow ??
+    createUnifiedVerificationWorkflow({
+      evidenceEngine,
+      historyService,
+      eventService,
+      runInvestigate: runInvestigateFn,
+    });
+
+  const apiOrchestrator =
+    options?.apiOrchestrator ??
+    createApiOrchestrator({
+      identityService,
+      sessionLifecycle,
+      historyService,
+      jobService,
+      eventService,
+      auditService,
+      evidenceEngine,
+      unifiedWorkflow,
+      runSearch: runSearchFn,
+      runInvestigate: runInvestigateFn,
+      getEnv,
+    });
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', resolveTrustProxySetting(env));
@@ -123,6 +321,15 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   const heavyEndpointLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
 
   app.use('/api', createCorsAndSecurityMiddleware(getEnv));
+  app.use('/api', eventService.correlationMiddleware());
+  app.use(
+    '/api',
+    requestContextMiddleware({
+      getEnv,
+      sessionLifecycle,
+      resolveSession: false,
+    })
+  );
   app.use('/api', (req, res, next) => apiRateLimiter.middleware(req, res, next));
   app.use('/api/admin', express.json({ limit: '64kb' }));
   app.use(express.json({ limit: '2mb' }));
@@ -266,12 +473,16 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       getEnv,
       loginRateLimitMax: options?.loginRateLimitMax,
       lockoutMaxAttempts: options?.lockoutMaxAttempts,
+      auditService,
+      eventService,
     })
   );
   app.use(
     '/api/admin',
     createCrawlerAdminRouter(store, {
       getEnv,
+      auditService,
+      eventService,
       ...options?.adminRouteOptions,
     })
   );
@@ -281,15 +492,43 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     '/api/history',
     createHistoryRouter(historyStore, {
       getEnv,
+      historyService,
+    })
+  );
+
+  // Central Identity & Session Lifecycle API (inspection, creation, renewal, rotation, revocation)
+  app.use(
+    '/api/sessions',
+    createSessionRouter(sessionLifecycle, {
+      getEnv,
+    })
+  );
+
+  // Background Job Management API (async search, investigation, maintenance & status/cancellation)
+  app.use(
+    '/api/jobs',
+    createJobRouter(jobService, {
+      getEnv,
+    })
+  );
+
+  // Version 1 Orchestrated API Routes (/api/v1/*)
+  app.use(
+    '/api/v1',
+    createOrchestratedApiRouter(apiOrchestrator, {
+      version: 'v1',
+      heavyLimiter: heavyEndpointLimiter,
     })
   );
 
   // Intelligent Web Search mode (uses lighter search model + smart cache)
   app.post('/api/search', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.uiLanguage) ?? 'bn';
+    const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
+    const startedMs = Date.now();
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    const language = parseLanguage(req.body?.language);
     try {
-      const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-      const language = parseLanguage(req.body?.language);
       if (!query || query.length > 1000) {
         res.status(400).json({
           code: 'INVALID_QUERY',
@@ -301,7 +540,36 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         return;
       }
       const forceRefresh = req.body?.forceRefresh === true;
-      const result = await runIntelligentWebSearchWithMeta(query, language, { forceRefresh });
+      await eventService.emitSafe({
+        eventType: 'search.requested',
+        correlationId,
+        actor: { actorKind: 'anonymous_session', verified: false },
+        resource: { type: 'search', id: null },
+        metadata: {
+          queryLength: query.length,
+          querySha256: hashForTelemetry(query),
+          ...(language ? { language } : {}),
+          uiLanguage,
+          forceRefresh,
+        },
+      });
+      const result = await runSearchFn(query, language, { forceRefresh });
+      await historyService.persistSearchOutcome(req, res, result.data);
+      await eventService.emitSafe({
+        eventType: 'search.completed',
+        correlationId,
+        actor: { actorKind: 'anonymous_session', verified: false },
+        resource: { type: 'search', id: result.data.id },
+        metadata: {
+          queryLength: query.length,
+          querySha256: hashForTelemetry(query),
+          language: result.data.responseLanguage,
+          modelUsed: result.modelUsed,
+          cacheHit: result.cacheHit,
+          sourceCount: result.data.sources.length,
+          durationMs: Date.now() - startedMs,
+        },
+      });
       res.setHeader('X-VERIQ-Cache', result.cacheHit ? 'HIT' : 'MISS');
       res.setHeader('X-VERIQ-Cache-Age-Sec', String(result.ageSeconds));
       res.setHeader('X-VERIQ-Cache-TTL-Sec', String(result.ttlRemainingSeconds));
@@ -310,6 +578,19 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       res.json(result.data);
     } catch (err) {
       const formatted = classifyGeminiError(err, uiLanguage);
+      await eventService.emitSafe({
+        eventType: 'search.failed',
+        correlationId,
+        actor: { actorKind: 'system', verified: false },
+        resource: { type: 'search', id: null },
+        metadata: {
+          queryLength: query.length,
+          querySha256: query ? hashForTelemetry(query) : undefined,
+          uiLanguage,
+          durationMs: Date.now() - startedMs,
+          errorCode: formatted.code,
+        },
+      });
       res.status(formatted.status).json({ code: formatted.code, message: formatted.message });
     }
   });
@@ -317,9 +598,11 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   // 8-Step Evidence Investigation & Fact Verification Engine
   app.post('/api/investigate', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.uiLanguage) ?? 'bn';
+    const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
+    const startedMs = Date.now();
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    const language = parseLanguage(req.body?.language);
     try {
-      const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-      const language = parseLanguage(req.body?.language);
       if (!query || query.length > 1000) {
         res.status(400).json({
           code: 'INVALID_QUERY',
@@ -331,7 +614,37 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         return;
       }
       const forceRefresh = req.body?.forceRefresh === true;
-      const report = await runEvidenceInvestigationWithMeta(query, language, { forceRefresh });
+      await eventService.emitSafe({
+        eventType: 'investigation.requested',
+        correlationId,
+        actor: { actorKind: 'anonymous_session', verified: false },
+        resource: { type: 'investigation', id: null },
+        metadata: {
+          queryLength: query.length,
+          querySha256: hashForTelemetry(query),
+          ...(language ? { language } : {}),
+          uiLanguage,
+          forceRefresh,
+        },
+      });
+      const report = await runInvestigateFn(query, language, { forceRefresh });
+      await historyService.persistInvestigationOutcome(req, res, report.data);
+      await eventService.emitSafe({
+        eventType: 'investigation.completed',
+        correlationId,
+        actor: { actorKind: 'anonymous_session', verified: false },
+        resource: { type: 'investigation', id: report.data.id },
+        metadata: {
+          queryLength: query.length,
+          querySha256: hashForTelemetry(query),
+          language: report.data.reportLanguage,
+          modelUsed: report.modelUsed,
+          cacheHit: report.cacheHit,
+          sourceCount: report.data.sections.sourceAnalysis.length,
+          assessment: report.data.assessment,
+          durationMs: Date.now() - startedMs,
+        },
+      });
       res.setHeader('X-VERIQ-Cache', report.cacheHit ? 'HIT' : 'MISS');
       res.setHeader('X-VERIQ-Cache-Age-Sec', String(report.ageSeconds));
       res.setHeader('X-VERIQ-Cache-TTL-Sec', String(report.ttlRemainingSeconds));
@@ -340,6 +653,19 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       res.json(report.data);
     } catch (err) {
       const formatted = classifyGeminiError(err, uiLanguage);
+      await eventService.emitSafe({
+        eventType: 'investigation.failed',
+        correlationId,
+        actor: { actorKind: 'system', verified: false },
+        resource: { type: 'investigation', id: null },
+        metadata: {
+          queryLength: query.length,
+          querySha256: query ? hashForTelemetry(query) : undefined,
+          uiLanguage,
+          durationMs: Date.now() - startedMs,
+          errorCode: formatted.code,
+        },
+      });
       res.status(formatted.status).json({ code: formatted.code, message: formatted.message });
     }
   });
@@ -347,6 +673,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   // Translate existing report while preserving original source titles & URLs
   app.post('/api/investigate/translate', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.uiLanguage) ?? 'bn';
+    const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
     try {
       const report = req.body?.report;
       const targetLanguage = parseLanguage(req.body?.targetLanguage);
@@ -361,6 +688,13 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         return;
       }
       const translated = await translateInvestigationReport(report, targetLanguage);
+      await eventService.emitSafe({
+        eventType: 'investigation.translated',
+        correlationId,
+        actor: { actorKind: 'anonymous_session', verified: false },
+        resource: { type: 'investigation', id: translated.id },
+        metadata: { targetLanguage },
+      });
       res.json(translated);
     } catch (err) {
       const formatted = classifyGeminiError(err, uiLanguage);
@@ -371,6 +705,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   // Context-grounded AI Investigation Assistant
   app.post('/api/assistant', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.language) ?? 'bn';
+    const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
     try {
       const report = req.body?.report;
       const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
@@ -398,6 +733,17 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       }
 
       const reply = await answerAssistantFollowUp(report, question, history, language);
+      await eventService.emitSafe({
+        eventType: 'investigation.assistant_replied',
+        correlationId,
+        actor: { actorKind: 'anonymous_session', verified: false },
+        resource: { type: 'investigation', id: report.id ?? null },
+        metadata: {
+          uiLanguage,
+          messageLength: question.length,
+          historyTurns: history.length,
+        },
+      });
       res.json(reply);
     } catch (err) {
       const formatted = classifyGeminiError(err, uiLanguage);
@@ -414,25 +760,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   });
 
   // Guarantee body-parser or unexpected /api middleware errors always emit JSON (never secret leaks)
-  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const rawStatus = (err as { status?: unknown })?.status;
-    const status = typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 400;
-    const formatted = classifyGeminiError(err, 'en');
-    res.status(status).json({
-      code:
-        status === 413
-          ? 'PAYLOAD_TOO_LARGE'
-          : status === 400
-            ? 'INVALID_JSON_BODY'
-            : formatted.code,
-      message:
-        status === 413
-          ? 'Request payload exceeds allowed size limit.'
-          : status === 400
-            ? 'Invalid JSON request payload.'
-            : formatted.message,
-    });
-  });
+  app.use('/api', centralApiErrorHandler());
 
   if (!options?.skipFrontendMiddleware) {
     const isProd = env.NODE_ENV === 'production';
@@ -460,11 +788,26 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   }
 
   void secStatus;
-  return { app, store, historyStore };
+  return {
+    app,
+    store,
+    historyStore,
+    historyService,
+    identityService,
+    sessionLifecycle,
+    jobStore,
+    jobService,
+    auditService,
+    durableEventStore,
+    eventService,
+    evidenceEngine,
+    unifiedWorkflow,
+    apiOrchestrator,
+  };
 }
 
 async function startServer() {
-  const { app } = await createVeriqApp();
+  const { app } = await createVeriqApp({ autoStartJobWorker: true });
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`VERIQ server running on http://0.0.0.0:${PORT}`);
   });

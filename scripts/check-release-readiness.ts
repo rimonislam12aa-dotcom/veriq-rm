@@ -82,6 +82,8 @@ export function runReleaseReadinessChecks(options?: { rootDir?: string; requireD
     'db/migrations/004_phase23a_persistent_frontier.sql',
     'db/migrations/005_phase23b_metadata_enrichment.sql',
     'db/migrations/006_anonymous_investigation_history.sql',
+    'db/migrations/007_background_jobs.sql',
+    'db/migrations/008_durable_event_outbox.sql',
     'db/roles/002_provision_roles.sql',
     'db/roles/003_phase2_admin_roles.sql',
     'db/roles/005_history_role_grants.sql',

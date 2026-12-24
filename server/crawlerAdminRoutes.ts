@@ -14,6 +14,11 @@ import {
 } from './phase2Db.js';
 import { redactSensitiveText } from './redaction.js';
 import { createRateLimiter } from './security.js';
+import {
+  AuditService,
+  createAuditService,
+} from './services/auditService.js';
+import type { EventService } from './services/eventService.js';
 
 const CreateJobSchema = z
   .object({
@@ -46,6 +51,8 @@ export interface CrawlerAdminRoutesOptions {
   workerOptions?: WorkerDispatchOptions;
   maxPendingJobs?: number;
   adminRateLimitMax?: number;
+  auditService?: AuditService;
+  eventService?: EventService;
 }
 
 function sendDbError(res: express.Response, err: unknown, fallbackCode: string, fallbackMsg: string): void {
@@ -76,7 +83,12 @@ export function createCrawlerAdminRouter(
 ) {
   const router = express.Router();
   const getEnv = options?.getEnv ?? (() => process.env);
-  const { authenticateAdmin, requireRole } = createAuthMiddleware(store, getEnv);
+  const auditService = options?.auditService ?? createAuditService({ auditStore: store });
+  const eventService = options?.eventService ?? null;
+  const { authenticateAdmin, requireRole } = createAuthMiddleware(store, getEnv, {
+    auditService,
+    eventService: eventService ?? undefined,
+  });
   const adminLimiter = createRateLimiter({
     windowMs: 60_000,
     maxRequests: options?.adminRateLimitMax ?? 40,
@@ -101,22 +113,38 @@ export function createCrawlerAdminRouter(
 
     const admin = req.admin!;
     const ip = getClientIp(req);
+    const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
     const validatedUrls: string[] = [];
 
     for (const rawUrl of parsed.data.seedUrls) {
       const check = await validatePublicTargetUrlWithDns(rawUrl, options?.dnsLookupFn);
       if (!check.valid || !check.hostname || !check.normalizedUrl) {
-        try {
-          await store.appendAuditLog({
-            eventType: 'job_create_blocked',
-            actor: admin.username,
-            role: admin.role,
-            ipAddress: ip,
-            status: 'blocked',
-            detail: `SSRF/URL check failed: ${check.reason ?? 'invalid_url'}`,
-          });
-        } catch {
-          // Do not hide validation response if audit storage is unavailable
+        await auditService.recordAuditEvent({
+          eventType: 'job_create_blocked',
+          actor: admin.username,
+          role: admin.role,
+          ipAddress: ip,
+          status: 'blocked',
+          detail: `SSRF/URL check failed: ${check.reason ?? 'invalid_url'}`,
+          correlationId,
+        });
+        if (eventService) {
+          await eventService.emitSafe(
+            {
+              eventType: 'admin.crawl_job_blocked',
+              correlationId,
+              actor: {
+                actorId: admin.username,
+                actorKind: 'admin',
+                role: admin.role,
+                verified: true,
+                ipAddress: ip,
+              },
+              resource: { type: 'crawl_job', id: null },
+              metadata: { reason: check.reason ?? 'invalid_url' },
+            },
+            { audit: false }
+          );
         }
         res.status(400).json({
           code: 'SSRF_OR_INVALID_URL',
@@ -134,17 +162,32 @@ export function createCrawlerAdminRouter(
       }
 
       if (!allowed) {
-        try {
-          await store.appendAuditLog({
-            eventType: 'job_create_blocked',
-            actor: admin.username,
-            role: admin.role,
-            ipAddress: ip,
-            status: 'blocked',
-            detail: `Domain not allowlisted or disabled: ${check.hostname}`,
-          });
-        } catch {
-          // Ignore audit failure on blocked response
+        await auditService.recordAuditEvent({
+          eventType: 'job_create_blocked',
+          actor: admin.username,
+          role: admin.role,
+          ipAddress: ip,
+          status: 'blocked',
+          detail: `Domain not allowlisted or disabled: ${check.hostname}`,
+          correlationId,
+        });
+        if (eventService) {
+          await eventService.emitSafe(
+            {
+              eventType: 'admin.crawl_job_blocked',
+              correlationId,
+              actor: {
+                actorId: admin.username,
+                actorKind: 'admin',
+                role: admin.role,
+                verified: true,
+                ipAddress: ip,
+              },
+              resource: { type: 'domain', id: check.hostname },
+              metadata: { reason: 'disallowed_crawl_domain' },
+            },
+            { audit: false }
+          );
         }
         res.status(400).json({
           code: 'DISALLOWED_CRAWL_DOMAIN',
@@ -168,7 +211,7 @@ export function createCrawlerAdminRouter(
         maxPendingJobs: options?.maxPendingJobs ?? 5,
       });
 
-      await store.appendAuditLog({
+      await auditService.recordAuditEvent({
         eventType: 'job_created',
         actor: admin.username,
         role: admin.role,
@@ -177,7 +220,30 @@ export function createCrawlerAdminRouter(
         targetId: job.id,
         status: 'success',
         detail: `urls=${validatedUrls.length},maxDocs=${job.maxDocuments}`,
+        correlationId,
+        strict: true,
       });
+      if (eventService) {
+        await eventService.emitSafe(
+          {
+            eventType: 'admin.crawl_job_created',
+            correlationId,
+            actor: {
+              actorId: admin.username,
+              actorKind: 'admin',
+              role: admin.role,
+              verified: true,
+              ipAddress: ip,
+            },
+            resource: { type: 'crawl_job', id: job.id },
+            metadata: {
+              seedCount: validatedUrls.length,
+              maxDocuments: job.maxDocuments,
+            },
+          },
+          { audit: false }
+        );
+      }
 
       res.status(201).json({ job });
     } catch (err) {
@@ -257,6 +323,7 @@ export function createCrawlerAdminRouter(
 
     const admin = req.admin!;
     const ip = getClientIp(req);
+    const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
     let result;
     try {
       result = await dispatchCrawlJob(idCheck.data, store, {
@@ -268,19 +335,36 @@ export function createCrawlerAdminRouter(
       return;
     }
 
-    try {
-      await store.appendAuditLog({
-        eventType: result.ok ? 'job_start_dispatched' : 'job_start_failed',
-        actor: admin.username,
-        role: admin.role,
-        ipAddress: ip,
-        targetType: 'crawl_job',
-        targetId: idCheck.data,
-        status: result.ok ? 'success' : result.statusCode === 409 ? 'blocked' : 'failure',
-        detail: `${result.code}: ${result.message}`,
-      });
-    } catch {
-      // Do not hide dispatch result if audit storage fails
+    await auditService.recordAuditEvent({
+      eventType: result.ok ? 'job_start_dispatched' : 'job_start_failed',
+      actor: admin.username,
+      role: admin.role,
+      ipAddress: ip,
+      targetType: 'crawl_job',
+      targetId: idCheck.data,
+      status: result.ok ? 'success' : result.statusCode === 409 ? 'blocked' : 'failure',
+      detail: `${result.code}: ${result.message}`,
+      correlationId,
+    });
+    if (eventService) {
+      await eventService.emitSafe(
+        {
+          eventType: result.ok ? 'admin.crawl_job_dispatched' : 'admin.crawl_job_start_failed',
+          correlationId,
+          actor: {
+            actorId: admin.username,
+            actorKind: 'admin',
+            role: admin.role,
+            verified: true,
+            ipAddress: ip,
+          },
+          resource: { type: 'crawl_job', id: idCheck.data },
+          metadata: result.ok
+            ? { workerPid: result.job?.workerPid ?? null }
+            : { errorCode: result.code },
+        },
+        { audit: false }
+      );
     }
 
     res.status(result.statusCode).json({
@@ -303,8 +387,30 @@ export function createCrawlerAdminRouter(
 
     const admin = req.admin!;
     const ip = getClientIp(req);
+    const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
     try {
       const result = await store.requestStopJob(idCheck.data, admin.username, ip);
+      if (eventService) {
+        await eventService.emitSafe(
+          {
+            eventType:
+              result.outcome === 'cancelled_immediately'
+                ? 'admin.crawl_job_cancelled'
+                : 'admin.crawl_job_stop_requested',
+            correlationId,
+            actor: {
+              actorId: admin.username,
+              actorKind: 'admin',
+              role: admin.role,
+              verified: true,
+              ipAddress: ip,
+            },
+            resource: { type: 'crawl_job', id: idCheck.data },
+            metadata: { outcome: result.outcome },
+          },
+          { audit: false }
+        );
+      }
       res.json({
         ok: true,
         outcome: result.outcome,

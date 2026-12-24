@@ -10,6 +10,8 @@ import {
   resolvePostgresConnectionString,
 } from './postgresAdapter.js';
 import { redactSensitiveText, redactUrlForLog } from './redaction.js';
+import { normalizeHostname } from './services/domainResolver.js';
+import { generateUuidV7 } from './services/idGenerator.js';
 
 export type Phase2Backend = 'postgres' | 'sqlite';
 
@@ -480,7 +482,7 @@ export class Phase2SqliteStore {
   }
 
   public isDomainAllowed(hostname: string): boolean {
-    const cleanHost = hostname.toLowerCase().replace(/^www\./, '');
+    const cleanHost = normalizeHostname(hostname, { stripWww: true }) ?? hostname.toLowerCase().replace(/^www\./, '');
     const row = this.db
       .prepare(
         'SELECT is_enabled, robots_allowed FROM crawl_domains WHERE domain = ? LIMIT 1'
@@ -490,7 +492,7 @@ export class Phase2SqliteStore {
   }
 
   public createJob(input: CreateCrawlJobInput): CrawlJobRecord {
-    const id = crypto.randomUUID();
+    const id = generateUuidV7();
     const urlsHash = computeSeedUrlsHash(input.seedUrls);
     const maxPending = input.maxPendingJobs ?? 5;
 
@@ -760,7 +762,7 @@ export class Phase2SqliteStore {
     const safeTargetId = sanitizeAuditTargetId(entry.targetId, entry.targetType);
     const safeDetail = entry.detail ? redactSensitiveText(entry.detail, { maxLength: 500 }) : null;
     this.insertAuditStmt().run(
-      crypto.randomUUID(),
+      generateUuidV7(),
       entry.eventType,
       safeActor,
       entry.role ?? null,
@@ -993,7 +995,7 @@ export class Phase2PostgresStore {
   }
 
   public async isDomainAllowed(hostname: string): Promise<boolean> {
-    const cleanHost = hostname.toLowerCase().replace(/^www\./, '');
+    const cleanHost = normalizeHostname(hostname, { stripWww: true }) ?? hostname.toLowerCase().replace(/^www\./, '');
     const res = await this.resolveAdapter().query(
       'SELECT is_enabled, robots_allowed FROM public.crawl_domains WHERE domain = $1 LIMIT 1;',
       [cleanHost]
@@ -1003,7 +1005,7 @@ export class Phase2PostgresStore {
   }
 
   public async createJob(input: CreateCrawlJobInput): Promise<CrawlJobRecord> {
-    const id = crypto.randomUUID();
+    const id = generateUuidV7();
     const urlsHash = computeSeedUrlsHash(input.seedUrls);
     const maxPending = input.maxPendingJobs ?? 5;
     const adapter = this.resolveAdapter();
@@ -1128,7 +1130,7 @@ export class Phase2PostgresStore {
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
           `,
           [
-            crypto.randomUUID(),
+            generateUuidV7(),
             'job_timeout_reconciled',
             safeActor,
             'crawler_admin',
@@ -1189,7 +1191,7 @@ export class Phase2PostgresStore {
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
           `,
           [
-            crypto.randomUUID(),
+            generateUuidV7(),
             'job_cancelled',
             safeActor,
             'crawler_admin',
@@ -1221,7 +1223,7 @@ export class Phase2PostgresStore {
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
           `,
           [
-            crypto.randomUUID(),
+            generateUuidV7(),
             'job_stop_requested',
             safeActor,
             'crawler_admin',
@@ -1291,7 +1293,7 @@ export class Phase2PostgresStore {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
       `,
       [
-        crypto.randomUUID(),
+        generateUuidV7(),
         entry.eventType,
         safeActor,
         entry.role ?? null,

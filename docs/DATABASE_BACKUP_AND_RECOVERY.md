@@ -262,6 +262,7 @@ On failure, `scripts/run-migrations.ts` automatically issues `ROLLBACK;`, destro
 3. Note known runtime role boundary: `veriq_api_admin` intentionally lacks `SELECT` on `public.crawl_urls`; verify `/api/admin` frontier observability behavior (`Phase2PostgresStore.getFrontierObservability()`) when running under `veriq_api_admin`.
 4. Test logical backup (`pg_dump -Fc`) and isolated restore drill (Section 4B) on a disposable branch/database.
 5. Verify Render Test Service `/api/health` (`adminStoreBackend: "postgres"`) and bilingual Bengali/English UI smoke checks.
+6. For migrations `006`–`008` and dedicated anonymous history runtime role provisioning (`veriq_api_history` via `db/roles/005_history_role_grants.sql`), follow [HISTORY_ROLE_PROVISIONING.md](./HISTORY_ROLE_PROVISIONING.md).
 
 ---
 

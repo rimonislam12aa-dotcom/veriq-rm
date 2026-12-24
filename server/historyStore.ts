@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { URL } from 'node:url';
 import { z } from 'zod';
 import type {
   AssessmentLabel,
@@ -19,6 +20,14 @@ import {
   PostgresNodeAdapter,
   resolvePostgresConnectionString,
 } from './postgresAdapter.js';
+import { generateUuidV7, isValidUuid } from './services/idGenerator.js';
+import {
+  generateSecureSessionToken as generateOpaqueSessionToken,
+  hashSessionToken,
+  isValidSessionTokenFormat,
+} from './services/sessionToken.js';
+
+export { generateOpaqueSessionToken, hashSessionToken, isValidSessionTokenFormat };
 
 export type HistoryBackend = 'postgres' | 'sqlite';
 
@@ -29,8 +38,9 @@ export const HISTORY_DEFAULT_MAX_ENTRIES = 50;
 export const HISTORY_MAX_ENTRY_BYTES = 250 * 1024; // 250 KB per entry
 export const HISTORY_MAX_IMPORT_BATCH = 50;
 
-const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{43,64}$/;
 const ENTRY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export const HISTORY_DEFAULT_REQUIRED_DB_ROLE = 'veriq_api_history';
 
 export const FORBIDDEN_HISTORY_DB_ROLES = new Set([
   'veriq_api_admin',
@@ -112,18 +122,6 @@ export interface ClientSessionRecord {
   createdAt: string;
   lastSeenAt: string;
   expiresAt: string;
-}
-
-export function generateOpaqueSessionToken(): string {
-  return crypto.randomBytes(32).toString('base64url');
-}
-
-export function isValidSessionTokenFormat(raw: unknown): raw is string {
-  return typeof raw === 'string' && SESSION_TOKEN_RE.test(raw);
-}
-
-export function hashSessionToken(rawToken: string): string {
-  return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
 
 export function resolveHistorySessionTtlMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -306,13 +304,30 @@ function mapRowToHistoryEntry(row: Record<string, unknown>): HistoryEntry | null
   return null;
 }
 
+export interface SessionTokenInspection {
+  state: 'active' | 'expired' | 'not_found';
+  session: ClientSessionRecord | null;
+}
+
+export interface RotateSessionTokenInput {
+  sessionId: string;
+  expectedCurrentTokenHash: string;
+  newTokenHash: string;
+  ttlMs: number;
+  maxAbsoluteLifetimeMs?: number;
+}
+
 export interface HistoryStore {
   readonly backend: HistoryBackend;
   isConfigured(): boolean;
   healthCheck(): Promise<boolean>;
+  inspectSessionToken(rawToken: string, maxAbsoluteLifetimeMs?: number): Promise<SessionTokenInspection>;
   findActiveSessionByToken(rawToken: string): Promise<ClientSessionRecord | null>;
+  findSessionById(sessionId: string): Promise<ClientSessionRecord | null>;
   createSession(ttlMs: number): Promise<{ session: ClientSessionRecord; token: string }>;
   touchSession(sessionId: string, ttlMs: number): Promise<void>;
+  renewSession(sessionId: string, ttlMs: number): Promise<ClientSessionRecord | null>;
+  rotateSessionToken(input: RotateSessionTokenInput): Promise<ClientSessionRecord | null>;
   listEntries(sessionId: string, limit?: number): Promise<HistoryEntry[]>;
   upsertEntry(sessionId: string, entry: NormalizedHistoryEntry, maxEntries: number): Promise<HistoryEntry[]>;
   importEntries(
@@ -348,6 +363,10 @@ export class HistorySqliteStore implements HistoryStore {
 
   public isConfigured(): boolean {
     return true;
+  }
+
+  public getDatabase(): DatabaseSync {
+    return this.db;
   }
 
   public initialize(): void {
@@ -396,27 +415,76 @@ export class HistorySqliteStore implements HistoryStore {
     this.db.prepare('DELETE FROM client_sessions WHERE expires_at <= ?').run(nowIso);
   }
 
-  public async findActiveSessionByToken(
+  public async inspectSessionToken(
     rawToken: string,
     maxAbsoluteLifetimeMs = HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS * 24 * 60 * 60 * 1000
-  ): Promise<ClientSessionRecord | null> {
+  ): Promise<SessionTokenInspection> {
     if (!isValidSessionTokenFormat(rawToken)) {
-      return null;
+      return { state: 'not_found', session: null };
     }
     const digest = hashSessionToken(rawToken);
     const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const minCreatedIso = new Date(nowMs - Math.max(60_000, maxAbsoluteLifetimeMs)).toISOString();
+    const minCreatedMs = nowMs - Math.max(60_000, maxAbsoluteLifetimeMs);
     const row = this.db
       .prepare(
         `
         SELECT id, created_at, last_seen_at, expires_at
         FROM client_sessions
-        WHERE token_sha256 = ? AND expires_at > ? AND created_at >= ?
+        WHERE token_sha256 = ?
         LIMIT 1;
         `
       )
-      .get(digest, nowIso, minCreatedIso) as Record<string, unknown> | undefined;
+      .get(digest) as Record<string, unknown> | undefined;
+    if (!row) {
+      return { state: 'not_found', session: null };
+    }
+    const session: ClientSessionRecord = {
+      id: String(row.id),
+      createdAt: toIso(row.created_at),
+      lastSeenAt: toIso(row.last_seen_at),
+      expiresAt: toIso(row.expires_at),
+    };
+    const createdMs = Date.parse(session.createdAt);
+    const expiresMs = Date.parse(session.expiresAt);
+    if (
+      !Number.isFinite(expiresMs) ||
+      expiresMs <= nowMs ||
+      !Number.isFinite(createdMs) ||
+      createdMs < minCreatedMs
+    ) {
+      return { state: 'expired', session };
+    }
+    return { state: 'active', session };
+  }
+
+  public async findActiveSessionByToken(
+    rawToken: string,
+    maxAbsoluteLifetimeMs = HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS * 24 * 60 * 60 * 1000
+  ): Promise<ClientSessionRecord | null> {
+    const inspected = await this.inspectSessionToken(rawToken, maxAbsoluteLifetimeMs);
+    return inspected.state === 'active' ? inspected.session : null;
+  }
+
+  public async findSessionById(sessionId: string): Promise<ClientSessionRecord | null> {
+    if (!isValidUuid(sessionId)) {
+      return null;
+    }
+    const nowMs = Date.now();
+    const maxAgeMs = resolveHistoryAbsoluteLifetimeMs();
+    const minCreatedIso = new Date(nowMs - maxAgeMs).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    const row = this.db
+      .prepare(
+        `
+        SELECT id, created_at, last_seen_at, expires_at
+        FROM client_sessions
+        WHERE id = ? AND expires_at > ? AND created_at >= ?
+        LIMIT 1;
+        `
+      )
+      .get(sessionId.trim().toLowerCase(), nowIso, minCreatedIso) as
+      | Record<string, unknown>
+      | undefined;
     if (!row) return null;
     return {
       id: String(row.id),
@@ -432,7 +500,7 @@ export class HistorySqliteStore implements HistoryStore {
   ): Promise<{ session: ClientSessionRecord; token: string }> {
     const token = generateOpaqueSessionToken();
     const digest = hashSessionToken(token);
-    const id = crypto.randomUUID();
+    const id = generateUuidV7();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const boundedTtl = Math.min(Math.max(60_000, ttlMs), Math.max(60_000, maxAbsoluteLifetimeMs));
@@ -461,23 +529,40 @@ export class HistorySqliteStore implements HistoryStore {
     };
   }
 
-  public async touchSession(
+  public async renewSession(
     sessionId: string,
     ttlMs: number,
     maxAbsoluteLifetimeMs = HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS * 24 * 60 * 60 * 1000
-  ): Promise<void> {
+  ): Promise<ClientSessionRecord | null> {
+    if (!isValidUuid(sessionId)) {
+      return null;
+    }
+    const cleanId = sessionId.trim().toLowerCase();
     const row = this.db
-      .prepare('SELECT created_at FROM client_sessions WHERE id = ? LIMIT 1;')
-      .get(sessionId) as { created_at: string } | undefined;
-    if (!row) return;
-    const createdMs = Date.parse(row.created_at);
+      .prepare('SELECT id, created_at, expires_at FROM client_sessions WHERE id = ? LIMIT 1;')
+      .get(cleanId) as { id: string; created_at: string; expires_at: string } | undefined;
+    if (!row) return null;
+
     const nowMs = Date.now();
-    const maxCapMs = Number.isFinite(createdMs)
-      ? createdMs + Math.max(60_000, maxAbsoluteLifetimeMs)
-      : nowMs + Math.max(60_000, maxAbsoluteLifetimeMs);
+    const createdMs = Date.parse(row.created_at);
+    const expiresMs = Date.parse(row.expires_at);
+    const minCreatedMs = nowMs - Math.max(60_000, maxAbsoluteLifetimeMs);
+    if (
+      !Number.isFinite(expiresMs) ||
+      expiresMs <= nowMs ||
+      !Number.isFinite(createdMs) ||
+      createdMs < minCreatedMs
+    ) {
+      return null;
+    }
+
+    const maxCapMs = createdMs + Math.max(60_000, maxAbsoluteLifetimeMs);
     const targetExpMs = Math.min(maxCapMs, nowMs + Math.max(60_000, ttlMs));
-    const safeExpMs = Number.isFinite(createdMs) ? Math.max(createdMs + 1000, targetExpMs) : targetExpMs;
-    this.db
+    const safeExpMs = Math.max(createdMs + 1000, targetExpMs);
+    const nowIso = new Date(nowMs).toISOString();
+    const nextExpiresIso = new Date(safeExpMs).toISOString();
+
+    const updateRes = this.db
       .prepare(
         `
         UPDATE client_sessions
@@ -485,7 +570,112 @@ export class HistorySqliteStore implements HistoryStore {
         WHERE id = ? AND expires_at > ?;
         `
       )
-      .run(new Date(nowMs).toISOString(), new Date(safeExpMs).toISOString(), sessionId, new Date(nowMs).toISOString());
+      .run(nowIso, nextExpiresIso, cleanId, nowIso);
+    if (Number(updateRes.changes ?? 0) === 0) {
+      return null;
+    }
+
+    return {
+      id: cleanId,
+      createdAt: toIso(row.created_at),
+      lastSeenAt: nowIso,
+      expiresAt: nextExpiresIso,
+    };
+  }
+
+  public async touchSession(
+    sessionId: string,
+    ttlMs: number,
+    maxAbsoluteLifetimeMs = HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS * 24 * 60 * 60 * 1000
+  ): Promise<void> {
+    await this.renewSession(sessionId, ttlMs, maxAbsoluteLifetimeMs);
+  }
+
+  public async rotateSessionToken(
+    input: RotateSessionTokenInput
+  ): Promise<ClientSessionRecord | null> {
+    if (!isValidUuid(input.sessionId)) {
+      return null;
+    }
+    const cleanId = input.sessionId.trim().toLowerCase();
+    const maxAbsoluteLifetimeMs =
+      input.maxAbsoluteLifetimeMs ?? HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS * 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const minCreatedMs = nowMs - Math.max(60_000, maxAbsoluteLifetimeMs);
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare(
+          `
+          SELECT id, created_at, expires_at
+          FROM client_sessions
+          WHERE id = ? AND token_sha256 = ?
+          LIMIT 1;
+          `
+        )
+        .get(cleanId, input.expectedCurrentTokenHash) as
+        | { id: string; created_at: string; expires_at: string }
+        | undefined;
+      if (!row) {
+        this.db.exec('ROLLBACK;');
+        return null;
+      }
+
+      const createdMs = Date.parse(row.created_at);
+      const expiresMs = Date.parse(row.expires_at);
+      if (
+        !Number.isFinite(expiresMs) ||
+        expiresMs <= nowMs ||
+        !Number.isFinite(createdMs) ||
+        createdMs < minCreatedMs
+      ) {
+        this.db.exec('ROLLBACK;');
+        return null;
+      }
+
+      const maxCapMs = createdMs + Math.max(60_000, maxAbsoluteLifetimeMs);
+      const targetExpMs = Math.min(maxCapMs, nowMs + Math.max(60_000, input.ttlMs));
+      const safeExpMs = Math.max(createdMs + 1000, targetExpMs);
+      const nextExpiresIso = new Date(safeExpMs).toISOString();
+
+      const updateRes = this.db
+        .prepare(
+          `
+          UPDATE client_sessions
+          SET token_sha256 = ?, last_seen_at = ?, expires_at = ?
+          WHERE id = ? AND token_sha256 = ? AND expires_at > ?;
+          `
+        )
+        .run(
+          input.newTokenHash,
+          nowIso,
+          nextExpiresIso,
+          cleanId,
+          input.expectedCurrentTokenHash,
+          nowIso
+        );
+      if (Number(updateRes.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK;');
+        return null;
+      }
+
+      this.db.exec('COMMIT;');
+      return {
+        id: cleanId,
+        createdAt: toIso(row.created_at),
+        lastSeenAt: nowIso,
+        expiresAt: nextExpiresIso,
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback errors
+      }
+      throw err;
+    }
   }
 
   public async listEntries(
@@ -703,6 +893,69 @@ export function resolveHistoryPostgresConnectionString(
   return null;
 }
 
+export function resolveHistoryRequiredDbRole(
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const isProd = env.NODE_ENV === 'production';
+  const configured = (env.HISTORY_REQUIRED_DB_ROLE ?? '').trim();
+  const expectedRole = configured || (isProd ? HISTORY_DEFAULT_REQUIRED_DB_ROLE : '');
+  if (expectedRole && FORBIDDEN_HISTORY_DB_ROLES.has(expectedRole)) {
+    throw new DatabaseNotConfiguredError(
+      'HISTORY_REQUIRED_DB_ROLE must not be set to a privileged or unrelated database role.'
+    );
+  }
+  return expectedRole;
+}
+
+export function extractDsnUsername(dsn: string): string | null {
+  try {
+    const parsed = new URL(dsn);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      return null;
+    }
+    if (!parsed.username) {
+      return null;
+    }
+    const decoded = decodeURIComponent(parsed.username).trim();
+    return decoded || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates the history runtime DSN username strictly BEFORE creating a pool
+ * or opening any PostgreSQL connection. Rejects neondb_owner / admin / crawler
+ * roles and enforces HISTORY_REQUIRED_DB_ROLE without leaking secrets.
+ */
+export function assertHistoryRuntimeDsnRole(
+  dsn: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const expectedRole = resolveHistoryRequiredDbRole(env);
+  const username = extractDsnUsername(dsn) ?? ((env.PGUSER ?? '').trim() || null);
+  const isProd = env.NODE_ENV === 'production';
+
+  if (username) {
+    if (FORBIDDEN_HISTORY_DB_ROLES.has(username)) {
+      throw new DatabaseNotConfiguredError(
+        'History API refused privileged or unrelated database role in connection string.'
+      );
+    }
+    if (expectedRole && username !== expectedRole) {
+      throw new DatabaseNotConfiguredError(
+        'History API connection role does not match required least-privilege role.'
+      );
+    }
+  } else if (isProd || expectedRole) {
+    throw new DatabaseNotConfiguredError(
+      'History API connection string must specify an explicit least-privilege database role.'
+    );
+  }
+
+  return username;
+}
+
 export class HistoryPostgresStore implements HistoryStore {
   public readonly backend: 'postgres' = 'postgres';
   private readonly injectedAdapter: PostgresNodeAdapter | null;
@@ -719,8 +972,13 @@ export class HistoryPostgresStore implements HistoryStore {
   public isConfigured(): boolean {
     if (this.injectedAdapter) return true;
     try {
-      const dsn = resolveHistoryPostgresConnectionString(this.getEnv());
-      return Boolean(dsn && !dsn.includes('CHANGE_ME'));
+      const env = this.getEnv();
+      const dsn = resolveHistoryPostgresConnectionString(env);
+      if (!dsn || dsn.includes('CHANGE_ME')) {
+        return false;
+      }
+      assertHistoryRuntimeDsnRole(dsn, env);
+      return true;
     } catch {
       return false;
     }
@@ -744,6 +1002,7 @@ export class HistoryPostgresStore implements HistoryStore {
         'PostgreSQL database is not configured for persistent history.'
       );
     }
+    assertHistoryRuntimeDsnRole(dsn, env);
     if (this.ownedAdapter && this.ownedDsn === dsn) {
       return this.ownedAdapter;
     }
@@ -757,9 +1016,7 @@ export class HistoryPostgresStore implements HistoryStore {
     if (this.verifiedAdapter === adapter) return;
     const env = this.getEnv();
     const isProd = env.NODE_ENV === 'production';
-    const expectedRole = (
-      env.HISTORY_REQUIRED_DB_ROLE ?? (isProd ? 'veriq_api_history' : '')
-    ).trim();
+    const expectedRole = resolveHistoryRequiredDbRole(env);
 
     const res = await adapter.query(
       `
@@ -791,7 +1048,7 @@ export class HistoryPostgresStore implements HistoryStore {
         'History API refused privileged or unrelated database role.'
       );
     }
-    if (row.rolinherit === true && (isProd || expectedRole === 'veriq_api_history')) {
+    if (row.rolinherit === true && (isProd || expectedRole === HISTORY_DEFAULT_REQUIRED_DB_ROLE)) {
       throw new DatabaseNotConfiguredError(
         'History API database role must enforce NOINHERIT.'
       );
@@ -814,6 +1071,51 @@ export class HistoryPostgresStore implements HistoryStore {
     } catch {
       return false;
     }
+  }
+
+  public async inspectSessionToken(
+    rawToken: string,
+    maxAbsoluteLifetimeMs?: number
+  ): Promise<SessionTokenInspection> {
+    if (!isValidSessionTokenFormat(rawToken)) {
+      return { state: 'not_found', session: null };
+    }
+    const adapter = this.resolveAdapter();
+    await this.verifyRuntimeRoleSafety(adapter);
+    const digest = hashSessionToken(rawToken);
+    const maxAgeMs = maxAbsoluteLifetimeMs ?? resolveHistoryAbsoluteLifetimeMs(this.getEnv());
+    const minCreatedMs = Date.now() - Math.max(60_000, maxAgeMs);
+    const res = await adapter.query(
+      `
+      SELECT id, created_at, last_seen_at, expires_at
+      FROM public.client_sessions
+      WHERE token_sha256 = $1
+      LIMIT 1;
+      `,
+      [digest]
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return { state: 'not_found', session: null };
+    }
+    const session: ClientSessionRecord = {
+      id: String(row.id),
+      createdAt: toIso(row.created_at),
+      lastSeenAt: toIso(row.last_seen_at),
+      expiresAt: toIso(row.expires_at),
+    };
+    const nowMs = Date.now();
+    const createdMs = Date.parse(session.createdAt);
+    const expiresMs = Date.parse(session.expiresAt);
+    if (
+      !Number.isFinite(expiresMs) ||
+      expiresMs <= nowMs ||
+      !Number.isFinite(createdMs) ||
+      createdMs < minCreatedMs
+    ) {
+      return { state: 'expired', session };
+    }
+    return { state: 'active', session };
   }
 
   public async findActiveSessionByToken(rawToken: string): Promise<ClientSessionRecord | null> {
@@ -846,10 +1148,39 @@ export class HistoryPostgresStore implements HistoryStore {
     };
   }
 
+  public async findSessionById(sessionId: string): Promise<ClientSessionRecord | null> {
+    if (!isValidUuid(sessionId)) {
+      return null;
+    }
+    const adapter = this.resolveAdapter();
+    await this.verifyRuntimeRoleSafety(adapter);
+    const maxAgeMs = resolveHistoryAbsoluteLifetimeMs(this.getEnv());
+    const minCreatedIso = new Date(Date.now() - maxAgeMs).toISOString();
+    const res = await adapter.query(
+      `
+      SELECT id, created_at, last_seen_at, expires_at
+      FROM public.client_sessions
+      WHERE id = $1
+        AND expires_at > NOW()
+        AND created_at >= $2::timestamptz
+      LIMIT 1;
+      `,
+      [sessionId.trim().toLowerCase(), minCreatedIso]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      createdAt: toIso(row.created_at),
+      lastSeenAt: toIso(row.last_seen_at),
+      expiresAt: toIso(row.expires_at),
+    };
+  }
+
   public async createSession(ttlMs: number): Promise<{ session: ClientSessionRecord; token: string }> {
     const token = generateOpaqueSessionToken();
     const digest = hashSessionToken(token);
-    const id = crypto.randomUUID();
+    const id = generateUuidV7();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const maxAgeMs = resolveHistoryAbsoluteLifetimeMs(this.getEnv());
@@ -890,13 +1221,20 @@ export class HistoryPostgresStore implements HistoryStore {
     };
   }
 
-  public async touchSession(sessionId: string, ttlMs: number): Promise<void> {
+  public async renewSession(
+    sessionId: string,
+    ttlMs: number
+  ): Promise<ClientSessionRecord | null> {
+    if (!isValidUuid(sessionId)) {
+      return null;
+    }
     const adapter = this.resolveAdapter();
     await this.verifyRuntimeRoleSafety(adapter);
     const maxAgeMs = resolveHistoryAbsoluteLifetimeMs(this.getEnv());
     const ttlSec = Math.max(60, Math.floor(Math.min(ttlMs, maxAgeMs) / 1000));
     const maxAgeSec = Math.max(ttlSec, Math.floor(maxAgeMs / 1000));
-    await adapter.query(
+    const minCreatedIso = new Date(Date.now() - maxAgeMs).toISOString();
+    const res = await adapter.query(
       `
       UPDATE public.client_sessions
       SET last_seen_at = NOW(),
@@ -907,10 +1245,83 @@ export class HistoryPostgresStore implements HistoryStore {
               NOW() + make_interval(secs => $2)
             )
           )
-      WHERE id = $1 AND expires_at > NOW();
+      WHERE id = $1
+        AND expires_at > NOW()
+        AND created_at >= $4::timestamptz
+      RETURNING id, created_at, last_seen_at, expires_at;
       `,
-      [sessionId, ttlSec, maxAgeSec]
+      [sessionId.trim().toLowerCase(), ttlSec, maxAgeSec, minCreatedIso]
     );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      createdAt: toIso(row.created_at),
+      lastSeenAt: toIso(row.last_seen_at),
+      expiresAt: toIso(row.expires_at),
+    };
+  }
+
+  public async touchSession(sessionId: string, ttlMs: number): Promise<void> {
+    await this.renewSession(sessionId, ttlMs);
+  }
+
+  public async rotateSessionToken(
+    input: RotateSessionTokenInput
+  ): Promise<ClientSessionRecord | null> {
+    if (!isValidUuid(input.sessionId)) {
+      return null;
+    }
+    const cleanId = input.sessionId.trim().toLowerCase();
+    const adapter = this.resolveAdapter();
+    await this.verifyRuntimeRoleSafety(adapter);
+    const maxAgeMs =
+      input.maxAbsoluteLifetimeMs ?? resolveHistoryAbsoluteLifetimeMs(this.getEnv());
+    const ttlSec = Math.max(60, Math.floor(Math.min(input.ttlMs, maxAgeMs) / 1000));
+    const maxAgeSec = Math.max(ttlSec, Math.floor(maxAgeMs / 1000));
+    const minCreatedIso = new Date(Date.now() - maxAgeMs).toISOString();
+
+    return adapter.transaction(async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('veriq_history_session:' || $1::text, 0));",
+        [cleanId]
+      );
+      const res = await client.query(
+        `
+        UPDATE public.client_sessions
+        SET token_sha256 = $2,
+            last_seen_at = NOW(),
+            expires_at = GREATEST(
+              created_at + INTERVAL '1 second',
+              LEAST(
+                created_at + make_interval(secs => $5),
+                NOW() + make_interval(secs => $4)
+              )
+            )
+        WHERE id = $1
+          AND token_sha256 = $3
+          AND expires_at > NOW()
+          AND created_at >= $6::timestamptz
+        RETURNING id, created_at, last_seen_at, expires_at;
+        `,
+        [
+          cleanId,
+          input.newTokenHash,
+          input.expectedCurrentTokenHash,
+          ttlSec,
+          maxAgeSec,
+          minCreatedIso,
+        ]
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        id: String(row.id),
+        createdAt: toIso(row.created_at),
+        lastSeenAt: toIso(row.last_seen_at),
+        expiresAt: toIso(row.expires_at),
+      };
+    });
   }
 
   public async listEntries(

@@ -7,13 +7,16 @@ import { describe, it } from 'node:test';
 import { createVeriqApp } from '../server.js';
 import { createHistoryRouter } from '../server/historyRoutes.js';
 import {
+  FORBIDDEN_HISTORY_DB_ROLES,
   HISTORY_DEFAULT_MAX_ENTRIES,
+  HISTORY_DEFAULT_REQUIRED_DB_ROLE,
   HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS,
   HISTORY_MAX_ENTRY_BYTES,
   HISTORY_MAX_IMPORT_BATCH,
   HistoryPostgresStore,
   HistorySqliteStore,
   HistoryValidationError,
+  assertHistoryRuntimeDsnRole,
   createHistoryStore,
   hashSessionToken,
   isValidSessionTokenFormat,
@@ -22,6 +25,29 @@ import {
 } from '../server/historyStore.js';
 import { DatabaseNotConfiguredError } from '../server/phase2Db.js';
 import type { PostgresNodeAdapter } from '../server/postgresAdapter.js';
+import { PostgresDurableEventStore } from '../server/services/eventService.js';
+import { PostgresBackgroundJobStore } from '../server/services/jobQueue.js';
+import {
+  HISTORY_ROLE_ADMIN_DSN_ENV,
+  HISTORY_ROLE_PROVISION_CONFIRM_ENV,
+  HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+  HISTORY_ROLE_VERIFIER_ENV,
+  buildSafePsqlInvocation,
+  parseProvisionCliArgs,
+  redactProvisionLogMessage,
+  runGuardedHistoryRoleProvision,
+  validateHistoryRoleProvisionConfig,
+} from '../scripts/provision-history-role.js';
+import { evaluateHistoryEnvReadiness } from '../scripts/validate-history-env.js';
+import {
+  EXPECTED_NEON_BRANCH_ID_ENV,
+  EXPECTED_NEON_PROJECT_ID_ENV,
+  HISTORY_LIVE_ALLOWED_HOST_ENV,
+  HISTORY_LIVE_BLOCKED_HOSTS_ENV,
+  NeonBranchGuardError,
+  connectVerifiedLiveNeonAdapter,
+  validateLiveNeonTarget,
+} from '../server/services/neonBranchGuard.js';
 import type { HistoryEntry, InvestigationReport, WebSearchResponse } from '../src/types/veriq.js';
 
 function makeReport(overrides: Partial<InvestigationReport> = {}): InvestigationReport {
@@ -185,7 +211,7 @@ describe('VERIQ Persistent History Migration & Role Static Safety', () => {
     assert.doesNotMatch(sql, /\bALTER\s+TABLE\s+public\.documents\b/i);
   });
 
-  it('role script 005 grants minimal CRUD only on history tables and enforces SCRAM verifier', () => {
+  it('role script 005 grants minimal CRUD only on history tables, preserves 007/008 grants, and enforces SCRAM verifier', () => {
     const sqlPath = path.resolve(process.cwd(), 'db/roles/005_history_role_grants.sql');
     const sql = fs.readFileSync(sqlPath, 'utf8');
 
@@ -197,6 +223,11 @@ describe('VERIQ Persistent History Migration & Role Static Safety', () => {
     assert.match(sql, /search_path = pg_catalog/i);
     assert.match(sql, /has_table_privilege/i);
     assert.match(sql, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE[\s\S]*public\.client_sessions[\s\S]*public\.investigation_history[\s\S]*TO veriq_api_history/i);
+    assert.match(sql, /IF to_regclass\('public\.background_jobs'\) IS NOT NULL THEN\s+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.background_jobs TO veriq_api_history;/is);
+    assert.match(sql, /IF to_regclass\('public\.domain_events'\) IS NOT NULL THEN\s+GRANT SELECT, INSERT, UPDATE ON TABLE public\.domain_events TO veriq_api_history;/is);
+    assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.background_jobs',\s*'TRUNCATE'\)/i);
+    assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.domain_events',\s*'DELETE'\)/i);
+    assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.domain_events',\s*'TRUNCATE'\)/i);
     assert.doesNotMatch(sql, /GRANT .*public\.documents/i);
     assert.doesNotMatch(sql, /GRANT .*public\.audit_logs/i);
     assert.doesNotMatch(sql, /GRANT .*public\.revoked_tokens/i);
@@ -476,6 +507,82 @@ describe('History Store Validation & Isolation', () => {
     }
   });
 
+  it('rejects neondb_owner, admin, and mismatched DSN roles pre-connect across history, job, and event stores without leaking secrets', async () => {
+    const ownerSecret = 'OwnerDsnSecret_ShouldNeverLeak_99';
+    const ownerDsn = `postgresql://neondb_owner:${ownerSecret}@ep-test.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`;
+    const otherDsn = `postgresql://custom_role:${ownerSecret}@ep-test.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`;
+    const validDsn = `postgresql://veriq_api_history:${ownerSecret}@ep-test.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`;
+
+    assert.throws(
+      () => assertHistoryRuntimeDsnRole(ownerDsn, { NODE_ENV: 'production' }),
+      (err: unknown) => {
+        assert.ok(err instanceof DatabaseNotConfiguredError);
+        assert.equal(err.message.includes(ownerSecret), false);
+        assert.equal(err.message.includes('neondb_owner'), false);
+        return true;
+      }
+    );
+
+    assert.throws(
+      () =>
+        assertHistoryRuntimeDsnRole(validDsn, {
+          NODE_ENV: 'production',
+          HISTORY_REQUIRED_DB_ROLE: 'neondb_owner',
+        }),
+      (err: unknown) => err instanceof DatabaseNotConfiguredError
+    );
+
+    assert.equal(
+      assertHistoryRuntimeDsnRole(validDsn, {
+        NODE_ENV: 'production',
+        HISTORY_REQUIRED_DB_ROLE: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
+      }),
+      'veriq_api_history'
+    );
+
+    const stores = [
+      {
+        label: 'HistoryPostgresStore',
+        make: (env: NodeJS.ProcessEnv) => new HistoryPostgresStore({ getEnv: () => env }),
+        run: (s: HistoryPostgresStore) => s.createSession(60_000),
+      },
+      {
+        label: 'PostgresBackgroundJobStore',
+        make: (env: NodeJS.ProcessEnv) => new PostgresBackgroundJobStore({ getEnv: () => env }),
+        run: (s: PostgresBackgroundJobStore) => s.claimNextJob({ workerId: 'w-test' }),
+      },
+      {
+        label: 'PostgresDurableEventStore',
+        make: (env: NodeJS.ProcessEnv) => new PostgresDurableEventStore({ getEnv: () => env }),
+        run: (s: PostgresDurableEventStore) => s.claimNextEvent({ workerId: 'w-test' }),
+      },
+    ] as const;
+
+    for (const dsn of [ownerDsn, otherDsn]) {
+      const env: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        DATABASE_URL_HISTORY: dsn,
+        HISTORY_REQUIRED_DB_ROLE: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
+      };
+      for (const spec of stores) {
+        const store = (spec.make as (e: NodeJS.ProcessEnv) => never)(env);
+        assert.equal(
+          (store as { isConfigured(): boolean }).isConfigured(),
+          false,
+          `${spec.label}.isConfigured() must be false for unsafe DSN`
+        );
+        await assert.rejects(
+          () => (spec.run as (s: never) => Promise<unknown>)(store),
+          (err: unknown) => {
+            assert.ok(err instanceof DatabaseNotConfiguredError, `${spec.label} should throw DatabaseNotConfiguredError`);
+            assert.equal(err.message.includes(ownerSecret), false);
+            return true;
+          }
+        );
+      }
+    }
+  });
+
   it('enforces absolute 90-day session expiration cap and strict token format', async () => {
     assert.equal(isValidSessionTokenFormat('short'), false);
     assert.equal(isValidSessionTokenFormat('a'.repeat(43)), true);
@@ -605,7 +712,7 @@ describe('/api/history HTTP Security & Lifecycle', () => {
       });
       assert.equal(noCsrf.status, 403);
 
-      // 3. Browser A saves an entry -> receives HttpOnly session cookie scoped to /api/history
+      // 3. Browser A saves an entry -> receives HttpOnly session cookie scoped to /api
       const saveA = await fetch(`${srv.baseUrl}/api/history`, {
         method: 'POST',
         headers: {
@@ -616,7 +723,7 @@ describe('/api/history HTTP Security & Lifecycle', () => {
       });
       assert.equal(saveA.status, 201);
       const setCookiesA = saveA.headers.getSetCookie();
-      assert.ok(setCookiesA.some((c) => /HttpOnly/i.test(c) && /Path=\/api\/history/i.test(c)));
+      assert.ok(setCookiesA.some((c) => /HttpOnly/i.test(c) && /Path=\/api(?:;|$)/i.test(c)));
       const cookieA = extractCookieValue(setCookiesA, 'veriq_history_sid');
       assert.ok(cookieA);
 
@@ -940,5 +1047,772 @@ describe('/api/history HTTP Security & Lifecycle', () => {
     } finally {
       await srv.close();
     }
+  });
+});
+
+describe('Neon Test Branch Identity Guard (Offline, Fail-Closed)', () => {
+  const TEST_HOST = 'ep-veriq-migration-test.us-east-2.aws.neon.tech';
+  const PROD_HOST = 'ep-veriq-prod-main.us-east-2.aws.neon.tech';
+  const OTHER_BLOCKED_HOST = 'ep-quiet-star-123456.us-east-2.aws.neon.tech';
+  const PROJECT_ID = 'proj_migration_test_abc123';
+  const BRANCH_ID = 'br_migration_test_xyz789';
+  const TEST_SECRET = 'OfflineGuardTestPw_9944';
+  const VALID_DSN = `postgresql://veriq_api_history:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+
+  function makeValidNeonEnv(
+    overrides?: Partial<Record<string, string>>
+  ): NodeJS.ProcessEnv {
+    return {
+      [HISTORY_LIVE_ALLOWED_HOST_ENV]: TEST_HOST,
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ${OTHER_BLOCKED_HOST}`,
+      [EXPECTED_NEON_PROJECT_ID_ENV]: PROJECT_ID,
+      [EXPECTED_NEON_BRANCH_ID_ENV]: BRANCH_ID,
+      ...overrides,
+    } as NodeJS.ProcessEnv;
+  }
+
+  it('1. accepts matching host, allowlist, blocklist, SSL verify-full, and server-reported project + branch ID', async () => {
+    let adapterCreated = false;
+    let adapterClosed = false;
+    const { target, identity } = await connectVerifiedLiveNeonAdapter({
+      dsn: VALID_DSN,
+      dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+      requireDirect: true,
+      env: makeValidNeonEnv(),
+      createAdapter: () => {
+        adapterCreated = true;
+        return {
+          async query() {
+            return {
+              rows: [
+                {
+                  db_name: 'neondb',
+                  schema_name: 'public',
+                  db_user: 'veriq_api_history',
+                  neon_project_id: PROJECT_ID,
+                  neon_branch_id: BRANCH_ID,
+                },
+              ],
+            };
+          },
+          async close() {
+            adapterClosed = true;
+          },
+        };
+      },
+    });
+
+    assert.equal(adapterCreated, true);
+    assert.equal(adapterClosed, false);
+    assert.equal(target.hostname, TEST_HOST);
+    assert.equal(identity.neonProjectId, PROJECT_ID);
+    assert.equal(identity.neonBranchId, BRANCH_ID);
+    assert.equal(identity.databaseName, 'neondb');
+    assert.equal(identity.schemaName, 'public');
+  });
+
+  it('2. rejects wrong server-reported Neon project ID and closes adapter immediately', async () => {
+    let adapterClosed = false;
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: VALID_DSN,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv(),
+          createAdapter: () => ({
+            async query() {
+              return {
+                rows: [
+                  {
+                    db_name: 'neondb',
+                    schema_name: 'public',
+                    db_user: 'veriq_api_history',
+                    neon_project_id: 'proj_WRONG_project',
+                    neon_branch_id: BRANCH_ID,
+                  },
+                ],
+              };
+            },
+            async close() {
+              adapterClosed = true;
+            },
+          }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.match(err.message, /project ID does not match/i);
+        assert.equal(err.message.includes(TEST_SECRET), false);
+        return true;
+      }
+    );
+    assert.equal(adapterClosed, true);
+  });
+
+  it('3. rejects wrong server-reported Neon branch ID (e.g. Production branch) and closes adapter', async () => {
+    let adapterClosed = false;
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: VALID_DSN,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv(),
+          createAdapter: () => ({
+            async query() {
+              return {
+                rows: [
+                  {
+                    db_name: 'neondb',
+                    schema_name: 'public',
+                    db_user: 'veriq_api_history',
+                    neon_project_id: PROJECT_ID,
+                    neon_branch_id: 'br_main_production',
+                  },
+                ],
+              };
+            },
+            async close() {
+              adapterClosed = true;
+            },
+          }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.match(err.message, /branch ID does not match/i);
+        assert.equal(err.message.includes(TEST_SECRET), false);
+        return true;
+      }
+    );
+    assert.equal(adapterClosed, true);
+  });
+
+  it('4. rejects missing or placeholder expected project/branch IDs with ZERO connections opened', async () => {
+    const cases: Array<Partial<Record<string, string>>> = [
+      { [EXPECTED_NEON_PROJECT_ID_ENV]: '' },
+      { [EXPECTED_NEON_BRANCH_ID_ENV]: '' },
+      { [EXPECTED_NEON_PROJECT_ID_ENV]: 'CHANGE_ME' },
+      { [EXPECTED_NEON_BRANCH_ID_ENV]: 'br_with space' },
+    ];
+
+    for (const override of cases) {
+      let connectCalled = false;
+      await assert.rejects(
+        () =>
+          connectVerifiedLiveNeonAdapter({
+            dsn: VALID_DSN,
+            dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+            env: makeValidNeonEnv(override),
+            createAdapter: () => {
+              connectCalled = true;
+              throw new Error('Should never create adapter or connect');
+            },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.message.includes(TEST_SECRET), false);
+          return true;
+        }
+      );
+      assert.equal(connectCalled, false);
+    }
+  });
+
+  it('5. rejects blocked Production hostnames (explicit blocklist or prod token) with ZERO connections opened', async () => {
+    const prodBlockedUrls = [
+      `postgresql://prod_user:${TEST_SECRET}@${OTHER_BLOCKED_HOST}:5432/neondb?sslmode=verify-full`,
+      `postgresql://prod_user:${TEST_SECRET}@${PROD_HOST}:5432/neondb?sslmode=verify-full`,
+      // Even if operator puts blocked/prod host into ALLOWED_HOST, guard must still block
+    ];
+
+    for (const dsn of prodBlockedUrls) {
+      let connectCalled = false;
+      await assert.rejects(
+        () =>
+          connectVerifiedLiveNeonAdapter({
+            dsn,
+            dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+            env: makeValidNeonEnv(),
+            createAdapter: () => {
+              connectCalled = true;
+              throw new Error('Should never connect to Production host');
+            },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.match(err.message, /Production\/blocked/i);
+          assert.equal(err.message.includes(TEST_SECRET), false);
+          assert.equal(err.message.includes(dsn), false);
+          return true;
+        }
+      );
+      assert.equal(connectCalled, false);
+    }
+
+    // Accidental copy of a blocked host into VERIQ_HISTORY_LIVE_ALLOWED_HOST still fails closed
+    assert.throws(
+      () =>
+        validateLiveNeonTarget({
+          dsn: `postgresql://u:${TEST_SECRET}@${OTHER_BLOCKED_HOST}:5432/neondb?sslmode=verify-full`,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv({ [HISTORY_LIVE_ALLOWED_HOST_ENV]: OTHER_BLOCKED_HOST }),
+        }),
+      /Production\/blocked/i
+    );
+  });
+
+  it('6. rejects hostname mismatch, missing blocked-hosts list, pooler admin DSN, insecure SSL, and DATABASE_URL fallback with ZERO connections', async () => {
+    let connectCalled = false;
+    const makeSpy = () => {
+      connectCalled = true;
+      throw new Error('Should never connect');
+    };
+
+    // Hostname mismatch
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: `postgresql://u:${TEST_SECRET}@ep-other-branch.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv(),
+          createAdapter: makeSpy,
+        }),
+      /does not match VERIQ_HISTORY_LIVE_ALLOWED_HOST/i
+    );
+    assert.equal(connectCalled, false);
+
+    // Missing VERIQ_HISTORY_LIVE_BLOCKED_HOSTS
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: VALID_DSN,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv({ [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: '' }),
+          createAdapter: makeSpy,
+        }),
+      /VERIQ_HISTORY_LIVE_BLOCKED_HOSTS is mandatory/i
+    );
+    assert.equal(connectCalled, false);
+
+    // Pooler host rejected for direct admin inspection
+    const poolerHost = 'ep-veriq-migration-test-pooler.us-east-2.aws.neon.tech';
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: `postgresql://u:${TEST_SECRET}@${poolerHost}:5432/neondb?sslmode=verify-full`,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
+          requireDirect: true,
+          env: makeValidNeonEnv({ [HISTORY_LIVE_ALLOWED_HOST_ENV]: poolerHost }),
+          createAdapter: makeSpy,
+        }),
+      /pooler endpoint/i
+    );
+    assert.equal(connectCalled, false);
+
+    // Weak sslmode rejected
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: `postgresql://u:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=require`,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv(),
+          createAdapter: makeSpy,
+        }),
+      /sslmode=verify-full/i
+    );
+    assert.equal(connectCalled, false);
+
+    // DATABASE_URL set in env must NEVER substitute for missing VERIQ_HISTORY_LIVE_DB_URL
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: undefined,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          env: makeValidNeonEnv({ DATABASE_URL: VALID_DSN }),
+          createAdapter: makeSpy,
+        }),
+      /DATABASE_URL fallback is forbidden/i
+    );
+    assert.equal(connectCalled, false);
+  });
+
+  it('7. fails closed on missing or unverifiable server identity (missing GUCs, query failure, wrong db/schema) and closes adapter', async () => {
+    const unverifiablePayloads: Array<{
+      label: string;
+      rows?: Array<Record<string, unknown>>;
+      throws?: boolean;
+      expectedPattern: RegExp;
+    }> = [
+      {
+        label: 'null neon.project_id',
+        rows: [
+          {
+            db_name: 'neondb',
+            schema_name: 'public',
+            db_user: 'veriq_api_history',
+            neon_project_id: null,
+            neon_branch_id: BRANCH_ID,
+          },
+        ],
+        expectedPattern: /neon\.project_id/i,
+      },
+      {
+        label: 'empty neon.branch_id',
+        rows: [
+          {
+            db_name: 'neondb',
+            schema_name: 'public',
+            db_user: 'veriq_api_history',
+            neon_project_id: PROJECT_ID,
+            neon_branch_id: '   ',
+          },
+        ],
+        expectedPattern: /neon\.branch_id/i,
+      },
+      {
+        label: 'wrong current_database',
+        rows: [
+          {
+            db_name: 'otherdb',
+            schema_name: 'public',
+            db_user: 'veriq_api_history',
+            neon_project_id: PROJECT_ID,
+            neon_branch_id: BRANCH_ID,
+          },
+        ],
+        expectedPattern: /does not match expected target database/i,
+      },
+      {
+        label: 'non-public current_schema',
+        rows: [
+          {
+            db_name: 'neondb',
+            schema_name: 'custom_schema',
+            db_user: 'veriq_api_history',
+            neon_project_id: PROJECT_ID,
+            neon_branch_id: BRANCH_ID,
+          },
+        ],
+        expectedPattern: /not "public"/i,
+      },
+      {
+        label: 'query failure',
+        throws: true,
+        expectedPattern: /unable to query server-reported/i,
+      },
+    ];
+
+    for (const c of unverifiablePayloads) {
+      let adapterClosed = false;
+      await assert.rejects(
+        () =>
+          connectVerifiedLiveNeonAdapter({
+            dsn: VALID_DSN,
+            dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+            env: makeValidNeonEnv(),
+            createAdapter: () => ({
+              async query() {
+                if (c.throws) throw new Error('simulated query failure');
+                return { rows: c.rows };
+              },
+              async close() {
+                adapterClosed = true;
+              },
+            }),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `${c.label}: expected NeonBranchGuardError`);
+          assert.match(err.message, c.expectedPattern);
+          return true;
+        }
+      );
+      assert.equal(adapterClosed, true, `${c.label}: expected adapter.close() to be called`);
+    }
+  });
+
+  it('8. rejects neondb_owner and wrong runtime roles pre-connect and post-connect when role guards are enabled', async () => {
+    let connectCalled = false;
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: `postgresql://neondb_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          expectedUsername: 'veriq_api_history',
+          forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
+          env: makeValidNeonEnv(),
+          createAdapter: () => {
+            connectCalled = true;
+            throw new Error('Should never connect as neondb_owner');
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.match(err.message, /forbidden role "neondb_owner"/i);
+        assert.equal(err.message.includes(TEST_SECRET), false);
+        return true;
+      }
+    );
+    assert.equal(connectCalled, false);
+
+    let adapterClosed = false;
+    await assert.rejects(
+      () =>
+        connectVerifiedLiveNeonAdapter({
+          dsn: VALID_DSN,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+          expectedUsername: 'veriq_api_history',
+          forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
+          env: makeValidNeonEnv(),
+          createAdapter: () => ({
+            async query() {
+              return {
+                rows: [
+                  {
+                    db_name: 'neondb',
+                    schema_name: 'public',
+                    db_user: 'other_role',
+                    neon_project_id: PROJECT_ID,
+                    neon_branch_id: BRANCH_ID,
+                  },
+                ],
+              };
+            },
+            async close() {
+              adapterClosed = true;
+            },
+          }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.match(err.message, /does not match expected role "veriq_api_history"/i);
+        return true;
+      }
+    );
+    assert.equal(adapterClosed, true);
+  });
+
+  it('9. fails closed on missing confirmation, invalid SCRAM verifier, pooler/prod host, or non-admin role during history role provisioning', async () => {
+    const VALID_SCRAM =
+      'SCRAM-SHA-256' + '$4096:c2FsdA==$' + 'c3RvcmVkS2V5:c2VydmVyS2V5';
+    const PROD_POOLER = 'ep-veriq-prod-main-pooler.us-east-2.aws.neon.tech';
+    const ADMIN_DSN = `postgresql://neondb_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+
+    const baseEnv = makeValidNeonEnv({
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ${PROD_POOLER}`,
+      [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+      [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+      [HISTORY_ROLE_ADMIN_DSN_ENV]: ADMIN_DSN,
+    });
+
+    // Dry-run passes when all guards are valid and never executes psql or opens a DB connection
+    let connectCalled = false;
+    let psqlCalled = false;
+    const dryRes = await runGuardedHistoryRoleProvision({
+      env: baseEnv,
+      dryRun: true,
+      createAdapter: () => {
+        connectCalled = true;
+        throw new Error('Should not connect in dry-run');
+      },
+      executePsql: () => {
+        psqlCalled = true;
+      },
+    });
+    assert.equal(dryRes.mode, 'dry_run');
+    assert.equal(connectCalled, false);
+    assert.equal(psqlCalled, false);
+
+    // Reject missing confirmation, invalid verifier, runtime role used as admin, pooler host, blocked host, and DATABASE_URL fallback
+    const badEnvs: Array<{ label: string; env: NodeJS.ProcessEnv; match: RegExp }> = [
+      {
+        label: 'missing confirmation',
+        env: makeValidNeonEnv({
+          [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+          [HISTORY_ROLE_ADMIN_DSN_ENV]: ADMIN_DSN,
+        }),
+        match: /PROVISION_HISTORY_ROLE/i,
+      },
+      {
+        label: 'plaintext instead of SCRAM verifier',
+        env: makeValidNeonEnv({
+          [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+          [HISTORY_ROLE_VERIFIER_ENV]: 'plaintext-password',
+          [HISTORY_ROLE_ADMIN_DSN_ENV]: ADMIN_DSN,
+        }),
+        match: /SCRAM-SHA-256/i,
+      },
+      {
+        label: 'veriq_api_history passed as admin DSN',
+        env: makeValidNeonEnv({
+          [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+          [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+          [HISTORY_ROLE_ADMIN_DSN_ENV]: VALID_DSN,
+        }),
+        match: /forbidden role "veriq_api_history"/i,
+      },
+      {
+        label: 'DATABASE_URL fallback forbidden',
+        env: makeValidNeonEnv({
+          [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+          [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+          DATABASE_URL: ADMIN_DSN,
+        }),
+        match: /DATABASE_URL fallback is forbidden/i,
+      },
+      {
+        label: 'pooler endpoint rejected',
+        env: makeValidNeonEnv({
+          [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+          [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+          [HISTORY_LIVE_ALLOWED_HOST_ENV]: 'ep-veriq-migration-test-pooler.us-east-2.aws.neon.tech',
+          [HISTORY_ROLE_ADMIN_DSN_ENV]: `postgresql://neondb_owner:${TEST_SECRET}@ep-veriq-migration-test-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full`,
+        }),
+        match: /pooler endpoint/i,
+      },
+    ];
+
+    for (const c of badEnvs) {
+      assert.throws(
+        () => validateHistoryRoleProvisionConfig(c.env),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `${c.label}: expected NeonBranchGuardError`);
+          assert.match(err.message, c.match);
+          assert.equal(err.message.includes(TEST_SECRET), false);
+          return true;
+        }
+      );
+    }
+
+    // Wrong server-side branch ID aborts BEFORE psql runs
+    let adapterClosed = false;
+    let executedAfterMismatch = false;
+    await assert.rejects(
+      () =>
+        runGuardedHistoryRoleProvision({
+          env: baseEnv,
+          createAdapter: () => ({
+            async query() {
+              return {
+                rows: [
+                  {
+                    db_name: 'neondb',
+                    schema_name: 'public',
+                    db_user: 'neondb_owner',
+                    neon_project_id: PROJECT_ID,
+                    neon_branch_id: 'br_wrong_production',
+                  },
+                ],
+              };
+            },
+            async close() {
+              adapterClosed = true;
+            },
+          }),
+          executePsql: () => {
+            executedAfterMismatch = true;
+          },
+        }),
+      (err: unknown) => err instanceof NeonBranchGuardError && /branch ID does not match/i.test(err.message)
+    );
+    assert.equal(adapterClosed, true);
+    assert.equal(executedAfterMismatch, false);
+
+    // Reject loopback target and identical runtime/admin DSN
+    assert.throws(
+      () =>
+        validateHistoryRoleProvisionConfig(
+          makeValidNeonEnv({
+            [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+            [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+            [HISTORY_LIVE_ALLOWED_HOST_ENV]: '127.0.0.1',
+            [HISTORY_ROLE_ADMIN_DSN_ENV]: `postgresql://neondb_owner:${TEST_SECRET}@127.0.0.1:5432/neondb?sslmode=verify-full`,
+          })
+        ),
+      /loopback is not permitted/i
+    );
+    assert.throws(
+      () =>
+        validateHistoryRoleProvisionConfig({
+          ...baseEnv,
+          DATABASE_URL_HISTORY: ADMIN_DSN,
+        }),
+      /must not be identical to runtime history credentials/i
+    );
+
+    // Safe psql invocation never exposes password in CLI args and always passes -X and ON_ERROR_STOP=1
+    const psqlPlan = buildSafePsqlInvocation({
+      adminDsn: ADMIN_DSN,
+      sqlFilePath: 'db/roles/005_history_role_grants.sql',
+      verifier: VALID_SCRAM,
+    });
+    assert.ok(psqlPlan.args.includes('-X'));
+    assert.ok(psqlPlan.args.includes('ON_ERROR_STOP=1'));
+    assert.equal(psqlPlan.args.some((a) => a.includes(TEST_SECRET)), false);
+    assert.equal(psqlPlan.envOverrides.PGPASSWORD, TEST_SECRET);
+    assert.equal(psqlPlan.envOverrides[HISTORY_ROLE_VERIFIER_ENV], VALID_SCRAM);
+
+    // Failing psql step redacts errors cleanly and closes verification adapter first
+    let adapterClosedOnPsqlFail = false;
+    await assert.rejects(
+      () =>
+        runGuardedHistoryRoleProvision({
+          env: baseEnv,
+          createAdapter: () => ({
+            async query() {
+              return {
+                rows: [
+                  {
+                    db_name: 'neondb',
+                    schema_name: 'public',
+                    db_user: 'neondb_owner',
+                    neon_project_id: PROJECT_ID,
+                    neon_branch_id: BRANCH_ID,
+                  },
+                ],
+              };
+            },
+            async close() {
+              adapterClosedOnPsqlFail = true;
+            },
+          }),
+          executePsql: () => {
+            throw new Error(`psql failed with ${TEST_SECRET}`);
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.match(err.message, /psql execution failed/i);
+        assert.equal(err.message.includes(TEST_SECRET), false);
+        return true;
+      }
+    );
+    assert.equal(adapterClosedOnPsqlFail, true);
+
+    // Read-only audit SQL checklist file exists and wraps queries in BEGIN READ ONLY ... ROLLBACK
+    const auditSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'db/audit/neon_history_role_readonly_audit.sql'),
+      'utf8'
+    );
+    assert.match(auditSql, /^\s*BEGIN READ ONLY;/m);
+    assert.match(auditSql, /^\s*ROLLBACK;\s*$/m);
+    assert.match(auditSql, /neon\.project_id/);
+    assert.match(auditSql, /neon\.branch_id/);
+    assert.match(auditSql, /public\.background_jobs/);
+    assert.match(auditSql, /public\.domain_events/);
+  });
+
+  it('10. evaluateHistoryEnvReadiness matches provisioning rules and prints only PASS/FAIL/MISSING without secrets or hostnames', () => {
+    const VALID_SCRAM =
+      'SCRAM-SHA-256' + '$4096:c2FsdA==$' + 'c3RvcmVkS2V5:c2VydmVyS2V5';
+    const PROD_POOLER = 'ep-veriq-prod-main-pooler.us-east-2.aws.neon.tech';
+    const RUNTIME_SECRET = 'DistinctRuntimePw_5566';
+    const ADMIN_DSN = `postgresql://neondb_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+    const DISTINCT_RUNTIME_DSN = `postgresql://veriq_api_history:${RUNTIME_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`;
+
+    // Unknown CLI flag (e.g. typo --dryrun) is rejected instead of running live provisioning
+    assert.deepEqual(parseProvisionCliArgs([]), { dryRun: false });
+    assert.deepEqual(parseProvisionCliArgs(['--dry-run']), { dryRun: true });
+    assert.throws(() => parseProvisionCliArgs(['--dryrun']), /unrecognized CLI argument/i);
+
+    // Hostname redaction scrubs .neon.tech hosts and quoted host strings
+    const scrubbedErr = redactProvisionLogMessage(
+      `hostname "ep-secret.internal" does not match VERIQ_HISTORY_LIVE_ALLOWED_HOST ("${TEST_HOST}")`
+    );
+    assert.equal(scrubbedErr.includes('ep-secret.internal'), false);
+    assert.equal(scrubbedErr.includes(TEST_HOST), false);
+
+    // Safe psql invocation clears ambient PG* routing vars
+    const psqlCleanPlan = buildSafePsqlInvocation({
+      adminDsn: ADMIN_DSN,
+      sqlFilePath: 'db/roles/005_history_role_grants.sql',
+      verifier: VALID_SCRAM,
+    });
+    assert.equal(psqlCleanPlan.envOverrides.PGHOST, undefined);
+    assert.equal(psqlCleanPlan.envOverrides.PGSERVICE, undefined);
+    assert.ok('PGHOST' in psqlCleanPlan.envOverrides);
+
+    // All missing under empty env
+    const emptyRes = evaluateHistoryEnvReadiness({});
+    assert.ok(emptyRes.every((r) => r.status === 'MISSING' || r.name === 'TLS_ENV_OVERRIDES'));
+
+    // Fully valid env passes every gate
+    const fullEnv: NodeJS.ProcessEnv = {
+      [HISTORY_ROLE_PROVISION_CONFIRM_ENV]: HISTORY_ROLE_PROVISION_CONFIRM_VALUE,
+      [HISTORY_ROLE_VERIFIER_ENV]: VALID_SCRAM,
+      [EXPECTED_NEON_PROJECT_ID_ENV]: PROJECT_ID,
+      [EXPECTED_NEON_BRANCH_ID_ENV]: BRANCH_ID,
+      [HISTORY_LIVE_ALLOWED_HOST_ENV]: TEST_HOST,
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ${PROD_POOLER}`,
+      [HISTORY_ROLE_ADMIN_DSN_ENV]: ADMIN_DSN,
+      VERIQ_HISTORY_LIVE_ADMIN_URL: ADMIN_DSN,
+      DATABASE_URL_HISTORY: DISTINCT_RUNTIME_DSN,
+      VERIQ_HISTORY_LIVE_DB_URL: DISTINCT_RUNTIME_DSN,
+      HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+    };
+    const passRes = evaluateHistoryEnvReadiness(fullEnv);
+    assert.ok(
+      passRes.every((r) => r.status === 'PASS'),
+      `Expected all PASS, got: ${JSON.stringify(passRes)}`
+    );
+
+    // Output formatting contains zero secrets, hostnames, project IDs, or branch IDs
+    const serialized = passRes.map((r) => `${r.name}: ${r.status}`).join('\n');
+    for (const forbidden of [
+      TEST_SECRET,
+      RUNTIME_SECRET,
+      TEST_HOST,
+      PROD_HOST,
+      PROJECT_ID,
+      BRANCH_ID,
+      VALID_SCRAM,
+    ]) {
+      assert.equal(serialized.includes(forbidden), false);
+    }
+
+    // Reusing the same password between admin and runtime fails separation & provisioning config
+    const reusedPwRes = evaluateHistoryEnvReadiness({
+      ...fullEnv,
+      DATABASE_URL_HISTORY: VALID_DSN, // shares TEST_SECRET with ADMIN_DSN
+    });
+    assert.equal(reusedPwRes.find((r) => r.name === 'CREDENTIAL_SEPARATION')?.status, 'FAIL');
+    assert.equal(reusedPwRes.find((r) => r.name === 'PROVISIONING_CONFIG_GATE')?.status, 'FAIL');
+
+    // Placeholder angle-bracket IDs are rejected
+    const placeholderIdRes = evaluateHistoryEnvReadiness({
+      ...fullEnv,
+      [EXPECTED_NEON_PROJECT_ID_ENV]: '<NEON_PROJECT_ID>',
+    });
+    assert.equal(
+      placeholderIdRes.find((r) => r.name === EXPECTED_NEON_PROJECT_ID_ENV)?.status,
+      'FAIL'
+    );
+
+    // Flags missing pooler in blocked hosts, insecure PGSSLMODE, and duplicate blocked entries
+    const missingPoolerRes = evaluateHistoryEnvReadiness({
+      ...fullEnv,
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: PROD_HOST,
+    });
+    assert.equal(
+      missingPoolerRes.find((r) => r.name === 'BLOCKED_HOSTS_DIRECT_AND_POOLER')?.status,
+      'FAIL'
+    );
+    assert.equal(
+      missingPoolerRes.find((r) => r.name === 'PROVISIONING_CONFIG_GATE')?.status,
+      'FAIL'
+    );
+
+    const insecureSslRes = evaluateHistoryEnvReadiness({
+      ...fullEnv,
+      PGSSLMODE: 'require',
+    });
+    assert.equal(insecureSslRes.find((r) => r.name === 'TLS_ENV_OVERRIDES')?.status, 'FAIL');
+    assert.equal(insecureSslRes.find((r) => r.name === 'PROVISIONING_CONFIG_GATE')?.status, 'FAIL');
+
+    const dupBlockedRes = evaluateHistoryEnvReadiness({
+      ...fullEnv,
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ${PROD_HOST}`,
+    });
+    assert.equal(
+      dupBlockedRes.find((r) => r.name === HISTORY_LIVE_BLOCKED_HOSTS_ENV)?.status,
+      'FAIL'
+    );
   });
 });

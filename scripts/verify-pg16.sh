@@ -226,8 +226,8 @@ echo "PASS: Disposable credentials & SCRAM-SHA-256 verifiers generated safely"
 
 echo "=== 3. Migration Discovery, Fresh Execution, Schema & Idempotency ==="
 mapfile -t MIGRATION_FILES < <(find db/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort)
-if [ "${#MIGRATION_FILES[@]}" -lt 6 ]; then
-  echo "FAIL: Expected at least 6 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
+if [ "${#MIGRATION_FILES[@]}" -lt 8 ]; then
+  echo "FAIL: Expected at least 8 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
   exit 1
 fi
 EXPECTED_MIGRATIONS=(
@@ -237,6 +237,8 @@ EXPECTED_MIGRATIONS=(
   "db/migrations/004_phase23a_persistent_frontier.sql"
   "db/migrations/005_phase23b_metadata_enrichment.sql"
   "db/migrations/006_anonymous_investigation_history.sql"
+  "db/migrations/007_background_jobs.sql"
+  "db/migrations/008_durable_event_outbox.sql"
 )
 for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   if [ ! -f "$expected_mig" ]; then
@@ -254,7 +256,7 @@ for mig in "${MIGRATION_FILES[@]}"; do
 done
 
 MIG_VERSIONS="$(pg_super -d veriq_verify_fresh -tAc "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations;")"
-[ "$MIG_VERSIONS" = "001,002,003,004,005,006" ]
+[ "$MIG_VERSIONS" = "001,002,003,004,005,006,007,008" ]
 
 # Verify extensions, tables, columns, indexes, and constraints exist
 EXT_COUNT="$(pg_super -d veriq_verify_fresh -tAc "SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto', 'pg_trgm');")"
@@ -275,9 +277,9 @@ HISTORY_TBL_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
   SELECT count(*)
   FROM pg_tables
   WHERE schemaname = 'public'
-    AND tablename IN ('client_sessions', 'investigation_history');
+    AND tablename IN ('client_sessions', 'investigation_history', 'background_jobs', 'domain_events');
 ")"
-[ "$HISTORY_TBL_COUNT" = "2" ]
+[ "$HISTORY_TBL_COUNT" = "4" ]
 
 DOC_COLS_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
   SELECT count(*)
@@ -809,7 +811,7 @@ SRC_DOCS="$(pg_super -d veriq_verify_fresh -tAc "SELECT count(*) FROM public.doc
 DUMP_FILE="$WORK_DIR/veriq_fresh.dump"
 pg_dump -Fc -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d veriq_verify_fresh -f "$DUMP_FILE"
 pg_restore --list "$DUMP_FILE" >"$WORK_DIR/dump_toc.txt"
-for required in "TABLE public documents" "TABLE public crawl_jobs" "TABLE public crawler_workers" "TABLE public audit_logs" "TABLE public schema_migrations" "TABLE public client_sessions" "TABLE public investigation_history" "idx_documents_search_en" "veriq_set_updated_at"; do
+for required in "TABLE public documents" "TABLE public crawl_jobs" "TABLE public crawler_workers" "TABLE public audit_logs" "TABLE public schema_migrations" "TABLE public client_sessions" "TABLE public investigation_history" "TABLE public background_jobs" "TABLE public domain_events" "idx_documents_search_en" "veriq_set_updated_at"; do
   if ! grep -q "$required" "$WORK_DIR/dump_toc.txt"; then
     echo "FAIL: Backup TOC missing $required" >&2
     exit 1

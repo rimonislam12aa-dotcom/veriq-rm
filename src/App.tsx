@@ -213,40 +213,67 @@ export default function App() {
     try {
       const res = await fetch(apiUrl('/api/investigate'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'VERIQ-Client',
+        },
         body: JSON.stringify({ query: targetQuery, uiLanguage }),
       });
+
+      const persistedHeader = res.headers.get('X-VERIQ-History-Persisted');
+      const statusHeader = res.headers.get('X-VERIQ-History-Status');
+      const backendHeader = res.headers.get('X-VERIQ-History-Backend');
 
       const report = await parseJsonResponse<InvestigationReport>(res, uiLanguage);
       const entry = buildInvestigationHistoryEntry(report);
       setActiveReport(report);
-      addPendingHistoryId(entry.id);
       const localUpdated = saveInvestigationToHistory(report);
       setHistory((prev) => mergeHistoryLists(localUpdated, prev));
-      setHistorySyncState('syncing');
       setActiveView('report');
-      void saveHistoryEntryToServer(entry, uiLanguage)
-        .then((saved) => {
-          setHistoryBackend(saved.backend);
-          removePendingHistoryId(entry.id);
-          const remainingPending = new Set(loadPendingHistoryIds());
-          if (remainingPending.size === 0) {
-            setHistory(saved.entries);
-            replaceLocalHistory(saved.entries);
-            setCanSyncLocalHistory(false);
-            setHistorySyncState('server_synced');
-          } else {
-            const pendingLocal = loadHistory().filter((item) => remainingPending.has(item.id));
-            setHistory(mergeHistoryLists(saved.entries, pendingLocal));
+
+      if (persistedHeader === 'true') {
+        if (backendHeader === 'postgres' || backendHeader === 'sqlite') {
+          setHistoryBackend(backendHeader);
+        }
+        removePendingHistoryId(entry.id);
+        const remainingPending = loadPendingHistoryIds();
+        setCanSyncLocalHistory(remainingPending.length > 0);
+        setHistorySyncState(remainingPending.length > 0 ? 'sync_pending' : 'server_synced');
+      } else if (statusHeader === 'not_configured') {
+        addPendingHistoryId(entry.id);
+        setCanSyncLocalHistory(true);
+        setHistorySyncState('local_only');
+      } else if (statusHeader === 'database_error' || statusHeader === 'rate_limited') {
+        addPendingHistoryId(entry.id);
+        setCanSyncLocalHistory(true);
+        setHistorySyncState('sync_error');
+      } else {
+        addPendingHistoryId(entry.id);
+        setHistorySyncState('syncing');
+        void saveHistoryEntryToServer(entry, uiLanguage)
+          .then((saved) => {
+            setHistoryBackend(saved.backend);
+            removePendingHistoryId(entry.id);
+            const remainingPending = new Set(loadPendingHistoryIds());
+            if (remainingPending.size === 0) {
+              setHistory(saved.entries);
+              replaceLocalHistory(saved.entries);
+              setCanSyncLocalHistory(false);
+              setHistorySyncState('server_synced');
+            } else {
+              const pendingLocal = loadHistory().filter((item) => remainingPending.has(item.id));
+              setHistory(mergeHistoryLists(saved.entries, pendingLocal));
+              setCanSyncLocalHistory(true);
+              setHistorySyncState('sync_pending');
+            }
+          })
+          .catch(() => {
+            // Local entry and pending marker remain intact for retry
             setCanSyncLocalHistory(true);
-            setHistorySyncState('sync_pending');
-          }
-        })
-        .catch(() => {
-          // Local entry and pending marker remain intact for retry
-          setCanSyncLocalHistory(true);
-          setHistorySyncState('sync_error');
-        });
+            setHistorySyncState('sync_error');
+          });
+      }
     } catch (err: unknown) {
       const e = err as { code?: string; message?: string };
       setErrorState({
@@ -275,40 +302,67 @@ export default function App() {
     try {
       const res = await fetch(apiUrl('/api/search'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'VERIQ-Client',
+        },
         body: JSON.stringify({ query: targetQuery, uiLanguage }),
       });
+
+      const persistedHeader = res.headers.get('X-VERIQ-History-Persisted');
+      const statusHeader = res.headers.get('X-VERIQ-History-Status');
+      const backendHeader = res.headers.get('X-VERIQ-History-Backend');
 
       const result = await parseJsonResponse<WebSearchResponse>(res, uiLanguage);
       const entry = buildSearchHistoryEntry(result);
       setActiveSearchResult(result);
-      addPendingHistoryId(entry.id);
       const localUpdated = saveSearchToHistory(result);
       setHistory((prev) => mergeHistoryLists(localUpdated, prev));
-      setHistorySyncState('syncing');
       setActiveView('search');
-      void saveHistoryEntryToServer(entry, uiLanguage)
-        .then((saved) => {
-          setHistoryBackend(saved.backend);
-          removePendingHistoryId(entry.id);
-          const remainingPending = new Set(loadPendingHistoryIds());
-          if (remainingPending.size === 0) {
-            setHistory(saved.entries);
-            replaceLocalHistory(saved.entries);
-            setCanSyncLocalHistory(false);
-            setHistorySyncState('server_synced');
-          } else {
-            const pendingLocal = loadHistory().filter((item) => remainingPending.has(item.id));
-            setHistory(mergeHistoryLists(saved.entries, pendingLocal));
+
+      if (persistedHeader === 'true') {
+        if (backendHeader === 'postgres' || backendHeader === 'sqlite') {
+          setHistoryBackend(backendHeader);
+        }
+        removePendingHistoryId(entry.id);
+        const remainingPending = loadPendingHistoryIds();
+        setCanSyncLocalHistory(remainingPending.length > 0);
+        setHistorySyncState(remainingPending.length > 0 ? 'sync_pending' : 'server_synced');
+      } else if (statusHeader === 'not_configured') {
+        addPendingHistoryId(entry.id);
+        setCanSyncLocalHistory(true);
+        setHistorySyncState('local_only');
+      } else if (statusHeader === 'database_error' || statusHeader === 'rate_limited') {
+        addPendingHistoryId(entry.id);
+        setCanSyncLocalHistory(true);
+        setHistorySyncState('sync_error');
+      } else {
+        addPendingHistoryId(entry.id);
+        setHistorySyncState('syncing');
+        void saveHistoryEntryToServer(entry, uiLanguage)
+          .then((saved) => {
+            setHistoryBackend(saved.backend);
+            removePendingHistoryId(entry.id);
+            const remainingPending = new Set(loadPendingHistoryIds());
+            if (remainingPending.size === 0) {
+              setHistory(saved.entries);
+              replaceLocalHistory(saved.entries);
+              setCanSyncLocalHistory(false);
+              setHistorySyncState('server_synced');
+            } else {
+              const pendingLocal = loadHistory().filter((item) => remainingPending.has(item.id));
+              setHistory(mergeHistoryLists(saved.entries, pendingLocal));
+              setCanSyncLocalHistory(true);
+              setHistorySyncState('sync_pending');
+            }
+          })
+          .catch(() => {
+            // Local entry and pending marker remain intact for retry
             setCanSyncLocalHistory(true);
-            setHistorySyncState('sync_pending');
-          }
-        })
-        .catch(() => {
-          // Local entry and pending marker remain intact for retry
-          setCanSyncLocalHistory(true);
-          setHistorySyncState('sync_error');
-        });
+            setHistorySyncState('sync_error');
+          });
+      }
     } catch (err: unknown) {
       const e = err as { code?: string; message?: string };
       setErrorState({

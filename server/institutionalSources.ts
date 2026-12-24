@@ -724,7 +724,7 @@ export async function fetchDoajArticles(query: string): Promise<InstitutionalFet
  * 4. Targeted Institutional RSS (Bangladesh .gov.bd & International Agencies)
  * Uses public Google News RSS site-scoped queries without scraping arbitrary/untrusted hosts directly.
  */
-async function fetchScopedInstitutionalRss(
+export async function fetchScopedInstitutionalRss(
   rssQuery: string,
   channel: 'BD Government RSS' | 'International Org RSS',
   domainValidator: (domain: string) => boolean

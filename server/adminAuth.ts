@@ -10,6 +10,12 @@ import {
 } from './phase2Db.js';
 import { sanitizeError } from './redaction.js';
 import { createRateLimiter, validateSecurityEnvironment } from './security.js';
+import {
+  AuditService,
+  createAuditService,
+} from './services/auditService.js';
+import type { EventService } from './services/eventService.js';
+import { generateUuidV7 } from './services/idGenerator.js';
 
 export type AdminRole = 'crawler_admin';
 
@@ -149,7 +155,7 @@ export async function signAdminToken(
   secret: string,
   expiresInSec: number
 ): Promise<{ token: string; jti: string; expiresAtIso: string }> {
-  const jti = crypto.randomUUID();
+  const jti = generateUuidV7();
   const boundedSec = Math.min(Math.max(expiresInSec, 60), 3600);
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = nowSec + boundedSec;
@@ -207,26 +213,38 @@ export function getClientIp(req: Request): string {
 }
 
 async function safeAudit(
-  store: Phase2Store,
-  entry: Parameters<Phase2Store['appendAuditLog']>[0]
+  auditService: AuditService,
+  entry: Parameters<Phase2Store['appendAuditLog']>[0],
+  correlationId?: string | null
 ): Promise<void> {
-  try {
-    await store.appendAuditLog(entry);
-  } catch {
-    // Do not mask authentication HTTP status responses if audit storage is temporarily unavailable.
-  }
+  await auditService.recordAuditEvent({
+    eventType: entry.eventType,
+    actor: entry.actor,
+    role: entry.role,
+    ipAddress: entry.ipAddress,
+    targetType: entry.targetType,
+    targetId: entry.targetId,
+    status: entry.status,
+    detail: entry.detail,
+    correlationId,
+  });
 }
 
 export function createAuthMiddleware(
   store: Phase2Store,
-  getEnv: () => NodeJS.ProcessEnv = () => process.env
+  getEnv: () => NodeJS.ProcessEnv = () => process.env,
+  auditOptions?: { auditService?: AuditService; eventService?: EventService }
 ) {
+  const auditService = auditOptions?.auditService ?? createAuditService({ auditStore: store });
+  const eventService = auditOptions?.eventService ?? null;
+
   const authenticateAdmin = async (
     req: Request,
     res: Response,
     next: NextFunction
   ): Promise<void> => {
     const env = getEnv();
+    const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
     const secStatus = validateSecurityEnvironment({ ...env, STRICT_ENV_VALIDATION: 'false' });
     if (!secStatus.adminAuthConfigured) {
       res.status(503).json({
@@ -238,15 +256,31 @@ export function createAuthMiddleware(
 
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      await safeAudit(store, {
-        eventType: 'unauthorized_access_attempt',
-        actor: 'anonymous',
-        ipAddress: getClientIp(req),
-        targetType: 'route',
-        targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
-        status: 'blocked',
-        detail: 'Missing Bearer token',
-      });
+      await safeAudit(
+        auditService,
+        {
+          eventType: 'unauthorized_access_attempt',
+          actor: 'anonymous',
+          ipAddress: getClientIp(req),
+          targetType: 'route',
+          targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
+          status: 'blocked',
+          detail: 'Missing Bearer token',
+        },
+        correlationId
+      );
+      if (eventService) {
+        await eventService.emitSafe(
+          {
+            eventType: 'admin.unauthorized_access',
+            correlationId,
+            actor: { actorKind: 'admin', verified: false, ipAddress: getClientIp(req) },
+            resource: { type: 'route', id: req.originalUrl },
+            metadata: { reason: 'missing_bearer_token', method: req.method },
+          },
+          { audit: false }
+        );
+      }
       res.status(401).json({
         code: 'UNAUTHORIZED',
         message: 'Authentication required.',
@@ -284,16 +318,38 @@ export function createAuthMiddleware(
       }
 
       if (revoked) {
-        await safeAudit(store, {
-          eventType: 'revoked_token_attempt',
-          actor: sanitizeAuditActor(admin.username),
-          role: admin.role,
-          ipAddress: getClientIp(req),
-          targetType: 'route',
-          targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
-          status: 'blocked',
-          detail: 'Attempted use of revoked session token',
-        });
+        await safeAudit(
+          auditService,
+          {
+            eventType: 'revoked_token_attempt',
+            actor: sanitizeAuditActor(admin.username),
+            role: admin.role,
+            ipAddress: getClientIp(req),
+            targetType: 'route',
+            targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
+            status: 'blocked',
+            detail: 'Attempted use of revoked session token',
+          },
+          correlationId
+        );
+        if (eventService) {
+          await eventService.emitSafe(
+            {
+              eventType: 'admin.revoked_token_attempt',
+              correlationId,
+              actor: {
+                actorId: sanitizeAuditActor(admin.username),
+                actorKind: 'admin',
+                role: admin.role,
+                verified: false,
+                ipAddress: getClientIp(req),
+              },
+              resource: { type: 'route', id: req.originalUrl },
+              metadata: { method: req.method },
+            },
+            { audit: false }
+          );
+        }
         res.status(401).json({
           code: 'TOKEN_REVOKED',
           message: 'Session has been invalidated. Please sign in again.',
@@ -304,15 +360,31 @@ export function createAuthMiddleware(
       req.admin = admin;
       next();
     } catch {
-      await safeAudit(store, {
-        eventType: 'unauthorized_access_attempt',
-        actor: 'anonymous',
-        ipAddress: getClientIp(req),
-        targetType: 'route',
-        targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
-        status: 'blocked',
-        detail: 'Invalid or expired JWT',
-      });
+      await safeAudit(
+        auditService,
+        {
+          eventType: 'unauthorized_access_attempt',
+          actor: 'anonymous',
+          ipAddress: getClientIp(req),
+          targetType: 'route',
+          targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
+          status: 'blocked',
+          detail: 'Invalid or expired JWT',
+        },
+        correlationId
+      );
+      if (eventService) {
+        await eventService.emitSafe(
+          {
+            eventType: 'admin.unauthorized_access',
+            correlationId,
+            actor: { actorKind: 'admin', verified: false, ipAddress: getClientIp(req) },
+            resource: { type: 'route', id: req.originalUrl },
+            metadata: { reason: 'invalid_or_expired_jwt', method: req.method },
+          },
+          { audit: false }
+        );
+      }
       res.status(401).json({
         code: 'INVALID_TOKEN',
         message: 'Invalid or expired authentication token.',
@@ -323,16 +395,42 @@ export function createAuthMiddleware(
   const requireRole = (expectedRole: AdminRole) => {
     return (req: Request, res: Response, next: NextFunction): void => {
       if (!req.admin || req.admin.role !== expectedRole) {
-        void safeAudit(store, {
-          eventType: 'forbidden_role_attempt',
-          actor: sanitizeAuditActor(req.admin?.username),
-          role: req.admin?.role ?? null,
-          ipAddress: getClientIp(req),
-          targetType: 'route',
-          targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
-          status: 'blocked',
-          detail: `Required role=${expectedRole}`,
-        });
+        const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
+        void safeAudit(
+          auditService,
+          {
+            eventType: 'forbidden_role_attempt',
+            actor: sanitizeAuditActor(req.admin?.username),
+            role: req.admin?.role ?? null,
+            ipAddress: getClientIp(req),
+            targetType: 'route',
+            targetId: sanitizeAuditTargetId(req.originalUrl, 'route'),
+            status: 'blocked',
+            detail: `Required role=${expectedRole}`,
+          },
+          correlationId
+        );
+        if (eventService) {
+          void eventService.emitSafe(
+            {
+              eventType: 'admin.forbidden_role',
+              correlationId,
+              actor: {
+                actorId: sanitizeAuditActor(req.admin?.username),
+                actorKind: 'admin',
+                role: req.admin?.role ?? null,
+                verified: false,
+                ipAddress: getClientIp(req),
+              },
+              resource: { type: 'route', id: req.originalUrl },
+              metadata: {
+                requiredRole: expectedRole,
+                ...(req.admin?.role ? { actualRole: req.admin.role } : {}),
+              },
+            },
+            { audit: false }
+          );
+        }
         res.status(403).json({
           code: 'FORBIDDEN_ROLE',
           message: 'Insufficient permissions for this administrative operation.',
@@ -353,17 +451,24 @@ export function createAdminAuthRouter(
     loginRateLimitMax?: number;
     lockoutMaxAttempts?: number;
     signTokenFn?: typeof signAdminToken;
+    auditService?: AuditService;
+    eventService?: EventService;
   }
 ) {
   const router = express.Router();
   const getEnv = options?.getEnv ?? (() => process.env);
+  const auditService = options?.auditService ?? createAuditService({ auditStore: store });
+  const eventService = options?.eventService ?? null;
   const signToken = options?.signTokenFn ?? signAdminToken;
   const loginLimiter = createRateLimiter({
     windowMs: 15 * 60_000,
     maxRequests: options?.loginRateLimitMax ?? 10,
   });
   const bruteForce = createBruteForceTracker(options?.lockoutMaxAttempts ?? 5);
-  const { authenticateAdmin, requireRole } = createAuthMiddleware(store, getEnv);
+  const { authenticateAdmin, requireRole } = createAuthMiddleware(store, getEnv, {
+    auditService,
+    eventService: eventService ?? undefined,
+  });
 
   router.post(
     '/login',
@@ -389,6 +494,7 @@ export function createAdminAuthRouter(
       }
 
       const ip = getClientIp(req);
+      const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
       const { username, password } = parsed.data;
       const safeActor = sanitizeAuditActor(username);
 
@@ -397,13 +503,29 @@ export function createAdminAuthRouter(
         const lockState = bruteForce.isLocked(lockKey);
         if (lockState.locked) {
           res.setHeader('Retry-After', String(lockState.retryAfterSec));
-          await safeAudit(store, {
-            eventType: 'admin_login_locked',
-            actor: safeActor,
-            ipAddress: ip,
-            status: 'blocked',
-            detail: 'Account/IP temporarily locked after repeated failures',
-          });
+          await safeAudit(
+            auditService,
+            {
+              eventType: 'admin_login_locked',
+              actor: safeActor,
+              ipAddress: ip,
+              status: 'blocked',
+              detail: 'Account/IP temporarily locked after repeated failures',
+            },
+            correlationId
+          );
+          if (eventService) {
+            await eventService.emitSafe(
+              {
+                eventType: 'admin.login_locked',
+                correlationId,
+                actor: { actorId: safeActor, actorKind: 'admin', verified: false, ipAddress: ip },
+                resource: { type: 'admin_auth', id: 'login' },
+                metadata: { lockSeconds: lockState.retryAfterSec },
+              },
+              { audit: false }
+            );
+          }
           res.status(429).json({
             code: 'AUTH_LOCKED_OUT',
             message: 'Too many failed login attempts. Please wait before trying again.',
@@ -418,13 +540,32 @@ export function createAdminAuthRouter(
 
         if (!userMatches || !passMatches) {
           const failRes = bruteForce.recordFailure(lockKey);
-          await safeAudit(store, {
-            eventType: 'admin_login_failed',
-            actor: sanitizeAuditActor(userMatches ? expectedUsername : username),
-            ipAddress: ip,
-            status: failRes.lockedNow ? 'blocked' : 'failure',
-            detail: failRes.lockedNow ? 'Locked after max failed login attempts' : 'Invalid credentials',
-          });
+          const failureActor = sanitizeAuditActor(userMatches ? expectedUsername : username);
+          await safeAudit(
+            auditService,
+            {
+              eventType: 'admin_login_failed',
+              actor: failureActor,
+              ipAddress: ip,
+              status: failRes.lockedNow ? 'blocked' : 'failure',
+              detail: failRes.lockedNow ? 'Locked after max failed login attempts' : 'Invalid credentials',
+            },
+            correlationId
+          );
+          if (eventService) {
+            await eventService.emitSafe(
+              {
+                eventType: failRes.lockedNow ? 'admin.login_locked' : 'admin.login_failed',
+                correlationId,
+                actor: { actorId: failureActor, actorKind: 'admin', verified: false, ipAddress: ip },
+                resource: { type: 'admin_auth', id: 'login' },
+                metadata: failRes.lockedNow
+                  ? { lockSeconds: failRes.retryAfterSec }
+                  : { reason: 'invalid_credentials' },
+              },
+              { audit: false }
+            );
+          }
           if (failRes.lockedNow) {
             res.setHeader('Retry-After', String(failRes.retryAfterSec));
             res.status(429).json({
@@ -447,14 +588,36 @@ export function createAdminAuthRouter(
           env.JWT_SECRET!,
           secStatus.jwtExpiresInSec
         );
-        await safeAudit(store, {
-          eventType: 'admin_login_success',
-          actor: sanitizeAuditActor(expectedUsername),
-          role: 'crawler_admin',
-          ipAddress: ip,
-          status: 'success',
-          detail: `jti=${issued.jti}`,
-        });
+        await safeAudit(
+          auditService,
+          {
+            eventType: 'admin_login_success',
+            actor: sanitizeAuditActor(expectedUsername),
+            role: 'crawler_admin',
+            ipAddress: ip,
+            status: 'success',
+            detail: `jti=${issued.jti}`,
+          },
+          correlationId
+        );
+        if (eventService) {
+          await eventService.emitSafe(
+            {
+              eventType: 'admin.login_success',
+              correlationId,
+              actor: {
+                actorId: sanitizeAuditActor(expectedUsername),
+                actorKind: 'admin',
+                role: 'crawler_admin',
+                verified: true,
+                ipAddress: ip,
+              },
+              resource: { type: 'admin_session', id: issued.jti },
+              metadata: { role: 'crawler_admin' },
+            },
+            { audit: false }
+          );
+        }
 
         res.json({
           token: issued.token,
@@ -468,13 +631,17 @@ export function createAdminAuthRouter(
         });
       } catch (err) {
         if (!res.headersSent) {
-          await safeAudit(store, {
-            eventType: 'admin_login_error',
-            actor: safeActor,
-            ipAddress: ip,
-            status: 'failure',
-            detail: sanitizeError(err, { maxLength: 300 }),
-          });
+          await safeAudit(
+            auditService,
+            {
+              eventType: 'admin_login_error',
+              actor: safeActor,
+              ipAddress: ip,
+              status: 'failure',
+              detail: sanitizeError(err, { maxLength: 300 }),
+            },
+            correlationId
+          );
           res.status(500).json({
             code: 'AUTH_LOGIN_FAILED',
             message: 'Authentication service failed to issue a session token.',
@@ -490,6 +657,7 @@ export function createAdminAuthRouter(
     requireRole('crawler_admin'),
     async (req, res) => {
       const admin = req.admin!;
+      const correlationId = eventService?.getCorrelationIdFromRequest(req, res) ?? null;
       const expIso = new Date(admin.exp * 1000).toISOString();
       try {
         await store.revokeToken(admin.jti, expIso);
@@ -507,14 +675,36 @@ export function createAdminAuthRouter(
         });
         return;
       }
-      await safeAudit(store, {
-        eventType: 'admin_logout',
-        actor: sanitizeAuditActor(admin.username),
-        role: admin.role,
-        ipAddress: getClientIp(req),
-        status: 'success',
-        detail: `Revoked jti=${admin.jti}`,
-      });
+      await safeAudit(
+        auditService,
+        {
+          eventType: 'admin_logout',
+          actor: sanitizeAuditActor(admin.username),
+          role: admin.role,
+          ipAddress: getClientIp(req),
+          status: 'success',
+          detail: `Revoked jti=${admin.jti}`,
+        },
+        correlationId
+      );
+      if (eventService) {
+        await eventService.emitSafe(
+          {
+            eventType: 'admin.logout',
+            correlationId,
+            actor: {
+              actorId: sanitizeAuditActor(admin.username),
+              actorKind: 'admin',
+              role: admin.role,
+              verified: true,
+              ipAddress: getClientIp(req),
+            },
+            resource: { type: 'admin_session', id: admin.jti },
+            metadata: { revoked: true },
+          },
+          { audit: false }
+        );
+      }
       res.json({ ok: true, message: 'Admin session invalidated.' });
     }
   );

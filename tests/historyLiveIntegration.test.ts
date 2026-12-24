@@ -6,13 +6,20 @@ import { URL } from 'node:url';
 import express from 'express';
 import { createHistoryRouter } from '../server/historyRoutes.js';
 import {
+  FORBIDDEN_HISTORY_DB_ROLES,
   HISTORY_DEFAULT_MAX_ENTRIES,
+  HISTORY_DEFAULT_REQUIRED_DB_ROLE,
   HISTORY_MAX_ABSOLUTE_LIFETIME_DAYS,
   HistoryPostgresStore,
   hashSessionToken,
 } from '../server/historyStore.js';
 import { DatabaseNotConfiguredError } from '../server/phase2Db.js';
-import { PostgresNodeAdapter } from '../server/postgresAdapter.js';
+import type { PostgresNodeAdapter } from '../server/postgresAdapter.js';
+import {
+  connectVerifiedLiveNeonAdapter,
+  NeonBranchGuardError,
+  validateLiveNeonTarget,
+} from '../server/services/neonBranchGuard.js';
 import type { HistoryEntry, InvestigationReport, WebSearchResponse } from '../src/types/veriq.js';
 
 /**
@@ -23,9 +30,11 @@ import type { HistoryEntry, InvestigationReport, WebSearchResponse } from '../sr
  * or disposable loopback PostgreSQL 18 instance) — NEVER Production.
  *
  * Required env vars when VERIQ_HISTORY_LIVE_TESTS=1:
- *   VERIQ_HISTORY_LIVE_DB_URL          Dedicated veriq_api_history DSN (sslmode=verify-full for remote)
- *   VERIQ_HISTORY_LIVE_ALLOWED_HOST    Exact approved bare hostname of the isolated Test database
- *   VERIQ_HISTORY_LIVE_BLOCKED_HOSTS   Comma-separated Production/blocked hostnames (mandatory for remote hosts)
+ *   VERIQ_HISTORY_LIVE_DB_URL                Dedicated veriq_api_history DSN (sslmode=verify-full for remote)
+ *   VERIQ_HISTORY_LIVE_ALLOWED_HOST          Exact approved bare hostname of the isolated Test database
+ *   VERIQ_HISTORY_LIVE_BLOCKED_HOSTS         Comma-separated Production/blocked hostnames (mandatory)
+ *   VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID Expected server-reported neon.project_id
+ *   VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID  Expected server-reported neon.branch_id
  *
  * Optional env vars (enable admin-assisted ledger/idempotency/expiry checks):
  *   VERIQ_HISTORY_LIVE_ADMIN_URL       Direct admin/owner DSN for Migration_test (read-only ledger check + test-row expiry backdate)
@@ -37,12 +46,9 @@ import type { HistoryEntry, InvestigationReport, WebSearchResponse } from '../sr
 const LIVE_ENABLED = process.env.VERIQ_HISTORY_LIVE_TESTS === '1';
 const HISTORY_DSN = (process.env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim();
 const ADMIN_DSN = (process.env.VERIQ_HISTORY_LIVE_ADMIN_URL ?? '').trim();
-const ALLOWED_HOST = (process.env.VERIQ_HISTORY_LIVE_ALLOWED_HOST ?? '').trim().toLowerCase();
-const BLOCKED_HOSTS_RAW = (process.env.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS ?? '').trim().toLowerCase();
 const LIVE_BASE_URL = (process.env.VERIQ_HISTORY_LIVE_BASE_URL ?? '').trim().replace(/\/+$/, '');
 
 const PROD_HOST_TOKEN_RE = /(?:^|[.\-_])(prod|production)(?:$|[.\-_])/i;
-const POOLER_HOST_RE = /(?:^|[.-])pooler\./i;
 
 const UNRELATED_TABLES = [
   'public.crawl_domains',
@@ -56,48 +62,44 @@ const UNRELATED_TABLES = [
   'public.schema_migrations',
 ] as const;
 
-function isLoopbackHost(host: string): boolean {
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-}
-
 function assertSafeTestDsn(dsn: string, label: string, requireDirect: boolean): URL {
-  assert.ok(dsn, `${label} must be set when VERIQ_HISTORY_LIVE_TESTS=1`);
-  const parsed = new URL(dsn);
-  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-    throw new Error(`ABORT: ${label} must use postgresql:// or postgres://`);
-  }
-  const host = parsed.hostname.toLowerCase();
-  assert.ok(ALLOWED_HOST, 'VERIQ_HISTORY_LIVE_ALLOWED_HOST must be set for live history tests');
-  if (host !== ALLOWED_HOST) {
-    throw new Error(`ABORT: ${label} host does not match VERIQ_HISTORY_LIVE_ALLOWED_HOST`);
-  }
-  if (PROD_HOST_TOKEN_RE.test(host)) {
-    throw new Error(`ABORT: Refusing live history test against production-like hostname`);
-  }
-  if (requireDirect && POOLER_HOST_RE.test(host)) {
-    throw new Error(`ABORT: ${label} must use the direct (non-pooler) Test hostname`);
+  const configuredRequiredRole = (process.env.HISTORY_REQUIRED_DB_ROLE ?? '').trim();
+  if (configuredRequiredRole && configuredRequiredRole !== HISTORY_DEFAULT_REQUIRED_DB_ROLE) {
+    throw new NeonBranchGuardError(
+      `Live test connection blocked: HISTORY_REQUIRED_DB_ROLE must be "${HISTORY_DEFAULT_REQUIRED_DB_ROLE}".`
+    );
   }
 
-  const blockedHosts = new Set(
-    BLOCKED_HOSTS_RAW.split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-  );
-  if (blockedHosts.has(host)) {
-    throw new Error(`ABORT: ${label} host appears in VERIQ_HISTORY_LIVE_BLOCKED_HOSTS`);
-  }
-  if (!isLoopbackHost(host)) {
-    if (blockedHosts.size === 0) {
-      throw new Error(
-        'ABORT: VERIQ_HISTORY_LIVE_BLOCKED_HOSTS is mandatory when testing against a remote Test database'
-      );
+  const isRuntimeHistoryDsn = label === 'VERIQ_HISTORY_LIVE_DB_URL';
+  if (isRuntimeHistoryDsn) {
+    const runtimeDsn = (process.env.DATABASE_URL_HISTORY ?? '').trim();
+    if (runtimeDsn) {
+      validateLiveNeonTarget({
+        dsn: runtimeDsn,
+        dsnLabel: 'DATABASE_URL_HISTORY',
+        requireDirect: false,
+        expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
+        forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
+        env: process.env,
+      });
     }
-    const sslMode = (parsed.searchParams.get('sslmode') ?? '').toLowerCase();
-    if (sslMode !== 'verify-full') {
-      throw new Error(`ABORT: Remote ${label} must enforce sslmode=verify-full`);
-    }
+  } else if (label === 'VERIQ_HISTORY_LIVE_ADMIN_URL' && HISTORY_DSN && dsn === HISTORY_DSN) {
+    throw new NeonBranchGuardError(
+      'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from VERIQ_HISTORY_LIVE_DB_URL.'
+    );
   }
-  return parsed;
+
+  validateLiveNeonTarget({
+    dsn,
+    dsnLabel: label,
+    requireDirect,
+    expectedUsername: isRuntimeHistoryDsn ? HISTORY_DEFAULT_REQUIRED_DB_ROLE : undefined,
+    forbiddenUsernames: isRuntimeHistoryDsn
+      ? FORBIDDEN_HISTORY_DB_ROLES
+      : [HISTORY_DEFAULT_REQUIRED_DB_ROLE],
+    env: process.env,
+  });
+  return new URL(dsn);
 }
 
 function makeTestReport(id: string, query: string, createdAt: string): InvestigationReport {
@@ -292,9 +294,13 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
   it('verifies migration 006 schema ledger, idempotency readiness, and veriq_api_history privilege isolation', { skip: skipReason }, async () => {
     assertSafeTestDsn(HISTORY_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false);
 
-    const historyAdapter = new PostgresNodeAdapter({
-      connectionString: HISTORY_DSN,
-      nodeEnv: isLoopbackHost(ALLOWED_HOST) ? 'development' : 'production',
+    const { adapter: historyAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
+      dsn: HISTORY_DSN,
+      dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+      requireDirect: false,
+      expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
+      forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
+      env: process.env,
     });
 
     try {
@@ -389,9 +395,11 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
       // 4. Optional admin verification of schema_migrations 001..006 & HistoryPostgresStore refusal of admin role
       if (ADMIN_DSN) {
         assertSafeTestDsn(ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true);
-        const adminAdapter = new PostgresNodeAdapter({
-          connectionString: ADMIN_DSN,
-          nodeEnv: isLoopbackHost(ALLOWED_HOST) ? 'development' : 'production',
+        const { adapter: adminAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
+          dsn: ADMIN_DSN,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
+          requireDirect: true,
+          env: process.env,
         });
         try {
           const migRes = await adminAdapter.query<{ version: string }>(
@@ -426,9 +434,13 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
   it('verifies live CRUD, session isolation, 50-entry cap, legacy import idempotency, cookie/CSRF, refresh persistence, and expiry', { skip: skipReason }, async () => {
     assertSafeTestDsn(HISTORY_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false);
 
-    const historyAdapter = new PostgresNodeAdapter({
-      connectionString: HISTORY_DSN,
-      nodeEnv: isLoopbackHost(ALLOWED_HOST) ? 'development' : 'production',
+    const { adapter: historyAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
+      dsn: HISTORY_DSN,
+      dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+      requireDirect: false,
+      expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
+      forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
+      env: process.env,
     });
     const pgStore = new HistoryPostgresStore({
       adapter: historyAdapter,
@@ -493,7 +505,7 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
       const setCookiesA = saveA.headers['set-cookie'] ?? [];
       assert.ok(
         setCookiesA.some(
-          (c) => /HttpOnly/i.test(c) && /Secure/i.test(c) && /SameSite=Lax/i.test(c) && /Path=\/api\/history/i.test(c)
+          (c) => /HttpOnly/i.test(c) && /Secure/i.test(c) && /SameSite=Lax/i.test(c) && /Path=\/api(?:;|$)/i.test(c)
         )
       );
       const cookieA = extractCookiePair(setCookiesA, 'veriq_history_sid');
@@ -600,9 +612,11 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
       // 8. Optional session expiry & 90-day absolute cap test (only affects this synthetic test row)
       if (ADMIN_DSN) {
         assertSafeTestDsn(ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true);
-        const adminAdapter = new PostgresNodeAdapter({
-          connectionString: ADMIN_DSN,
-          nodeEnv: isLoopbackHost(ALLOWED_HOST) ? 'development' : 'production',
+        const { adapter: adminAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
+          dsn: ADMIN_DSN,
+          dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
+          requireDirect: true,
+          env: process.env,
         });
         try {
           await adminAdapter.query(

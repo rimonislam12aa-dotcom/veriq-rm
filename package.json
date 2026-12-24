@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "VERIQ_STORAGE_BACKEND=${VERIQ_STORAGE_BACKEND:-sqlite} VERIQ_SQLITE_PATH=${VERIQ_SQLITE_PATH:-data/veriq_dev.sqlite3} tsx server.ts",
     "build": "NODE_ENV=production vite build",
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "vite preview",
@@ -31,6 +31,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tsx": "^4.21.0",
+    "uuid": "14.0.3",
     "vite": "^8.3.0",
     "zod": "^4.6.7"
   },

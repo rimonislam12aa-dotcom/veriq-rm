@@ -113,6 +113,47 @@ export interface InvestigationStepTrace {
   summary: string;
 }
 
+export type EvidenceOutcomeStatus =
+  | 'Supported'
+  | 'Refuted'
+  | 'Mixed Evidence'
+  | 'Insufficient Evidence'
+  | 'Unverifiable';
+
+export type EvidencePipelineMode =
+  | 'evidence_intelligence_v1'
+  | 'gemini_with_evidence_intelligence'
+  | 'deterministic_fallback';
+
+/**
+ * Compact, backward-compatible Evidence Intelligence summary attached optionally to
+ * InvestigationReport so Phase 1–3 verification outcomes, independence clusters, and
+ * fallback diagnostics survive existing history persistence under the 250 KB cap.
+ * All indicators are heuristic structural metadata, NOT calibrated probabilities.
+ */
+export interface EvidenceIntelligenceSummary {
+  verificationStatus: EvidenceOutcomeStatus;
+  independentClusterCount: number;
+  totalEvidenceCount: number;
+  supportingIndependentCount: number;
+  contradictingIndependentCount: number;
+  partialIndependentCount: number;
+  contradictionCount: number;
+  scopeDifferenceCount: number;
+  rejectedCitationCount: number;
+  credibilityLevel: 'high' | 'moderate' | 'low' | 'very_low';
+  uncertaintyLevel: 'low' | 'moderate' | 'high' | 'very_high';
+  semanticProviderStatus?: 'ok' | 'unavailable' | 'disabled' | 'failed' | 'skipped_no_evidence';
+  semanticProviderUsed?: string | null;
+  semanticSummary?: string;
+  pipelineMode: EvidencePipelineMode;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  unavailableProviders?: string[];
+  correlationId?: string;
+  isStatisticallyCalibratedProbability: false;
+}
+
 export interface InvestigationReport {
   id: string;
   query: string;
@@ -147,6 +188,8 @@ export interface InvestigationReport {
     edges: EvidenceMapEdge[];
   };
   processTrace: InvestigationStepTrace[];
+  /** Optional compact Phase 1–3 Evidence Intelligence & fallback summary (additive) */
+  evidenceIntelligence?: EvidenceIntelligenceSummary;
 }
 
 export interface SearchSourceItem {

@@ -8,6 +8,14 @@ import type {
   VerificationStatus,
 } from '../src/types/veriq.js';
 import { evaluateSourceReliability } from './sourceReliability.js';
+import {
+  extractDomain,
+  isPrivateOrUnsafeHost,
+  isValidPublicHttpUrl,
+  normalizeHostname,
+} from './services/domainResolver.js';
+
+export { extractDomain, isPrivateOrUnsafeHost, isValidPublicHttpUrl };
 
 export type QueryIntent =
   | 'policy_governance'
@@ -210,83 +218,6 @@ const INTENT_RULES: Array<{ intent: QueryIntent; patterns: RegExp[] }> = [
     ],
   },
 ];
-
-function isPrivateOrUnsafeIpV4(ip: string): boolean {
-  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!match) return false;
-  const parts = match.slice(1).map(Number);
-  if (parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // link-local & cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-  if (a === 192 && b === 168) return true; // RFC1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT RFC6598
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-export function isPrivateOrUnsafeHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!lower) return true;
-  if (
-    lower === 'localhost' ||
-    lower === '0.0.0.0' ||
-    lower === '::' ||
-    lower === '::1' ||
-    lower.endsWith('.localhost') ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower.endsWith('.arpa')
-  ) {
-    return true;
-  }
-  if (isPrivateOrUnsafeIpV4(lower)) {
-    return true;
-  }
-  if (lower.startsWith('::ffff:')) {
-    const mapped = lower.slice(7);
-    if (isPrivateOrUnsafeIpV4(mapped)) return true;
-    // URL parser normalizes [::ffff:127.0.0.1] -> [::ffff:7f00:1]
-    const hexMapped = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMapped) {
-      const hi = parseInt(hexMapped[1], 16);
-      const lo = parseInt(hexMapped[2], 16);
-      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      if (isPrivateOrUnsafeIpV4(ipv4)) return true;
-    }
-  }
-  if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
-    return true;
-  }
-  return false;
-}
-
-export function isValidPublicHttpUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return false;
-    }
-    if (parsed.username || parsed.password) {
-      return false;
-    }
-    if (isPrivateOrUnsafeHost(parsed.hostname)) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function extractDomain(rawUrl: string, fallback = 'web'): string {
-  try {
-    return new URL(rawUrl).hostname.replace(/^www\./, '').toLowerCase();
-  } catch {
-    return fallback;
-  }
-}
 
 const OFFICIAL_GOV_DOMAINS = [
   '.gov.bd',
@@ -635,7 +566,7 @@ export function normalizeComparableUrl(rawUrl: string): string {
     for (const p of dropParams) {
       u.searchParams.delete(p);
     }
-    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const host = normalizeHostname(u.hostname, { stripWww: true }) || u.hostname.toLowerCase();
     const path = u.pathname.replace(/\/+$/, '') || '';
     const qs = u.searchParams.toString();
     return `${host}${path}${qs ? `?${qs}` : ''}`.toLowerCase();
