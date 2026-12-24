@@ -3,9 +3,10 @@ import http from 'node:http';
 import { describe, it } from 'node:test';
 import { z } from 'zod';
 import { createVeriqApp } from '../server.js';
+import type { Language } from '../src/types/veriq.js';
 import { DomainResolutionError } from '../server/services/domainResolver.js';
 import { CORRELATION_HEADER } from '../server/services/eventRegistry.js';
-import { isUuidV7 } from '../server/services/idGenerator.js';
+import { generateUuidV7, isUuidV7 } from '../server/services/idGenerator.js';
 import { JobLifecycleError } from '../server/services/jobLifecycle.js';
 import { DatabaseNotConfiguredError, JobConflictError } from '../server/phase2Db.js';
 import { HISTORY_SESSION_COOKIE_NAME } from '../server/services/sessionLifecycle.js';
@@ -21,6 +22,7 @@ import {
   UnauthorizedError,
   UnsupportedMediaTypeError,
   ValidationError,
+  ServiceUnavailableError,
   classifyError,
 } from '../server/services/api/apiError.js';
 import {
@@ -417,10 +419,43 @@ describe('VERIQ Request Validation Middleware', () => {
 });
 
 describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => {
-  async function startTestApp() {
+  async function startTestApp(overrides?: { runSearch?: any }) {
+    const defaultMockRunSearch = async (query: string, language?: Language) => ({
+      data: {
+        id: generateUuidV7(),
+        query,
+        detectedLanguage: 'en',
+        responseLanguage: language ?? 'en',
+        createdAt: new Date().toISOString(),
+        searchQueriesExecuted: [query],
+        overview: `Deterministic test overview for query: ${query}`,
+        keyTakeaways: ['Key takeaway 1', 'Key takeaway 2'],
+        sources: [
+          {
+            id: 'src-1',
+            originalTitle: 'Test Source Title',
+            url: 'https://www.who.int/test-source',
+            domain: 'who.int',
+            category: 'institutional',
+            publicationDate: '2026-01-01',
+            snippet: 'Test snippet proving verified institutional source.',
+            relevanceNote: 'Directly supports verification.',
+            reliabilityTier: 'tier1',
+            verificationStatus: 'verified',
+          },
+        ],
+      },
+      cacheHit: false,
+      ageSeconds: 0,
+      ttlRemainingSeconds: 1200,
+      modelUsed: 'gemini-2.5-flash',
+      usedFallback: false,
+    });
+
     const veriq = await createVeriqApp({
       skipFrontendMiddleware: true,
       getEnv: () => makeEnv(),
+      runSearch: overrides?.runSearch ?? defaultMockRunSearch,
     });
     const server = http.createServer(veriq.app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -526,6 +561,29 @@ describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => 
     }
   });
 
+  it('returns standardized 503 when upstream search provider throws an error', async () => {
+    const failingRunSearch = async () => {
+      throw new ServiceUnavailableError('Gemini upstream service unavailable');
+    };
+    const testApp = await startTestApp({ runSearch: failingRunSearch });
+    try {
+      const res = await fetch(`${testApp.baseUrl}/api/v1/search`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ query: 'Upstream failure query' }),
+      });
+
+      assert.equal(res.status, 503);
+      const json = await res.json();
+      assert.equal(json.ok, false);
+      assert.equal(json.code, 'SERVICE_UNAVAILABLE');
+    } finally {
+      await testApp.close();
+    }
+  });
+
   it('returns standardized 404 for nonexistent /api/v1 routes', async () => {
     const testApp = await startTestApp();
     try {
@@ -538,3 +596,4 @@ describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => 
     }
   });
 });
+
