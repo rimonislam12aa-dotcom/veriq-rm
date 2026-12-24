@@ -74,8 +74,7 @@ const DEFAULT_HANDLER_RETRY_POLICY: HandlerRetryPolicy = {
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
