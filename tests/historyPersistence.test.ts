@@ -45,6 +45,7 @@ import {
 } from './historyLiveIntegration.test.js';
 import {
   parseAuditCliArgs,
+  printAuditReport,
   redactAuditLogMessage,
   runNeonTestBranchAudit,
   validateNeonTestAuditConfig,
@@ -2093,6 +2094,10 @@ describe('Neon Test Branch Identity Guard (Offline, Fail-Closed)', () => {
     assert.equal(auditReport.historyRole?.canLogin, true);
     assert.equal(auditReport.historyRole?.noInherit, true);
     assert.equal(auditReport.historyRole?.isSuperuser, false);
+    assert.equal(auditReport.historyRole?.rolcreatedb, false);
+    assert.equal(auditReport.historyRole?.rolcreaterole, false);
+    assert.equal(auditReport.historyRole?.rolreplication, false);
+    assert.equal(auditReport.historyRole?.rolbypassrls, false);
     assert.equal(auditReport.historyRole?.canCreateDb, false);
     assert.equal(auditReport.historyRole?.canCreatePublicSchema, false);
 
@@ -2100,6 +2105,115 @@ describe('Neon Test Branch Identity Guard (Offline, Fail-Closed)', () => {
     const readOnlyIdx = executedQueries.indexOf('BEGIN READ ONLY;');
     assert.ok(readOnlyIdx > 0, 'BEGIN READ ONLY; must be issued before any audit queries');
     assert.ok(executedQueries.includes('ROLLBACK;'), 'ROLLBACK; must be issued to end the read-only transaction');
+  });
+
+  it('13. reports all seven PostgreSQL role flags (including rolcreatedb, rolcreaterole, rolreplication, rolbypassrls) in audit object and console summary', async () => {
+    const PROD_POOLER_HOST = 'ep-veriq-prod-pooler.us-east-2.aws.neon.tech';
+    const auditEnv = makeValidNeonEnv({
+      [HISTORY_LIVE_BLOCKED_HOSTS_ENV]: `${PROD_HOST}, ${PROD_POOLER_HOST}`,
+      ADMIN_DIRECT_DATABASE_URL: `postgresql://neondb_owner:${TEST_SECRET}@${TEST_HOST}:5432/neondb?sslmode=verify-full`,
+    });
+    const flaggedReport = await runNeonTestBranchAudit({
+      env: auditEnv,
+      dryRun: false,
+      createAdapter: () => ({
+        async query(text: string) {
+          if (text.includes('current_database() AS db_name')) {
+            return {
+              rows: [
+                {
+                  db_name: 'neondb',
+                  schema_name: 'public',
+                  db_user: 'neondb_owner',
+                  neon_project_id: PROJECT_ID,
+                  neon_branch_id: BRANCH_ID,
+                },
+              ],
+            };
+          }
+          if (text.includes('FROM pg_catalog.pg_roles r') && text.includes("'veriq_api_history'")) {
+            return {
+              rows: [
+                {
+                  rolname: 'veriq_api_history',
+                  rolcanlogin: false,
+                  rolinherit: true,
+                  rolsuper: false,
+                  rolcreatedb: true,
+                  rolcreaterole: true,
+                  rolreplication: true,
+                  rolbypassrls: true,
+                  memberships_count: 0,
+                  owned_count: 0,
+                  can_connect_db: true,
+                  can_create_db: false,
+                  can_create_public: false,
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        async close() {},
+      }),
+    });
+
+    assert.equal(flaggedReport.historyRole?.canLogin, false);
+    assert.equal(flaggedReport.historyRole?.noInherit, false);
+    assert.equal(flaggedReport.historyRole?.isSuperuser, false);
+    assert.equal(flaggedReport.historyRole?.rolcreatedb, true);
+    assert.equal(flaggedReport.historyRole?.rolcreaterole, true);
+    assert.equal(flaggedReport.historyRole?.rolreplication, true);
+    assert.equal(flaggedReport.historyRole?.rolbypassrls, true);
+
+    const safeLines: string[] = [];
+    const unsafeLines: string[] = [];
+    const origLog = console.log;
+    try {
+      console.log = (...args: unknown[]) => {
+        unsafeLines.push(args.map(String).join(' '));
+      };
+      printAuditReport(flaggedReport);
+
+      console.log = (...args: unknown[]) => {
+        safeLines.push(args.map(String).join(' '));
+      };
+      printAuditReport({
+        ...flaggedReport,
+        historyRole: flaggedReport.historyRole
+          ? {
+              ...flaggedReport.historyRole,
+              canLogin: true,
+              noInherit: true,
+              isSuperuser: false,
+              rolcreatedb: false,
+              rolcreaterole: false,
+              rolreplication: false,
+              rolbypassrls: false,
+            }
+          : null,
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    const unsafeOut = unsafeLines.join('\n');
+    assert.match(unsafeOut, /LOGIN: NO/);
+    assert.match(unsafeOut, /NOINHERIT: NO/);
+    assert.match(unsafeOut, /Superuser: NO/);
+    assert.match(unsafeOut, /rolcreatedb: YES \(UNSAFE\)/);
+    assert.match(unsafeOut, /rolcreaterole: YES \(UNSAFE\)/);
+    assert.match(unsafeOut, /rolreplication: YES \(UNSAFE\)/);
+    assert.match(unsafeOut, /rolbypassrls: YES \(UNSAFE\)/);
+
+    const safeOut = safeLines.join('\n');
+    assert.match(safeOut, /LOGIN: YES/);
+    assert.match(safeOut, /NOINHERIT: YES/);
+    assert.match(safeOut, /Superuser: NO/);
+    assert.match(safeOut, /rolcreatedb: NO/);
+    assert.match(safeOut, /rolcreaterole: NO/);
+    assert.match(safeOut, /rolreplication: NO/);
+    assert.match(safeOut, /rolbypassrls: NO/);
   });
 });
 
