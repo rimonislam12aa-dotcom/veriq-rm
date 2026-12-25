@@ -89,9 +89,57 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps:
+      - name: Verify Neon auth config and approved preview branch target
+        id: verify_delete_target
+        env:
+          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          PR_NUMBER: ${{ github.event.number }}
+          SOURCE_BRANCH: ${{ needs.setup.outputs.branch }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed without exposing any secret or variable values
+          if [ -z "${NEON_PROJECT_ID:-}" ] || [[ ! "${NEON_PROJECT_ID}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{3,127}$ ]]; then
+            echo "::error::Missing or invalid repository variable NEON_PROJECT_ID. Configure vars.NEON_PROJECT_ID in Settings -> Secrets and variables -> Actions -> Variables."
+            exit 1
+          fi
+
+          if [ -z "${NEON_API_KEY:-}" ]; then
+            echo "::error::Missing or empty repository secret NEON_API_KEY (cannot run interactive auth in CI). Configure secrets.NEON_API_KEY in Settings -> Secrets and variables -> Actions -> Secrets."
+            exit 1
+          fi
+
+          if [ -z "${PR_NUMBER:-}" ] || [[ ! "${PR_NUMBER}" =~ ^[0-9]+$ ]] || [ -z "${SOURCE_BRANCH:-}" ]; then
+            echo "::error::Unable to verify pull request number or branch name for preview branch deletion."
+            exit 1
+          fi
+
+          TARGET_BRANCH="preview/pr-${PR_NUMBER}-${SOURCE_BRANCH}"
+          TARGET_LOWER="$(printf '%s' "${TARGET_BRANCH}" | tr '[:upper:]' '[:lower:]')"
+          APPROVED_BRANCH="preview/pr-1-main"
+
+          case "${TARGET_LOWER}" in
+            production|prod|migration_test|migration-test|main|master|*production*|*migration_test*|*migration-test*)
+              echo "::error::Refusing to delete protected database branch target."
+              exit 1
+              ;;
+          esac
+
+          if [ "${TARGET_BRANCH}" != "${APPROVED_BRANCH}" ]; then
+            echo "::error::Refusing to delete branch: computed target does not match the sole approved temporary preview branch (${APPROVED_BRANCH})."
+            exit 1
+          fi
+
+          echo "Verified approved temporary preview branch target: ${APPROVED_BRANCH}"
+          echo "branch=${TARGET_BRANCH}" >> "${GITHUB_OUTPUT}"
+
       - name: Delete Neon Branch
         uses: neondatabase/delete-branch-action@v3
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
-          branch: preview/pr-${{ github.event.number }}-${{ needs.setup.outputs.branch }}
+          branch: ${{ steps.verify_delete_target.outputs.branch }}
           api_key: ${{ secrets.NEON_API_KEY }}
+
