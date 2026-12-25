@@ -5,12 +5,15 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { z } from 'zod';
 import { createVeriqApp } from '../server.js';
+import { createHistoryRouter } from '../server/historyRoutes.js';
 import {
   HistoryPostgresStore,
+  assertHistoryRuntimeDsnRole,
   createHistoryStore,
   generateOpaqueSessionToken,
   hashSessionToken,
   isValidSessionTokenFormat,
+  type HistoryStore,
 } from '../server/historyStore.js';
 import type { PostgresNodeAdapter } from '../server/postgresAdapter.js';
 import { normalizeComparableUrl } from '../server/searchQuality.js';
@@ -52,6 +55,12 @@ import {
   isValidClientUuid,
   preserveOrGenerateClientEntryId,
 } from '../src/utils/id.js';
+import { TRANSLATIONS } from '../src/i18n/translations.js';
+import {
+  parseHistoryResponseHeaders,
+  resolveHistoryStatusDisplay,
+  resolveHistorySyncStateFromError,
+} from '../src/utils/historyApi.js';
 import type { InvestigationReport, WebSearchResponse } from '../src/types/veriq.js';
 
 const PG_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -881,5 +890,310 @@ describe('Session Security Separation: Entity UUIDv7 vs CSPRNG Session Credentia
     assert.equal(mod.resolvePostExecutionHistoryAction(null, null), 'retry_upload');
   });
 });
+
+describe('Phase 4.6 History Persistence Recovery (Offline)', () => {
+  it('logs sanitized PostgreSQL diagnostics on /api/history routes without leaking secrets', async () => {
+    const express = (await import('express')).default;
+    const cases = [
+      { code: '42501', expectedCode: 'PG_42501_PERMISSION_DENIED', expectedCategory: 'permission_denied' },
+      { code: '42P01', expectedCode: 'PG_42P01_UNDEFINED_TABLE', expectedCategory: 'missing_relation' },
+      { code: '28P01', expectedCode: 'PG_28P01_AUTH_FAILED', expectedCategory: 'auth_failed' },
+    ];
+
+    for (const testCase of cases) {
+      const pgError = Object.assign(
+        new Error(
+          `postgresql://veriq_api_history:SuperSecretPw!@ep-secret-123.neon.tech/neondb session=sess_private_999 token=tok_xyz_888 SQL=(alice@example.com)`
+        ),
+        { code: testCase.code }
+      );
+      const failingStore: HistoryStore = {
+        backend: 'postgres',
+        isConfigured: () => true,
+        healthCheck: async () => {
+          throw pgError;
+        },
+        inspectSessionToken: async () => {
+          throw pgError;
+        },
+        findActiveSessionByToken: async () => {
+          throw pgError;
+        },
+        findSessionById: async () => {
+          throw pgError;
+        },
+        createSession: async () => {
+          throw pgError;
+        },
+        touchSession: async () => {
+          throw pgError;
+        },
+        renewSession: async () => {
+          throw pgError;
+        },
+        rotateSessionToken: async () => {
+          throw pgError;
+        },
+        listEntries: async () => {
+          throw pgError;
+        },
+        upsertEntry: async () => {
+          throw pgError;
+        },
+        importEntries: async () => {
+          throw pgError;
+        },
+        deleteEntry: async () => {
+          throw pgError;
+        },
+        clearSessionAndEntries: async () => {
+          throw pgError;
+        },
+        close: async () => {},
+      };
+
+      const app = express();
+      app.use(express.json());
+      app.use(
+        '/api/history',
+        createHistoryRouter(failingStore, {
+          getEnv: () => ({ NODE_ENV: 'test', VERIQ_STORAGE_BACKEND: 'postgres' }),
+        })
+      );
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const capturedLogs: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        capturedLogs.push(args.map(String).join(' '));
+      };
+
+      try {
+        const res = await fetch(`${baseUrl}/api/history`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'VERIQ-Client',
+          },
+          body: JSON.stringify({
+            entry: {
+              id: 'entry-phase46-err',
+              type: 'search',
+              query: 'climate adaptation',
+              language: 'en',
+              createdAt: new Date().toISOString(),
+              sourceCount: 1,
+              searchResult: makeSearchResponse({ id: 'entry-phase46-err' }),
+            },
+          }),
+        });
+        assert.equal(res.status, 503);
+        const body = (await res.json()) as { code: string; message: string };
+        assert.equal(body.code, 'HISTORY_STORAGE_UNAVAILABLE');
+        assert.equal(body.message, 'Persistent history storage is temporarily unavailable.');
+        assert.equal(body.message.includes('SuperSecretPw!'), false);
+        assert.equal(body.message.includes(testCase.code), false);
+
+        const combined = capturedLogs.join('\n');
+        assert.match(combined, /context=history_save/);
+        assert.match(combined, /backend=postgres/);
+        assert.match(combined, new RegExp(`category=${testCase.expectedCategory}`));
+        assert.match(combined, new RegExp(`code=${testCase.expectedCode}`));
+        assert.equal(combined.includes('SuperSecretPw!'), false);
+        assert.equal(combined.includes('ep-secret-123.neon.tech'), false);
+        assert.equal(combined.includes('sess_private_999'), false);
+        assert.equal(combined.includes('tok_xyz_888'), false);
+        assert.equal(combined.includes('alice@example.com'), false);
+        assert.equal(combined.includes('postgresql://'), false);
+      } finally {
+        console.warn = origWarn;
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        );
+      }
+    }
+  });
+
+  it('rejects missing DATABASE_URL_HISTORY without falling back to production DATABASE_URL', async () => {
+    const prodEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: 'production',
+      VERIQ_STORAGE_BACKEND: 'postgres',
+      DATABASE_URL:
+        'postgresql://neondb_owner:OwnerSecret99!@ep-prod-main.neon.tech/neondb?sslmode=verify-full',
+      ALLOW_SHARED_HISTORY_DATABASE_URL: 'true',
+      HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+    };
+    const store = new HistoryPostgresStore({ getEnv: () => prodEnv });
+    assert.equal(store.isConfigured(), false);
+    await assert.rejects(
+      () => store.listEntries('01950000-0000-7000-8000-000000000001'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes('OwnerSecret99!'), false);
+        return true;
+      }
+    );
+  });
+
+  it('honors explicit runtime backend and never silently falls back to SQLite in production', () => {
+    const sqliteStore = createHistoryStore({
+      getEnv: () => ({
+        NODE_ENV: 'development',
+        VERIQ_STORAGE_BACKEND: 'sqlite',
+        DATABASE_URL_HISTORY:
+          'postgresql://veriq_api_history:TestPw123456@ep-test.neon.tech/neondb?sslmode=verify-full',
+      }),
+    });
+    assert.equal(sqliteStore.backend, 'sqlite');
+    void sqliteStore.close();
+
+    const prodStore = createHistoryStore({
+      getEnv: () => ({
+        NODE_ENV: 'production',
+      }),
+    });
+    assert.equal(prodStore.backend, 'postgres');
+    assert.equal(prodStore.isConfigured(), false);
+  });
+
+  it('blocks missing, forbidden, or mismatched database roles pre-connect and post-connect', async () => {
+    assert.throws(() =>
+      assertHistoryRuntimeDsnRole(
+        'postgresql://ep-test.neon.tech/neondb?sslmode=verify-full',
+        { NODE_ENV: 'production' }
+      )
+    );
+    assert.throws(() =>
+      assertHistoryRuntimeDsnRole(
+        'postgresql://neondb_owner:OwnerPw12345@ep-test.neon.tech/neondb?sslmode=verify-full',
+        { NODE_ENV: 'production', HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history' }
+      )
+    );
+
+    const badRoleStore = new HistoryPostgresStore({
+      getEnv: () => ({
+        NODE_ENV: 'production',
+        DATABASE_URL_HISTORY:
+          'postgresql://veriq_api_admin:AdminPw12345@ep-test.neon.tech/neondb?sslmode=verify-full',
+        HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+      }),
+    });
+    assert.equal(badRoleStore.isConfigured(), false);
+
+    const inheritAdapter = {
+      query: async () => ({
+        rows: [
+          {
+            role_name: 'veriq_api_history',
+            rolsuper: false,
+            rolcreaterole: false,
+            rolcreatedb: false,
+            rolbypassrls: false,
+            rolinherit: true,
+          },
+        ],
+      }),
+      transaction: async <T>(fn: (client: unknown) => Promise<T>) =>
+        fn({
+          query: async () => ({ rows: [] }),
+        }),
+      close: async () => {},
+    } as unknown as PostgresNodeAdapter;
+
+    const inheritStore = new HistoryPostgresStore({
+      adapter: inheritAdapter,
+      getEnv: () => ({
+        NODE_ENV: 'production',
+        HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+      }),
+    });
+    await assert.rejects(() =>
+      inheritStore.listEntries('01950000-0000-7000-8000-000000000001')
+    );
+  });
+
+  it('classifies sync errors, unconfigured backend, and offline fallback accurately without masking failure', () => {
+    assert.equal(
+      resolveHistorySyncStateFromError({ code: 'DATABASE_NOT_CONFIGURED', status: 503 }),
+      'not_configured'
+    );
+    assert.equal(
+      resolveHistorySyncStateFromError({ code: 'HISTORY_STORAGE_UNAVAILABLE', status: 503 }),
+      'sync_error'
+    );
+    assert.equal(
+      resolveHistorySyncStateFromError({ code: 'API_ERROR', status: 500 }),
+      'sync_error'
+    );
+    assert.equal(
+      resolveHistorySyncStateFromError(new TypeError('Failed to fetch')),
+      'local_only'
+    );
+  });
+
+  it('never labels local-only, not-configured, or unknown-backend states as PostgreSQL persistence', () => {
+    assert.deepEqual(resolveHistoryStatusDisplay('local_only', null), {
+      textKey: 'localOnly',
+      tone: 'warn',
+    });
+    assert.deepEqual(resolveHistoryStatusDisplay('not_configured', null), {
+      textKey: 'notConfigured',
+      tone: 'warn',
+    });
+    assert.deepEqual(resolveHistoryStatusDisplay('sync_error', null), {
+      textKey: 'syncError',
+      tone: 'warn',
+    });
+    assert.deepEqual(resolveHistoryStatusDisplay('server_synced', null), {
+      textKey: 'localOnly',
+      tone: 'warn',
+    });
+    assert.deepEqual(resolveHistoryStatusDisplay('server_synced', 'sqlite'), {
+      textKey: 'serverSyncedSqlite',
+      tone: 'pending',
+    });
+
+    for (const lang of ['en', 'bn'] as const) {
+      const status = TRANSLATIONS[lang].hero.historyStatus;
+      assert.match(status.serverSyncedPostgres, /SYNCED/i);
+      assert.match(status.localOnly, /LOCAL ONLY/i);
+      assert.match(status.notConfigured, /NOT CONFIGURED/i);
+      assert.match(status.syncError, /SYNC ERROR/i);
+      assert.match(status.serverSyncedSqlite, /SQLite/i);
+    }
+  });
+
+  it('parses X-VERIQ-History-* persistence response headers strictly', () => {
+    assert.deepEqual(
+      parseHistoryResponseHeaders('true', 'persisted', 'postgres'),
+      { persisted: true, status: 'persisted', backend: 'postgres' }
+    );
+    assert.deepEqual(
+      parseHistoryResponseHeaders('true', 'persisted', 'sqlite'),
+      { persisted: true, status: 'persisted', backend: 'sqlite' }
+    );
+    assert.deepEqual(
+      parseHistoryResponseHeaders('false', 'not_configured', 'postgres'),
+      { persisted: false, status: 'not_configured', backend: 'postgres' }
+    );
+    assert.deepEqual(
+      parseHistoryResponseHeaders('true', 'persisted', 'unknown_backend'),
+      { persisted: true, status: 'persisted', backend: null }
+    );
+    assert.deepEqual(
+      parseHistoryResponseHeaders(null, 'weird_status', null),
+      { persisted: false, status: null, backend: null }
+    );
+    assert.deepEqual(resolveHistoryStatusDisplay('server_synced', 'postgres'), {
+      textKey: 'serverSyncedPostgres',
+      tone: 'ok',
+    });
+  });
+});
+
 
 
