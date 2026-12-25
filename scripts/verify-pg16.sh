@@ -226,8 +226,8 @@ echo "PASS: Disposable credentials & SCRAM-SHA-256 verifiers generated safely"
 
 echo "=== 3. Migration Discovery, Fresh Execution, Schema & Idempotency ==="
 mapfile -t MIGRATION_FILES < <(find db/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort)
-if [ "${#MIGRATION_FILES[@]}" -lt 5 ]; then
-  echo "FAIL: Expected at least 5 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
+if [ "${#MIGRATION_FILES[@]}" -lt 8 ]; then
+  echo "FAIL: Expected at least 8 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
   exit 1
 fi
 EXPECTED_MIGRATIONS=(
@@ -236,6 +236,9 @@ EXPECTED_MIGRATIONS=(
   "db/migrations/003_phase1b_hardening_and_fts.sql"
   "db/migrations/004_phase23a_persistent_frontier.sql"
   "db/migrations/005_phase23b_metadata_enrichment.sql"
+  "db/migrations/006_anonymous_investigation_history.sql"
+  "db/migrations/007_background_jobs.sql"
+  "db/migrations/008_durable_event_outbox.sql"
 )
 for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   if [ ! -f "$expected_mig" ]; then
@@ -253,7 +256,7 @@ for mig in "${MIGRATION_FILES[@]}"; do
 done
 
 MIG_VERSIONS="$(pg_super -d veriq_verify_fresh -tAc "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations;")"
-[ "$MIG_VERSIONS" = "001,002,003,004,005" ]
+[ "$MIG_VERSIONS" = "001,002,003,004,005,006,007,008" ]
 
 # Verify extensions, tables, columns, indexes, and constraints exist
 EXT_COUNT="$(pg_super -d veriq_verify_fresh -tAc "SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto', 'pg_trgm');")"
@@ -269,6 +272,14 @@ TBL_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
     );
 ")"
 [ "$TBL_COUNT" = "9" ]
+
+HISTORY_TBL_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
+  SELECT count(*)
+  FROM pg_tables
+  WHERE schemaname = 'public'
+    AND tablename IN ('client_sessions', 'investigation_history', 'background_jobs', 'domain_events');
+")"
+[ "$HISTORY_TBL_COUNT" = "4" ]
 
 DOC_COLS_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
   SELECT count(*)
@@ -328,11 +339,23 @@ SEC_DEF_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
 ")"
 [ "$SEC_DEF_COUNT" = "0" ]
 
+WORKER_TRIG_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
+  SELECT count(*)
+  FROM pg_trigger t
+  JOIN pg_class c ON c.oid = t.tgrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relname = 'crawler_workers'
+    AND t.tgname = 'trg_crawler_workers_updated_at'
+    AND NOT t.tgisinternal;
+")"
+[ "$WORKER_TRIG_COUNT" = "1" ]
+
 # Rerun all discovered migrations idempotently
 for mig in "${MIGRATION_FILES[@]}"; do
   base_mig="$(basename "$mig")"
   pg_super -d veriq_verify_fresh -f "$mig" >"$WORK_DIR/rerun_${base_mig}.out" 2>&1
-  if printf '%s' "$base_mig" | grep -qE '^00[345]_'; then
+  if printf '%s' "$base_mig" | grep -qE '^00[3456]_'; then
     grep -q "skipping duplicate execution" "$WORK_DIR/rerun_${base_mig}.out"
   fi
 done
@@ -736,13 +759,14 @@ pg_super -d veriq_verify_upgrade -f db/migrations/003_phase1b_hardening_and_fts.
 pg_super -d veriq_verify_upgrade -f db/roles/provision_all_roles.sql >/dev/null
 pg_super -d veriq_verify_upgrade -f db/migrations/004_phase23a_persistent_frontier.sql >/dev/null
 pg_super -d veriq_verify_upgrade -f db/migrations/005_phase23b_metadata_enrichment.sql >/dev/null
+pg_super -d veriq_verify_upgrade -f db/migrations/006_anonymous_investigation_history.sql >/dev/null
 
 POST_ROWS="$(pg_super -d veriq_verify_upgrade -tAc "SELECT count(*) FROM public.documents;")"
 POST_EN="$(pg_super -d veriq_verify_upgrade -tAc "SELECT count(*) FROM public.documents WHERE search_vector_en @@ plainto_tsquery('english', 'UniqueExcerptTokenOnly');")"
 POST_BN="$(pg_super -d veriq_verify_upgrade -tAc "SELECT count(*) FROM public.documents WHERE search_vector_simple @@ plainto_tsquery('simple', 'খনিজশক্তি');")"
 UPG_TRIG="$(pg_super -d veriq_verify_upgrade -tAc "SELECT prosecdef || '|' || coalesce(array_to_string(proconfig, ','), '') FROM pg_proc WHERE oid = 'public.veriq_set_updated_at()'::regprocedure;")"
 [ "$POST_ROWS" = "1" ] && [ "$POST_EN" = "1" ] && [ "$POST_BN" = "1" ] && [ "$UPG_TRIG" = "false|search_path=pg_catalog, public" ]
-echo "PASS: Legacy populated upgrade preserved data, rebuilt FTS A/B/C weights, applied 004/005 with existing roles, and hardened trigger"
+echo "PASS: Legacy populated upgrade preserved data, rebuilt FTS A/B/C weights, applied 004/005/006 with existing roles, and hardened trigger"
 
 echo "=== 8. Out-of-Order Rejection, Conflict Rollback & Concurrent Advisory Lock ==="
 pg_super -d postgres -c "DROP DATABASE IF EXISTS veriq_verify_negative WITH (FORCE);"
@@ -787,7 +811,7 @@ SRC_DOCS="$(pg_super -d veriq_verify_fresh -tAc "SELECT count(*) FROM public.doc
 DUMP_FILE="$WORK_DIR/veriq_fresh.dump"
 pg_dump -Fc -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d veriq_verify_fresh -f "$DUMP_FILE"
 pg_restore --list "$DUMP_FILE" >"$WORK_DIR/dump_toc.txt"
-for required in "TABLE public documents" "TABLE public crawl_jobs" "TABLE public crawler_workers" "TABLE public audit_logs" "TABLE public schema_migrations" "idx_documents_search_en" "veriq_set_updated_at"; do
+for required in "TABLE public documents" "TABLE public crawl_jobs" "TABLE public crawler_workers" "TABLE public audit_logs" "TABLE public schema_migrations" "TABLE public client_sessions" "TABLE public investigation_history" "TABLE public background_jobs" "TABLE public domain_events" "idx_documents_search_en" "veriq_set_updated_at"; do
   if ! grep -q "$required" "$WORK_DIR/dump_toc.txt"; then
     echo "FAIL: Backup TOC missing $required" >&2
     exit 1
@@ -799,7 +823,7 @@ pg_super -d postgres -c "CREATE DATABASE veriq_verify_restored ENCODING 'UTF8' T
 pg_restore --exit-on-error -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d veriq_verify_restored "$DUMP_FILE"
 RESTORED_DOCS="$(pg_super -d veriq_verify_restored -tAc "SELECT count(*) FROM public.documents;")"
 RESTORED_MIGS="$(pg_super -d veriq_verify_restored -tAc "SELECT count(*) FROM public.schema_migrations;")"
-[ "$RESTORED_DOCS" = "$SRC_DOCS" ] && [ "$RESTORED_MIGS" = "5" ]
+[ "$RESTORED_DOCS" = "$SRC_DOCS" ] && [ "$RESTORED_MIGS" = "${#MIGRATION_FILES[@]}" ]
 echo "PASS: Backup, archive TOC validation, and full disposable restore (${RESTORED_DOCS} docs) verified"
 
 echo "=== 10. Real Python & Node.js PostgreSQL 18 Integration Tests (with TLS Handshake) ==="

@@ -1,0 +1,302 @@
+name: VERIQ History Role Safety & Dry-Run Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-safety-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  history-safety-validation:
+    name: Offline History Role Safety & Dry-Run Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Production build verification
+        run: npm run build
+
+      - name: Verify release readiness & bundle hygiene
+        run: npm run release:check -- --require-dist
+
+      - name: Run offline history persistence & branch guard test suite
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" node --import tsx --test \
+            tests/historyPersistence.test.ts \
+            tests/historyLiveIntegration.test.ts
+
+      - name: Test SCRAM-SHA-256 verifier generator with synthetic credentials
+        run: |
+          set -euo pipefail
+
+          # Fail-closed check: passwords < 12 characters must be rejected
+          set +e
+          SHORT_OUT="$(printf '%s\n' 'short99' | node --import tsx scripts/hash-pg-scram.ts 2>&1)"
+          SHORT_RC=$?
+          set -e
+          if [ "$SHORT_RC" -eq 0 ]; then
+            echo "ERROR: hash-pg-scram.ts must fail closed on passwords < 12 characters" >&2
+            exit 1
+          fi
+
+          # Fail-closed check: placeholder passwords must be rejected
+          set +e
+          PLACEHOLDER_OUT="$(printf '%s\n' 'CHANGE_ME_NOW_1234' | node --import tsx scripts/hash-pg-scram.ts 2>&1)"
+          PLACEHOLDER_RC=$?
+          set -e
+          if [ "$PLACEHOLDER_RC" -eq 0 ]; then
+            echo "ERROR: hash-pg-scram.ts must fail closed on placeholder passwords" >&2
+            exit 1
+          fi
+
+          # Valid synthetic password test
+          SYNTH_TEST_PASS="SynthSecret!$(openssl rand -hex 12)"
+          printf '::add-mask::%s\n' "$SYNTH_TEST_PASS"
+
+          SYNTH_VERIFIER="$(printf '%s\n' "$SYNTH_TEST_PASS" | node --import tsx scripts/hash-pg-scram.ts)"
+          printf '::add-mask::%s\n' "$SYNTH_VERIFIER"
+
+          if ! echo "$SYNTH_VERIFIER" | grep -qE '^SCRAM-SHA-256\$[1-9][0-9]*:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$'; then
+            echo "ERROR: Generated verifier does not match valid RFC 7677 SCRAM-SHA-256 pattern" >&2
+            exit 1
+          fi
+
+          echo "SCRAM generator passed all offline synthetic validation gates."
+
+      - name: Test validate-history-env.ts with synthetic migration-test environment
+        run: |
+          set -euo pipefail
+
+          # 1. Empty environment must fail closed
+          set +e
+          EMPTY_OUT="$(env -i PATH="$PATH" HOME="$HOME" node --import tsx scripts/validate-history-env.ts 2>&1)"
+          EMPTY_RC=$?
+          set -e
+          if [ "$EMPTY_RC" -ne 1 ]; then
+            echo "ERROR: validate-history-env.ts must exit 1 on empty environment" >&2
+            exit 1
+          fi
+
+          # 2. Synthetic environment verification
+          SYNTH_ADMIN_USER="synth_admin_role"
+          SYNTH_ADMIN_PASS="SynthAdmin!$(openssl rand -hex 12)"
+          SYNTH_RUNTIME_PASS="SynthRuntime!$(openssl rand -hex 12)"
+          SYNTH_ALLOWED_HOST="ep-synth-migtest-123456.us-east-1.aws.neon.tech"
+          SYNTH_BLOCKED_HOSTS="ep-synth-prod-987654.us-east-1.aws.neon.tech,ep-synth-prod-pooler.us-east-1.aws.neon.tech"
+          SYNTH_PROJECT_ID="proj_synth_ci_validation_01"
+          SYNTH_BRANCH_ID="br_synth_migtest_ci_01"
+
+          printf '::add-mask::%s\n' "$SYNTH_ADMIN_PASS"
+          printf '::add-mask::%s\n' "$SYNTH_RUNTIME_PASS"
+
+          SYNTH_VERIFIER="$(printf '%s\n' "$SYNTH_RUNTIME_PASS" | node --import tsx scripts/hash-pg-scram.ts)"
+          printf '::add-mask::%s\n' "$SYNTH_VERIFIER"
+
+          PG_SCHEME="postgresql://"
+          ADMIN_DSN="${PG_SCHEME}${SYNTH_ADMIN_USER}:${SYNTH_ADMIN_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+          RUNTIME_DSN="${PG_SCHEME}veriq_api_history:${SYNTH_RUNTIME_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+
+          VALIDATE_OUT="$(
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID="$SYNTH_PROJECT_ID" \
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID="$SYNTH_BRANCH_ID" \
+            VERIQ_HISTORY_LIVE_ALLOWED_HOST="$SYNTH_ALLOWED_HOST" \
+            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS="$SYNTH_BLOCKED_HOSTS" \
+            PGSSLMODE="verify-full" \
+            HISTORY_REQUIRED_DB_ROLE="veriq_api_history" \
+            ADMIN_DIRECT_DATABASE_URL="$ADMIN_DSN" \
+            VERIQ_HISTORY_LIVE_ADMIN_URL="$ADMIN_DSN" \
+            DATABASE_URL_HISTORY="$RUNTIME_DSN" \
+            VERIQ_HISTORY_LIVE_DB_URL="$RUNTIME_DSN" \
+            VERIQ_API_HISTORY_PG_VERIFIER="$SYNTH_VERIFIER" \
+            VERIQ_HISTORY_ROLE_PROVISION_CONFIRM="PROVISION_HISTORY_ROLE" \
+            node --import tsx scripts/validate-history-env.ts
+          )"
+
+          echo "$VALIDATE_OUT"
+          PASS_COUNT="$(echo "$VALIDATE_OUT" | grep -c ": PASS$" || true)"
+          if [ "$PASS_COUNT" -ne 15 ]; then
+            echo "ERROR: validate-history-env.ts expected 15 PASS lines, got $PASS_COUNT" >&2
+            exit 1
+          fi
+
+          echo "Synthetic migration-test environment passed all 15 validation checks."
+
+      - name: Test provision-history-role.ts --dry-run with synthetic environment
+        run: |
+          set -euo pipefail
+
+          SYNTH_ADMIN_USER="synth_admin_role"
+          SYNTH_ADMIN_PASS="SynthAdmin!$(openssl rand -hex 12)"
+          SYNTH_RUNTIME_PASS="SynthRuntime!$(openssl rand -hex 12)"
+          SYNTH_ALLOWED_HOST="ep-synth-migtest-123456.us-east-1.aws.neon.tech"
+          SYNTH_BLOCKED_HOSTS="ep-synth-prod-987654.us-east-1.aws.neon.tech,ep-synth-prod-pooler.us-east-1.aws.neon.tech"
+          SYNTH_PROJECT_ID="proj_synth_ci_validation_01"
+          SYNTH_BRANCH_ID="br_synth_migtest_ci_01"
+
+          printf '::add-mask::%s\n' "$SYNTH_ADMIN_PASS"
+          printf '::add-mask::%s\n' "$SYNTH_RUNTIME_PASS"
+
+          SYNTH_VERIFIER="$(printf '%s\n' "$SYNTH_RUNTIME_PASS" | node --import tsx scripts/hash-pg-scram.ts)"
+          printf '::add-mask::%s\n' "$SYNTH_VERIFIER"
+
+          PG_SCHEME="postgresql://"
+          ADMIN_DSN="${PG_SCHEME}${SYNTH_ADMIN_USER}:${SYNTH_ADMIN_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+          RUNTIME_DSN="${PG_SCHEME}veriq_api_history:${SYNTH_RUNTIME_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+
+          DRY_OUT="$(
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID="$SYNTH_PROJECT_ID" \
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID="$SYNTH_BRANCH_ID" \
+            VERIQ_HISTORY_LIVE_ALLOWED_HOST="$SYNTH_ALLOWED_HOST" \
+            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS="$SYNTH_BLOCKED_HOSTS" \
+            PGSSLMODE="verify-full" \
+            HISTORY_REQUIRED_DB_ROLE="veriq_api_history" \
+            ADMIN_DIRECT_DATABASE_URL="$ADMIN_DSN" \
+            VERIQ_HISTORY_LIVE_ADMIN_URL="$ADMIN_DSN" \
+            DATABASE_URL_HISTORY="$RUNTIME_DSN" \
+            VERIQ_HISTORY_LIVE_DB_URL="$RUNTIME_DSN" \
+            VERIQ_API_HISTORY_PG_VERIFIER="$SYNTH_VERIFIER" \
+            VERIQ_HISTORY_ROLE_PROVISION_CONFIRM="PROVISION_HISTORY_ROLE" \
+            node --import tsx scripts/provision-history-role.ts --dry-run
+          )"
+
+          echo "$DRY_OUT"
+          if ! echo "$DRY_OUT" | grep -q "VERIQ history role provisioning dry-run PASS (host=\[REDACTED\], db=neondb, role=synth_admin_role)"; then
+            echo "ERROR: Dry-run output did not report expected safe PASS message" >&2
+            exit 1
+          fi
+
+          echo "provision-history-role.ts --dry-run passed with zero database connections."
+
+      - name: Verify fail-closed security gates under synthetic failure conditions
+        run: |
+          set -euo pipefail
+
+          SYNTH_ADMIN_USER="synth_admin_role"
+          SYNTH_ADMIN_PASS="SynthAdmin!$(openssl rand -hex 12)"
+          SYNTH_RUNTIME_PASS="SynthRuntime!$(openssl rand -hex 12)"
+          SYNTH_ALLOWED_HOST="ep-synth-migtest-123456.us-east-1.aws.neon.tech"
+          SYNTH_BLOCKED_HOSTS="ep-synth-prod-987654.us-east-1.aws.neon.tech,ep-synth-prod-pooler.us-east-1.aws.neon.tech"
+          SYNTH_PROJECT_ID="proj_synth_ci_validation_01"
+          SYNTH_BRANCH_ID="br_synth_migtest_ci_01"
+
+          printf '::add-mask::%s\n' "$SYNTH_ADMIN_PASS"
+          printf '::add-mask::%s\n' "$SYNTH_RUNTIME_PASS"
+
+          SYNTH_VERIFIER="$(printf '%s\n' "$SYNTH_RUNTIME_PASS" | node --import tsx scripts/hash-pg-scram.ts)"
+          printf '::add-mask::%s\n' "$SYNTH_VERIFIER"
+
+          PG_SCHEME="postgresql://"
+          ADMIN_DSN="${PG_SCHEME}${SYNTH_ADMIN_USER}:${SYNTH_ADMIN_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+          RUNTIME_DSN="${PG_SCHEME}veriq_api_history:${SYNTH_RUNTIME_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+
+          # Gate 1: CLI flag typo (e.g. --dryrun) must fail closed
+          set +e
+          TYPO_ERR="$(node --import tsx scripts/provision-history-role.ts --dryrun 2>&1)"
+          TYPO_RC=$?
+          set -e
+          if [ "$TYPO_RC" -ne 1 ] || ! echo "$TYPO_ERR" | grep -q "unrecognized CLI argument"; then
+            echo "ERROR: CLI argument typo must fail closed with exit code 1" >&2
+            exit 1
+          fi
+
+          # Gate 2: Reused password between admin and runtime must fail closed
+          SHARED_PASS_RUNTIME_DSN="${PG_SCHEME}veriq_api_history:${SYNTH_ADMIN_PASS}@${SYNTH_ALLOWED_HOST}/neondb?sslmode=verify-full"
+          set +e
+          SHARED_ERR="$(
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID="$SYNTH_PROJECT_ID" \
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID="$SYNTH_BRANCH_ID" \
+            VERIQ_HISTORY_LIVE_ALLOWED_HOST="$SYNTH_ALLOWED_HOST" \
+            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS="$SYNTH_BLOCKED_HOSTS" \
+            PGSSLMODE="verify-full" \
+            HISTORY_REQUIRED_DB_ROLE="veriq_api_history" \
+            ADMIN_DIRECT_DATABASE_URL="$ADMIN_DSN" \
+            VERIQ_HISTORY_LIVE_ADMIN_URL="$ADMIN_DSN" \
+            DATABASE_URL_HISTORY="$SHARED_PASS_RUNTIME_DSN" \
+            VERIQ_HISTORY_LIVE_DB_URL="$SHARED_PASS_RUNTIME_DSN" \
+            VERIQ_API_HISTORY_PG_VERIFIER="$SYNTH_VERIFIER" \
+            VERIQ_HISTORY_ROLE_PROVISION_CONFIRM="PROVISION_HISTORY_ROLE" \
+            node --import tsx scripts/provision-history-role.ts --dry-run 2>&1
+          )"
+          SHARED_RC=$?
+          set -e
+          if [ "$SHARED_RC" -ne 1 ] || ! echo "$SHARED_ERR" | grep -q "must not reuse the runtime history password"; then
+            echo "ERROR: Shared admin/runtime password must fail closed" >&2
+            exit 1
+          fi
+
+          # Gate 3: Missing explicit operator confirmation must fail closed
+          set +e
+          NOCONFIRM_ERR="$(
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID="$SYNTH_PROJECT_ID" \
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID="$SYNTH_BRANCH_ID" \
+            VERIQ_HISTORY_LIVE_ALLOWED_HOST="$SYNTH_ALLOWED_HOST" \
+            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS="$SYNTH_BLOCKED_HOSTS" \
+            PGSSLMODE="verify-full" \
+            HISTORY_REQUIRED_DB_ROLE="veriq_api_history" \
+            ADMIN_DIRECT_DATABASE_URL="$ADMIN_DSN" \
+            VERIQ_HISTORY_LIVE_ADMIN_URL="$ADMIN_DSN" \
+            DATABASE_URL_HISTORY="$RUNTIME_DSN" \
+            VERIQ_HISTORY_LIVE_DB_URL="$RUNTIME_DSN" \
+            VERIQ_API_HISTORY_PG_VERIFIER="$SYNTH_VERIFIER" \
+            node --import tsx scripts/provision-history-role.ts --dry-run 2>&1
+          )"
+          NOCONFIRM_RC=$?
+          set -e
+          if [ "$NOCONFIRM_RC" -ne 1 ] || ! echo "$NOCONFIRM_ERR" | grep -q "VERIQ_HISTORY_ROLE_PROVISION_CONFIRM must be set to PROVISION_HISTORY_ROLE"; then
+            echo "ERROR: Missing confirmation must fail closed" >&2
+            exit 1
+          fi
+
+          # Gate 4: Blocked Production host targeting must fail closed
+          set +e
+          BLOCKED_ERR="$(
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID="$SYNTH_PROJECT_ID" \
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID="$SYNTH_BRANCH_ID" \
+            VERIQ_HISTORY_LIVE_ALLOWED_HOST="ep-synth-prod-987654.us-east-1.aws.neon.tech" \
+            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS="$SYNTH_BLOCKED_HOSTS" \
+            PGSSLMODE="verify-full" \
+            HISTORY_REQUIRED_DB_ROLE="veriq_api_history" \
+            ADMIN_DIRECT_DATABASE_URL="$ADMIN_DSN" \
+            VERIQ_HISTORY_LIVE_ADMIN_URL="$ADMIN_DSN" \
+            DATABASE_URL_HISTORY="$RUNTIME_DSN" \
+            VERIQ_HISTORY_LIVE_DB_URL="$RUNTIME_DSN" \
+            VERIQ_API_HISTORY_PG_VERIFIER="$SYNTH_VERIFIER" \
+            VERIQ_HISTORY_ROLE_PROVISION_CONFIRM="PROVISION_HISTORY_ROLE" \
+            node --import tsx scripts/provision-history-role.ts --dry-run 2>&1
+          )"
+          BLOCKED_RC=$?
+          set -e
+          if [ "$BLOCKED_RC" -ne 1 ] || ! echo "$BLOCKED_ERR" | grep -q "is designated as a Production/blocked database target"; then
+            echo "ERROR: Blocked host targeting must fail closed" >&2
+            exit 1
+          fi
+
+          echo "All synthetic fail-closed security gates verified successfully."

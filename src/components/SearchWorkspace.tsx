@@ -22,6 +22,12 @@ interface SearchWorkspaceProps {
   history: HistoryEntry[];
   onOpenHistoryItem: (entry: HistoryEntry) => void;
   onClearHistory: () => void;
+  onDeleteHistoryItem?: (entryId: string) => void;
+  canSyncLocalHistory?: boolean;
+  onSyncLocalHistory?: () => void;
+  isSyncingHistory?: boolean;
+  historyStatusText?: string;
+  historyStatusTone?: 'ok' | 'pending' | 'warn';
   health: HealthStatus | null;
   errorState: { code: string; message: string } | null;
   onDismissError: () => void;
@@ -37,12 +43,24 @@ export const SearchWorkspace: React.FC<SearchWorkspaceProps> = ({
   history,
   onOpenHistoryItem,
   onClearHistory,
+  onDeleteHistoryItem,
+  canSyncLocalHistory = false,
+  onSyncLocalHistory,
+  isSyncingHistory = false,
+  historyStatusText,
+  historyStatusTone = 'ok',
   health,
   errorState,
   onDismissError,
   showHistoryOnly = false,
 }) => {
   const t = TRANSLATIONS[uiLanguage];
+  const statusToneClass =
+    historyStatusTone === 'warn'
+      ? 'text-red-700'
+      : historyStatusTone === 'pending'
+        ? 'text-[#9A6700]'
+        : 'text-[#0D8A7E]';
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -60,17 +78,32 @@ export const SearchWorkspace: React.FC<SearchWorkspaceProps> = ({
           <div>
             <h1 className="text-2xl font-bold text-[#101B33]">{t.hero.recentHeading}</h1>
             <p className="text-sm text-slate-600 mt-1">{t.hero.localNotice}</p>
+            {historyStatusText && (
+              <p className={`text-xs font-medium mt-1.5 ${statusToneClass}`}>{historyStatusText}</p>
+            )}
           </div>
-          {history.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearHistory}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-[#F2F5F9] hover:bg-slate-200 rounded-md border border-slate-200 transition-colors cursor-pointer min-h-[40px]"
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>{t.hero.clearHistory}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {canSyncLocalHistory && onSyncLocalHistory && (
+              <button
+                type="button"
+                disabled={isSyncingHistory}
+                onClick={onSyncLocalHistory}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[#101B33] bg-[#16C7B7]/20 hover:bg-[#16C7B7]/35 disabled:opacity-50 rounded-md border border-[#16C7B7]/50 transition-colors cursor-pointer min-h-[40px]"
+              >
+                <span>{isSyncingHistory ? t.hero.syncingHistory : t.hero.syncLocalHistory}</span>
+              </button>
+            )}
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearHistory}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-[#F2F5F9] hover:bg-slate-200 rounded-md border border-slate-200 transition-colors cursor-pointer min-h-[40px]"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>{t.hero.clearHistory}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {history.length === 0 ? (
@@ -80,38 +113,53 @@ export const SearchWorkspace: React.FC<SearchWorkspaceProps> = ({
         ) : (
           <div className="mt-6 divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white">
             {history.map((entry) => (
-              <button
+              <div
                 key={entry.id}
-                type="button"
-                onClick={() => onOpenHistoryItem(entry)}
-                className="w-full text-left px-5 py-4 hover:bg-[#F2F5F9] transition-colors flex items-start justify-between gap-4 cursor-pointer"
+                className="flex items-start justify-between gap-2 hover:bg-[#F2F5F9] transition-colors"
               >
-                <div className="min-w-0 flex-1">
-                  <p className="text-base font-medium text-[#101B33] break-words">
-                    {entry.query}
-                  </p>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
-                    <span>
-                      {entry.type === 'investigation' ? t.nav.investigate : t.nav.search}
-                    </span>
-                    {entry.assessment && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-medium text-[#101B33]">
-                          {t.assessments[entry.assessment]}
-                        </span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {entry.sourceCount} {t.report.sourcesCountLabel}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{new Date(entry.createdAt).toLocaleString()}</span>
+                <button
+                  type="button"
+                  onClick={() => onOpenHistoryItem(entry)}
+                  className="flex-1 min-w-0 text-left px-5 py-4 flex items-start justify-between gap-4 cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-base font-medium text-[#101B33] break-words">
+                      {entry.query}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
+                      <span>
+                        {entry.type === 'investigation' ? t.nav.investigate : t.nav.search}
+                      </span>
+                      {entry.assessment && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-medium text-[#101B33]">
+                            {t.assessments[entry.assessment]}
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {entry.sourceCount} {t.report.sourcesCountLabel}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{new Date(entry.createdAt).toLocaleString()}</span>
+                    </div>
                   </div>
-                </div>
-                <ArrowRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
-              </button>
+                  <ArrowRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
+                </button>
+                {onDeleteHistoryItem && (
+                  <button
+                    type="button"
+                    aria-label={t.hero.deleteHistoryItem}
+                    title={t.hero.deleteHistoryItem}
+                    onClick={() => onDeleteHistoryItem(entry.id)}
+                    className="p-3 mr-2 mt-2 text-slate-400 hover:text-red-600 rounded transition-colors cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
             ))}
           </div>
         )}
@@ -289,19 +337,34 @@ export const SearchWorkspace: React.FC<SearchWorkspaceProps> = ({
             <Clock className="w-4 h-4 text-slate-500" />
             <span>{t.hero.recentHeading}</span>
           </h2>
-          {history.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearHistory}
-              className="text-xs font-medium text-slate-600 hover:text-[#101B33] inline-flex items-center gap-1.5 cursor-pointer py-1"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>{t.hero.clearHistory}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-3">
+            {canSyncLocalHistory && onSyncLocalHistory && (
+              <button
+                type="button"
+                disabled={isSyncingHistory}
+                onClick={onSyncLocalHistory}
+                className="text-xs font-medium text-[#0D8A7E] hover:text-[#101B33] disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer py-1"
+              >
+                <span>{isSyncingHistory ? t.hero.syncingHistory : t.hero.syncLocalHistory}</span>
+              </button>
+            )}
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearHistory}
+                className="text-xs font-medium text-slate-600 hover:text-[#101B33] inline-flex items-center gap-1.5 cursor-pointer py-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{t.hero.clearHistory}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <p className="mt-2.5 text-xs text-slate-500">{t.hero.localNotice}</p>
+        {historyStatusText && (
+          <p className={`mt-1 text-xs font-medium ${statusToneClass}`}>{historyStatusText}</p>
+        )}
 
         {history.length === 0 ? (
           <div className="mt-4 p-6 bg-[#F2F5F9] rounded-lg border border-slate-200 text-sm text-slate-600">
@@ -310,36 +373,51 @@ export const SearchWorkspace: React.FC<SearchWorkspaceProps> = ({
         ) : (
           <div className="mt-4 divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white">
             {history.slice(0, 6).map((entry) => (
-              <button
+              <div
                 key={entry.id}
-                type="button"
-                onClick={() => onOpenHistoryItem(entry)}
-                className="w-full text-left px-4 py-3.5 hover:bg-[#F2F5F9] transition-colors flex items-center justify-between gap-4 cursor-pointer"
+                className="flex items-center justify-between gap-2 hover:bg-[#F2F5F9] transition-colors"
               >
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-[#101B33] truncate">
-                    {entry.query}
-                  </p>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 tabular-nums">
-                    <span>
-                      {entry.type === 'investigation' ? t.nav.investigate : t.nav.search}
-                    </span>
-                    {entry.assessment && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-medium text-[#101B33]">
-                          {t.assessments[entry.assessment]}
-                        </span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {entry.sourceCount} {t.report.sourcesCountLabel}
-                    </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenHistoryItem(entry)}
+                  className="flex-1 min-w-0 text-left px-4 py-3.5 flex items-center justify-between gap-4 cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-[#101B33] truncate">
+                      {entry.query}
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 tabular-nums">
+                      <span>
+                        {entry.type === 'investigation' ? t.nav.investigate : t.nav.search}
+                      </span>
+                      {entry.assessment && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-medium text-[#101B33]">
+                            {t.assessments[entry.assessment]}
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {entry.sourceCount} {t.report.sourcesCountLabel}
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-              </button>
+                  <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                </button>
+                {onDeleteHistoryItem && (
+                  <button
+                    type="button"
+                    aria-label={t.hero.deleteHistoryItem}
+                    title={t.hero.deleteHistoryItem}
+                    onClick={() => onDeleteHistoryItem(entry.id)}
+                    className="p-2.5 mr-1.5 text-slate-400 hover:text-red-600 rounded transition-colors cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             ))}
           </div>
         )}

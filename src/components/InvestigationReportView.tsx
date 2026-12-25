@@ -285,6 +285,70 @@ export const InvestigationReportView: React.FC<InvestigationReportViewProps> = (
               {report.assessmentRationale}
             </p>
             <p className="mt-2.5 text-xs text-slate-600">{reportT.report.qualitativeNote}</p>
+
+            {report.evidenceIntelligence && (
+              <div
+                aria-label="Evidence Intelligence Summary"
+                className="mt-4 pt-3.5 border-t border-slate-300/60 space-y-2 text-xs text-slate-700"
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-semibold text-[#101B33]">
+                    {report.reportLanguage === 'bn'
+                      ? 'প্রমাণ বিশ্লেষণ ফলাফল'
+                      : 'Evidence Verification'}
+                    :{' '}
+                    <span className="font-mono text-[#0D8A7E]">
+                      {report.evidenceIntelligence.verificationStatus}
+                    </span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    {report.reportLanguage === 'bn'
+                      ? `${report.evidenceIntelligence.independentClusterCount}টি স্বাধীন ক্লাস্টার / ${report.evidenceIntelligence.totalEvidenceCount}টি উৎস`
+                      : `${report.evidenceIntelligence.independentClusterCount} independent cluster(s) / ${report.evidenceIntelligence.totalEvidenceCount} source(s)`}
+                  </span>
+                  {report.evidenceIntelligence.contradictionCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums text-red-700">
+                        {report.evidenceIntelligence.contradictionCount}{' '}
+                        {report.reportLanguage === 'bn' ? 'টি বিরোধ শনাক্ত' : 'contradiction(s)'}
+                      </span>
+                    </>
+                  )}
+                  {report.evidenceIntelligence.scopeDifferenceCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums text-[#9A6700]">
+                        {report.evidenceIntelligence.scopeDifferenceCount}{' '}
+                        {report.reportLanguage === 'bn'
+                          ? 'টি প্রসঙ্গগত পার্থক্য'
+                          : 'scope difference(s)'}
+                      </span>
+                    </>
+                  )}
+                  {report.evidenceIntelligence.rejectedCitationCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums text-slate-600">
+                        {report.evidenceIntelligence.rejectedCitationCount}{' '}
+                        {report.reportLanguage === 'bn'
+                          ? 'টি অযাচাইকৃত উদ্ধৃতি বাতিল'
+                          : 'ungrounded citation(s) rejected'}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {report.evidenceIntelligence.fallbackUsed && (
+                  <p className="text-[#9A6700]">
+                    {report.reportLanguage === 'bn'
+                      ? 'AI প্রদানকারী অনুপলব্ধ থাকায় নির্ধারিত (deterministic) প্রমাণ বিশ্লেষণ ব্যবহার করা হয়েছে।'
+                      : 'External AI synthesis was unavailable; deterministic Evidence Intelligence analysis was used.'}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </section>

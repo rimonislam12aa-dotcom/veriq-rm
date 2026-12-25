@@ -232,18 +232,18 @@ describe('Phase2Store factory & Phase2PostgresStore unit tests', () => {
   });
 });
 
-describe('PostgreSQL migration runner (001..005)', () => {
-  it('discovers 001..005 in order, supports dry-run, and fails closed without DB env vars', async () => {
+describe('PostgreSQL migration runner (001..008)', () => {
+  it('discovers 001..008 in order, supports dry-run, and fails closed without DB env vars', async () => {
     const { discoverMigrations, runMigrations } = await import('../scripts/run-migrations.js');
     const migrations = discoverMigrations();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      ['001', '002', '003', '004', '005']
+      ['001', '002', '003', '004', '005', '006', '007', '008']
     );
 
     const dry = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(dry.dryRun, true);
-    assert.equal(dry.total, 5);
+    assert.equal(dry.total, 8);
     assert.deepEqual(dry.applied, []);
 
     await assert.rejects(
@@ -252,7 +252,7 @@ describe('PostgreSQL migration runner (001..005)', () => {
     );
   });
 
-  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..005', async () => {
+  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..008', async () => {
     const { runMigrations } = await import('../scripts/run-migrations.js');
     const adapter = new PostgresNodeAdapter({
       connectionString: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid',
@@ -265,7 +265,32 @@ describe('PostgreSQL migration runner (001..005)', () => {
 
     (pool as any).connect = async () => ({
       query: async (sql: string) => {
-        if (sql.includes("to_regclass('public.schema_migrations')")) {
+        if (sql.includes('current_database()')) {
+          return {
+            rows: [
+              {
+                db_name: 'veriq_hybrid',
+                schema_name: 'public',
+                db_user: 'veriq_admin',
+                neon_project_id: 'proj_test',
+                neon_branch_id: 'br_test',
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (
+          sql.startsWith('SET lock_timeout =') ||
+          sql.startsWith('SET statement_timeout =') ||
+          sql === 'RESET lock_timeout;' ||
+          sql === 'RESET statement_timeout;'
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (
+          sql.includes("to_regclass('public.schema_migrations')") &&
+          !sql.includes('INSERT INTO public.schema_migrations')
+        ) {
           return { rows: [{ tbl: 'schema_migrations' }], rowCount: 1 };
         }
         if (sql.includes('SELECT version FROM public.schema_migrations')) {
@@ -280,24 +305,39 @@ describe('PostgreSQL migration runner (001..005)', () => {
         if (sql.includes("'003'")) appliedVersions.add('003');
         if (sql.includes("'004'")) appliedVersions.add('004');
         if (sql.includes("'005'")) appliedVersions.add('005');
+        if (sql.includes("'006'")) appliedVersions.add('006');
+        if (sql.includes("'007'")) appliedVersions.add('007');
+        if (sql.includes("'008'")) appliedVersions.add('008');
         return { rows: [], rowCount: 0 };
       },
       release: () => {},
     });
 
     try {
-      const res = await runMigrations({ adapter });
+      const res = await runMigrations({
+        adapter,
+        env: {
+          DATABASE_URL: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid?sslmode=verify-full',
+          VERIQ_MIGRATION_ALLOWED_HOST: '127.0.0.1',
+          VERIQ_MIGRATION_BLOCKED_HOSTS: 'ep-blocked-prod.us-east-2.aws.neon.tech',
+          VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: 'proj_test',
+          VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: 'br_test',
+          VERIQ_MIGRATION_LOCK_TIMEOUT_MS: '5000',
+          VERIQ_MIGRATION_STATEMENT_TIMEOUT_MS: '60000',
+          VERIQ_MIGRATION_CONFIRM: 'RUN_MIGRATIONS',
+        } as NodeJS.ProcessEnv,
+      });
       assert.equal(res.dryRun, false);
       assert.equal(res.skipped.length, 2);
-      assert.equal(res.applied.length, 3);
-      assert.equal(sqlExecutedCount, 3);
+      assert.equal(res.applied.length, 6);
+      assert.equal(sqlExecutedCount, 6);
       assert.deepEqual(
         res.skipped.map((f) => f.slice(0, 3)),
         ['001', '002']
       );
       assert.deepEqual(
         res.applied.map((f) => f.slice(0, 3)),
-        ['003', '004', '005']
+        ['003', '004', '005', '006', '007', '008']
       );
     } finally {
       pool.connect = origConnect;

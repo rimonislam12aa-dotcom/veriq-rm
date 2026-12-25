@@ -1,0 +1,66 @@
+name: VERIQ Neon Migration-Test Read-Only Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neon-test-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  neon-test-audit:
+    name: Neon Migration-Test Read-Only Audit
+    runs-on: ubuntu-latest
+    environment: migration-test
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Production build verification
+        run: npm run build
+
+      - name: Verify release readiness & bundle hygiene
+        run: npm run release:check -- --require-dist
+
+      - name: Execute strictly read-only Neon migration-test audit
+        env:
+          ADMIN_DIRECT_DATABASE_URL: ${{ secrets.ADMIN_DIRECT_DATABASE_URL }}
+          VERIQ_HISTORY_LIVE_ALLOWED_HOST: ${{ vars.VERIQ_HISTORY_LIVE_ALLOWED_HOST }}
+          VERIQ_HISTORY_LIVE_BLOCKED_HOSTS: ${{ vars.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS }}
+          VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
+          VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
+          PGSSLMODE: 'verify-full'
+        run: |
+          set -euo pipefail
+
+          if [ -n "${ADMIN_DIRECT_DATABASE_URL:-}" ]; then
+            printf '::add-mask::%s\n' "$ADMIN_DIRECT_DATABASE_URL"
+          fi
+
+          node --import tsx scripts/audit-neon-history-role.ts

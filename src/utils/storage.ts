@@ -2,6 +2,8 @@ import type { HistoryEntry, InvestigationReport, Language, WebSearchResponse } f
 
 const HISTORY_KEY = 'veriq_local_history_v1';
 const LANGUAGE_KEY = 'veriq_ui_language_v1';
+const LEGACY_MIGRATION_KEY = 'veriq_history_migration_v1';
+const PENDING_IDS_KEY = 'veriq_pending_history_ids_v1';
 const MAX_HISTORY_ITEMS = 15;
 
 export function loadSavedLanguage(): Language {
@@ -86,6 +88,101 @@ export function clearAllHistory(): HistoryEntry[] {
     // ignore
   }
   return [];
+}
+
+export function removeHistoryItem(entryId: string): HistoryEntry[] {
+  const updated = loadHistory().filter((item) => item.id !== entryId);
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore
+  }
+  return updated;
+}
+
+export function replaceLocalHistory(entries: HistoryEntry[]): HistoryEntry[] {
+  const bounded = entries.slice(0, MAX_HISTORY_ITEMS);
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(bounded));
+  } catch {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(bounded.slice(0, 5)));
+    } catch {
+      // ignore
+    }
+  }
+  return bounded;
+}
+
+export function loadLegacyMigrationDone(): boolean {
+  try {
+    return localStorage.getItem(LEGACY_MIGRATION_KEY) === 'done';
+  } catch {
+    return false;
+  }
+}
+
+export function markLegacyMigrationDone(): void {
+  try {
+    localStorage.setItem(LEGACY_MIGRATION_KEY, 'done');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function resetLegacyMigrationFlag(): void {
+  try {
+    localStorage.removeItem(LEGACY_MIGRATION_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadPendingHistoryIds(): string[] {
+  try {
+    const raw = localStorage.getItem(PENDING_IDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addPendingHistoryId(entryId: string): string[] {
+  const trimmed = entryId.trim();
+  if (!trimmed) return loadPendingHistoryIds();
+  const next = Array.from(new Set([trimmed, ...loadPendingHistoryIds()])).slice(0, 50);
+  try {
+    localStorage.setItem(PENDING_IDS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+export function removePendingHistoryId(entryId: string): string[] {
+  const next = loadPendingHistoryIds().filter((id) => id !== entryId);
+  try {
+    if (next.length === 0) {
+      localStorage.removeItem(PENDING_IDS_KEY);
+    } else {
+      localStorage.setItem(PENDING_IDS_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+export function clearPendingHistoryIds(): void {
+  try {
+    localStorage.removeItem(PENDING_IDS_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function formatReportAsMarkdown(report: InvestigationReport): string {

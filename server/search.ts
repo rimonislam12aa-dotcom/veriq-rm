@@ -39,6 +39,7 @@ import {
 } from './searchQuality.js';
 import { verifySourcesMetadataBatch } from './doiVerifier.js';
 import { safeServerFetch, VERIQ_CRAWLER_USER_AGENT } from './robotsCompliance.js';
+import { generateUuidV7 } from './services/idGenerator.js';
 import type { Language, SearchSourceItem, SourceCategory, WebSearchResponse } from '../src/types/veriq.js';
 
 export type { RawRetrievedSource } from './searchQuality.js';
@@ -122,7 +123,7 @@ function reconstructOpenAlexAbstract(inverted?: Record<string, number[]> | null)
     .slice(0, 900);
 }
 
-async function searchOpenAlex(query: string, limit = 6): Promise<RawRetrievedCandidate[]> {
+export async function searchOpenAlex(query: string, limit = 6): Promise<RawRetrievedCandidate[]> {
   const url = `https://api.openalex.org/works?search=${encodeURIComponent(
     query
   )}&per-page=${limit}&sort=relevance_score:desc`;
@@ -191,7 +192,7 @@ async function searchOpenAlex(query: string, limit = 6): Promise<RawRetrievedCan
   }
 }
 
-async function searchCrossRef(query: string, limit = 5): Promise<RawRetrievedCandidate[]> {
+export async function searchCrossRef(query: string, limit = 5): Promise<RawRetrievedCandidate[]> {
   const url = `https://api.crossref.org/works?query=${encodeURIComponent(
     query
   )}&rows=${limit}&sort=relevance&order=desc`;
@@ -268,7 +269,7 @@ function decodeXmlEntities(text: string): string {
     .trim();
 }
 
-async function searchGoogleNewsRss(
+export async function searchGoogleNewsRss(
   query: string,
   lang: 'en' | 'bn',
   limit = 6,
@@ -337,7 +338,7 @@ async function searchGoogleNewsRss(
   }
 }
 
-async function searchWikipedia(
+export async function searchWikipedia(
   query: string,
   lang: 'en' | 'bn',
   limit = 3
@@ -824,7 +825,7 @@ CRITICAL: Do NOT invent new source IDs or modify original titles/URLs.`,
     });
 
     const result: WebSearchResponse = {
-      id: `srch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: generateUuidV7(),
       query,
       detectedLanguage,
       responseLanguage,

@@ -22,6 +22,10 @@ import {
   calibrateEvidenceClassification,
   evaluateSourceReliability,
 } from './sourceReliability.js';
+import {
+  generateUuidV7,
+  preserveOrGenerateEntryId,
+} from './services/idGenerator.js';
 import type {
   AssessmentLabel,
   AssistantMessage,
@@ -597,7 +601,7 @@ INSTRUCTIONS FOR STRUCTURED 8-STEP INVESTIGATION:
   );
 
   const finalReport: InvestigationReport = {
-    id: `inv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: generateUuidV7(),
     query,
     detectedLanguage,
     reportLanguage,
@@ -738,6 +742,7 @@ ${JSON.stringify(translatablePayload)}`,
 
   const translatedReport: InvestigationReport = {
     ...report,
+    id: preserveOrGenerateEntryId(report.id),
     reportLanguage: targetLanguage,
     questionAnalysis: translated.questionAnalysis ?? report.questionAnalysis,
     assessmentRationale: translated.assessmentRationale ?? report.assessmentRationale,
@@ -948,7 +953,7 @@ INSTRUCTIONS:
   ]);
 
   return {
-    id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: generateUuidV7(),
     role: 'assistant',
     content: parsed.answer ?? '',
     sourceIdsCited: sanitizeSourceIds(parsed.sourceIdsCited, validAllIds),

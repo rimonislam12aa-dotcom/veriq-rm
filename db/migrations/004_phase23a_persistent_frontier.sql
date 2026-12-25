@@ -10,8 +10,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('veriq_schema_migrations', 0));
 DO $$
 BEGIN
   IF to_regclass('public.crawl_urls') IS NULL
-     OR to_regclass('public.crawl_jobs') IS NULL
-     OR to_regprocedure('public.veriq_set_updated_at()') IS NULL THEN
+     OR to_regclass('public.crawl_jobs') IS NULL THEN
     RAISE EXCEPTION
       'Prerequisites missing: apply 001, 002, and 003 migrations before 004_phase23a_persistent_frontier.sql.';
   END IF;
@@ -32,7 +31,27 @@ DO $$
 DECLARE
   v_con_name TEXT;
 BEGIN
+  -- Ensure shared updated_at trigger function exists with SECURITY INVOKER and fixed search_path
+  EXECUTE $ddl$
+    CREATE OR REPLACE FUNCTION public.veriq_set_updated_at()
+    RETURNS TRIGGER
+    LANGUAGE plpgsql
+    SECURITY INVOKER
+    SET search_path = pg_catalog, public
+    AS $fn$
+    BEGIN
+      NEW.updated_at = NOW();
+      RETURN NEW;
+    END;
+    $fn$;
+  $ddl$;
+
   IF EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = '004') THEN
+    IF to_regclass('public.crawler_workers') IS NOT NULL THEN
+      CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at
+        BEFORE UPDATE ON public.crawler_workers
+        FOR EACH ROW EXECUTE FUNCTION public.veriq_set_updated_at();
+    END IF;
     RAISE NOTICE 'Migration 004 already recorded in schema_migrations — skipping duplicate execution.';
     RETURN;
   END IF;
@@ -113,8 +132,7 @@ BEGIN
   CREATE INDEX IF NOT EXISTS idx_crawler_workers_heartbeat
     ON public.crawler_workers (status, last_heartbeat_at DESC);
 
-  DROP TRIGGER IF EXISTS trg_crawler_workers_updated_at ON public.crawler_workers;
-  CREATE TRIGGER trg_crawler_workers_updated_at
+  CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at
     BEFORE UPDATE ON public.crawler_workers
     FOR EACH ROW EXECUTE FUNCTION public.veriq_set_updated_at();
 

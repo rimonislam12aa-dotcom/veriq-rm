@@ -42,7 +42,10 @@ jobs:
       - name: Validate PostgreSQL verification shell script syntax
         run: bash -n scripts/verify-pg16.sh
 
-      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (11 files)
+      - name: Run connection-free static migration dry-run check
+        run: node --import tsx scripts/run-migrations.ts --dry-run
+
+      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (23 files)
         run: |
           npx tsx --test \
             tests/searchQuality.test.ts \
@@ -55,7 +58,19 @@ jobs:
             tests/corpusIntegration.test.ts \
             tests/crossServiceCompatibility.test.ts \
             tests/evidenceIntelligence.test.ts \
-            tests/healthEndpoint.test.ts
+            tests/healthEndpoint.test.ts \
+            tests/migrationSafetyGuard.test.ts \
+            tests/phase2PostgresStore.test.ts \
+            tests/historyPersistence.test.ts \
+            tests/coreServices.test.ts \
+            tests/identitySessionLifecycle.test.ts \
+            tests/backgroundJobs.test.ts \
+            tests/unifiedEventAudit.test.ts \
+            tests/apiOrchestration.test.ts \
+            tests/evidenceEngine.test.ts \
+            tests/semanticReasoning.test.ts \
+            tests/evaluationCalibration.test.ts \
+            tests/phase4UnifiedIntegration.test.ts
 
       - name: Run offline Python crawler, worker, metadata, robots & adapter tests (5 files)
         run: |

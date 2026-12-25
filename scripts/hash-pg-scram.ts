@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import readline from 'node:readline/promises';
-import { stdin as input, stdout as output } from 'node:process';
+import { stdin as input } from 'node:process';
+import { Writable } from 'node:stream';
 
 const PLACEHOLDER_RE = /^(?:MY_|CHANGE_ME|REPLACE_|EXAMPLE_|dev-secret|secret123|password|admin123)/i;
 const SCRAM_ITERATIONS = 4096;
@@ -37,18 +38,30 @@ export function buildPgScramSha256Verifier(password: string, salt?: Buffer): str
   return `SCRAM-SHA-256$${SCRAM_ITERATIONS}:${saltBytes.toString('base64')}$${storedKey.toString('base64')}:${serverKey.toString('base64')}`;
 }
 
+async function promptSecretFromStdin(): Promise<string> {
+  process.stderr.write('Enter PostgreSQL role password (>= 12 chars): ');
+  const mutedOutput = new Writable({
+    write(_chunk, _encoding, callback) {
+      callback();
+    },
+  });
+  const rl = readline.createInterface({
+    input,
+    output: mutedOutput,
+    terminal: Boolean(input.isTTY),
+  });
+  try {
+    const answer = await rl.question('');
+    process.stderr.write('\n');
+    return answer;
+  } finally {
+    rl.close();
+  }
+}
+
 async function main() {
   const envPass = process.env.VERIQ_PG_PASSWORD_INPUT;
-  let password = envPass ?? '';
-
-  if (!password) {
-    const rl = readline.createInterface({ input, output });
-    try {
-      password = await rl.question('Enter PostgreSQL role password (>= 12 chars): ');
-    } finally {
-      rl.close();
-    }
-  }
+  const password = envPass ?? (await promptSecretFromStdin());
 
   const verifier = buildPgScramSha256Verifier(password.trim());
   console.log(verifier);

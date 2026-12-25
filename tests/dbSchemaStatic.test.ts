@@ -368,6 +368,14 @@ test('Phase 2.3A migration defines persistent frontier columns, crawler_workers 
   assert.match(mig004, /CREATE TABLE IF NOT EXISTS public\.crawler_workers/i);
   assert.match(mig004, /idx_crawl_urls_frontier_eligible/i);
   assert.match(mig004, /idx_crawl_urls_processing_lease/i);
+  assert.match(
+    mig004,
+    /CREATE OR REPLACE FUNCTION public\.veriq_set_updated_at\(\)\s+RETURNS TRIGGER\s+LANGUAGE plpgsql\s+SECURITY INVOKER\s+SET search_path = pg_catalog,\s*public/is
+  );
+  assert.match(
+    mig004,
+    /CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at\s+BEFORE UPDATE ON public\.crawler_workers\s+FOR EACH ROW EXECUTE FUNCTION public\.veriq_set_updated_at\(\);/is
+  );
   assert.match(mig004, /GRANT SELECT, INSERT, UPDATE ON TABLE public\.crawler_workers TO veriq_crawler_rw/i);
   assert.match(mig004, /REVOKE ALL ON TABLE public\.crawler_workers FROM veriq_api_ro/i);
   assert.match(mig004, /GRANT SELECT ON TABLE public\.crawler_workers TO veriq_api_admin/i);
@@ -377,6 +385,7 @@ test('Phase 2.3A migration defines persistent frontier columns, crawler_workers 
   assert.match(verifyScript, /004_phase23a_persistent_frontier\.sql/);
   assert.match(verifyScript, /crawler_workers[\s\S]*veriq_api_ro/);
   assert.match(verifyScript, /veriq_api_admin[\s\S]*crawler_workers/);
+  assert.match(verifyScript, /trg_crawler_workers_updated_at/);
 });
 
 test('Phase 2.3B migration defines fetched_url, authors_json, metadata_json, constraints, and verification wiring', () => {
@@ -392,6 +401,14 @@ test('Phase 2.3B migration defines fetched_url, authors_json, metadata_json, con
 
   assert.doesNotMatch(mig005, /SECURITY\s+DEFINER/i);
   assert.match(mig005, /to_regclass\('public\.documents'\)\s+IS NULL/i);
+  assert.match(
+    mig005,
+    /CREATE OR REPLACE FUNCTION public\.veriq_set_updated_at\(\)\s+RETURNS TRIGGER\s+LANGUAGE plpgsql\s+SECURITY INVOKER\s+SET search_path = pg_catalog,\s*public/is
+  );
+  assert.match(
+    mig005,
+    /CREATE OR REPLACE TRIGGER trg_crawler_workers_updated_at\s+BEFORE UPDATE ON public\.crawler_workers\s+FOR EACH ROW EXECUTE FUNCTION public\.veriq_set_updated_at\(\);/is
+  );
   assert.match(mig005, /fetched_url\s+TEXT/i);
   assert.match(mig005, /authors_json\s+JSONB\s+NOT NULL\s+DEFAULT\s+'\[\]'::jsonb/i);
   assert.match(mig005, /metadata_json\s+JSONB/i);
@@ -402,7 +419,53 @@ test('Phase 2.3B migration defines fetched_url, authors_json, metadata_json, con
 
   const verifyScript = readRepoFile('scripts/verify-pg16.sh');
   assert.match(verifyScript, /005_phase23b_metadata_enrichment\.sql/);
-  assert.match(verifyScript, /001,002,003,004,005/);
+  assert.match(verifyScript, /006_anonymous_investigation_history\.sql/);
+  assert.match(verifyScript, /007_background_jobs\.sql/);
+  assert.match(verifyScript, /008_durable_event_outbox\.sql/);
+  assert.match(verifyScript, /001,002,003,004,005,006,007,008/);
+  assert.match(verifyScript, /RESTORED_MIGS="\s*=\s*"\$\{#MIGRATION_FILES\[@\]\}"|\[ "\$RESTORED_MIGS" = "\$\{#MIGRATION_FILES\[@\]\}" \]/);
+});
+
+test('Phase 4 migration 007 defines background_jobs schema, constraints, indexes, least privilege, and rollback docs', () => {
+  const mig007 = readRepoFile('db/migrations/007_background_jobs.sql');
+  assertBalancedSqlTokens(mig007, '007_background_jobs.sql');
+
+  const lockIdx = mig007.search(/SELECT\s+pg_advisory_xact_lock\(hashtextextended\('veriq_schema_migrations',\s*0\)\);/i);
+  const versionCheckIdx = mig007.search(/IF EXISTS\s*\(\s*SELECT 1 FROM public\.schema_migrations WHERE version = '007'\s*\)/i);
+  assert.ok(lockIdx > 0, '007 must acquire advisory lock');
+  assert.ok(lockIdx < versionCheckIdx, 'advisory lock must precede version 007 check');
+  assert.doesNotMatch(mig007, /SECURITY\s+DEFINER/i);
+
+  assert.match(mig007, /CREATE TABLE IF NOT EXISTS public\.background_jobs/i);
+  assert.match(mig007, /ROLLBACK DOCUMENTATION:/i);
+  assert.match(mig007, /idx_background_jobs_idempotency_unique/i);
+  assert.match(mig007, /idx_background_jobs_active_dedup/i);
+  assert.match(mig007, /idx_background_jobs_claimable/i);
+  assert.match(mig007, /idx_background_jobs_stale_leases/i);
+  assert.match(mig007, /trg_background_jobs_updated_at/i);
+  assert.match(mig007, /'007',\s*'007_background_jobs\.sql'/i);
+});
+
+test('Phase 5 migration 008 defines domain_events outbox without assuming 007', () => {
+  const mig008 = readRepoFile('db/migrations/008_durable_event_outbox.sql');
+  assertBalancedSqlTokens(mig008, '008_durable_event_outbox.sql');
+
+  const lockIdx = mig008.search(/SELECT\s+pg_advisory_xact_lock\(hashtextextended\('veriq_schema_migrations',\s*0\)\);/i);
+  const versionCheckIdx = mig008.search(/IF EXISTS\s*\(\s*SELECT 1 FROM public\.schema_migrations WHERE version = '008'\s*\)/i);
+  assert.ok(lockIdx > 0, '008 must acquire advisory lock');
+  assert.ok(lockIdx < versionCheckIdx, 'advisory lock must precede version 008 check');
+  assert.doesNotMatch(mig008, /SECURITY\s+DEFINER/i);
+  assert.doesNotMatch(mig008, /REFERENCES\s+public\.background_jobs/i);
+  assert.doesNotMatch(mig008, /VALUES\s*\([^)]*'007'/i);
+
+  assert.match(mig008, /CREATE TABLE IF NOT EXISTS public\.domain_events/i);
+  assert.match(mig008, /ROLLBACK DOCUMENTATION:/i);
+  assert.match(mig008, /idx_domain_events_idempotency_unique/i);
+  assert.match(mig008, /idx_domain_events_claimable/i);
+  assert.match(mig008, /idx_domain_events_stale_leases/i);
+  assert.match(mig008, /idx_domain_events_correlation/i);
+  assert.match(mig008, /trg_domain_events_updated_at/i);
+  assert.match(mig008, /'008',\s*'008_durable_event_outbox\.sql'/i);
 });
 
 
