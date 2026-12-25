@@ -3,7 +3,11 @@ import http from 'node:http';
 import { describe, it } from 'node:test';
 import { z } from 'zod';
 import { createVeriqApp } from '../server.js';
-import type { Language } from '../src/types/veriq.js';
+import type {
+  runIntelligentWebSearchWithMeta,
+  SearchExecutionResult,
+} from '../server/search.js';
+import type { Language, WebSearchResponse } from '../src/types/veriq.js';
 import { DomainResolutionError } from '../server/services/domainResolver.js';
 import { CORRELATION_HEADER } from '../server/services/eventRegistry.js';
 import { generateUuidV7, isUuidV7 } from '../server/services/idGenerator.js';
@@ -22,7 +26,6 @@ import {
   UnauthorizedError,
   UnsupportedMediaTypeError,
   ValidationError,
-  ServiceUnavailableError,
   classifyError,
 } from '../server/services/api/apiError.js';
 import {
@@ -419,38 +422,48 @@ describe('VERIQ Request Validation Middleware', () => {
 });
 
 describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => {
-  async function startTestApp(overrides?: { runSearch?: any }) {
-    const defaultMockRunSearch = async (query: string, language?: Language) => ({
-      data: {
+  async function startTestApp(overrides?: {
+    runSearch?: typeof runIntelligentWebSearchWithMeta;
+  }) {
+    const defaultMockRunSearch: typeof runIntelligentWebSearchWithMeta = async (
+      query: string,
+      language?: Language
+    ): Promise<SearchExecutionResult> => {
+      const responseLanguage: Language = language ?? 'en';
+      const data: WebSearchResponse = {
         id: generateUuidV7(),
         query,
         detectedLanguage: 'en',
-        responseLanguage: language ?? 'en',
+        responseLanguage,
         createdAt: new Date().toISOString(),
         searchQueriesExecuted: [query],
-        overview: `Deterministic test overview for query: ${query}`,
-        keyTakeaways: ['Key takeaway 1', 'Key takeaway 2'],
+        overview: `Deterministic offline API contract fixture for query: ${query}`,
+        keyTakeaways: ['Deterministic fixture takeaway'],
         sources: [
           {
             id: 'src-1',
-            originalTitle: 'Test Source Title',
-            url: 'https://www.who.int/test-source',
-            domain: 'who.int',
-            category: 'institutional',
+            originalTitle: 'Offline Contract Fixture Source',
+            url: 'https://example.org/veriq-offline-fixture',
+            domain: 'example.org',
+            category: 'Other Web Source',
             publicationDate: '2026-01-01',
-            snippet: 'Test snippet proving verified institutional source.',
-            relevanceNote: 'Directly supports verification.',
-            reliabilityTier: 'tier1',
-            verificationStatus: 'verified',
+            snippet: 'Offline test fixture payload (not real-world evidence).',
+            relevanceNote: 'Used solely to verify HTTP API contract & envelope.',
+            reliabilityTier: 'priority_4_other',
+            verificationStatus: 'unverified',
           },
         ],
-      },
-      cacheHit: false,
-      ageSeconds: 0,
-      ttlRemainingSeconds: 1200,
-      modelUsed: 'gemini-2.5-flash',
-      usedFallback: false,
-    });
+      };
+
+      return {
+        data,
+        cacheHit: false,
+        ageSeconds: 0,
+        ttlRemainingSeconds: 1200,
+        modelUsed: 'offline-contract-mock',
+        usedFallback: false,
+      };
+    };
 
     const veriq = await createVeriqApp({
       skipFrontendMiddleware: true,
@@ -465,8 +478,12 @@ describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => 
       baseUrl,
       async close() {
         await new Promise<void>((resolve) => server.close(() => resolve()));
-        if (typeof (veriq.store as any)?.close === 'function') {
-          await (veriq.store as any).close();
+        await veriq.jobService.stopWorker();
+        if (typeof (veriq.historyStore as { close?: () => void })?.close === 'function') {
+          (veriq.historyStore as { close: () => void }).close();
+        }
+        if (typeof (veriq.store as { close?: () => void | Promise<void> })?.close === 'function') {
+          await (veriq.store as { close: () => void | Promise<void> }).close();
         }
       },
     };
@@ -561,9 +578,9 @@ describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => 
     }
   });
 
-  it('returns standardized 503 when upstream search provider throws an error', async () => {
-    const failingRunSearch = async () => {
-      throw new ServiceUnavailableError('Gemini upstream service unavailable');
+  it('returns standardized 503 when upstream search provider throws an unavailable error', async () => {
+    const failingRunSearch: typeof runIntelligentWebSearchWithMeta = async () => {
+      throw new Error('503 UNAVAILABLE: upstream search provider overloaded');
     };
     const testApp = await startTestApp({ runSearch: failingRunSearch });
     try {
@@ -578,7 +595,8 @@ describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => 
       assert.equal(res.status, 503);
       const json = await res.json();
       assert.equal(json.ok, false);
-      assert.equal(json.code, 'SERVICE_UNAVAILABLE');
+      assert.equal(json.code, 'MODEL_UNAVAILABLE');
+      assert.ok(json.correlationId);
     } finally {
       await testApp.close();
     }
