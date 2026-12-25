@@ -30,6 +30,7 @@ import {
 } from '../evidence/index.js';
 import {
   applyHistoryResponseHeaders,
+  logSafeHistoryPersistenceFailure,
   type HistoryPersistenceService,
 } from '../historyPersistence.js';
 import type { IdentityService } from '../identityService.js';
@@ -170,6 +171,10 @@ export class ApiOrchestrator {
     return this.isShuttingDown;
   }
 
+  public getEnvProvider(): () => NodeJS.ProcessEnv {
+    return this.getEnv;
+  }
+
   private incrementInFlight(): void {
     this.inFlightRequests += 1;
   }
@@ -229,8 +234,19 @@ export class ApiOrchestrator {
       // Fault-isolated history persistence
       try {
         await this.historyService.persistSearchOutcome(req, res, result.data);
-      } catch {
-        // Persistent history degradation must never drop search responses
+      } catch (persistErr) {
+        logSafeHistoryPersistenceFailure(
+          'api_orchestrator.search',
+          persistErr,
+          this.historyService.backend
+        );
+        if (!res.headersSent) {
+          applyHistoryResponseHeaders(res, {
+            persisted: false,
+            status: 'database_error',
+            backend: this.historyService.backend,
+          });
+        }
       }
 
       await this.eventService.emitSafe({
@@ -334,8 +350,19 @@ export class ApiOrchestrator {
       // Fault-isolated history persistence
       try {
         await this.historyService.persistInvestigationOutcome(req, res, report.data);
-      } catch {
-        // Persistent history degradation must never drop investigation report
+      } catch (persistErr) {
+        logSafeHistoryPersistenceFailure(
+          'api_orchestrator.investigate',
+          persistErr,
+          this.historyService.backend
+        );
+        if (!res.headersSent) {
+          applyHistoryResponseHeaders(res, {
+            persisted: false,
+            status: 'database_error',
+            backend: this.historyService.backend,
+          });
+        }
       }
 
       await this.eventService.emitSafe({
@@ -843,6 +870,7 @@ export function registerGracefulShutdown(
 export interface CreateOrchestratedApiRouterOptions {
   version?: ApiVersion;
   heavyLimiter?: ReturnType<typeof createRateLimiter>;
+  getEnv?: () => NodeJS.ProcessEnv;
 }
 
 /**
@@ -854,13 +882,14 @@ export function createOrchestratedApiRouter(
   options?: CreateOrchestratedApiRouterOptions
 ): Router {
   const router = express.Router();
+  const getEnv = options?.getEnv ?? orchestrator.getEnvProvider();
   const heavyLimiter =
     options?.heavyLimiter ?? createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
 
   // 1. Mount RequestContext middleware
   router.use(
     requestContextMiddleware({
-      getEnv: () => process.env,
+      getEnv,
       sessionLifecycle: orchestrator.sessionLifecycle,
       resolveSession: true,
     })

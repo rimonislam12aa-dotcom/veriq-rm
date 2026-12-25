@@ -45,6 +45,9 @@ import {
   SearchRequestSchema,
   validateRequest,
 } from '../server/services/api/apiValidation.js';
+import { createOrchestratedApiRouter } from '../server/services/api/apiOrchestrator.js';
+import { createEvidenceIntelligenceService } from '../server/services/evidence/evidenceIntelligenceService.js';
+import { createUnifiedVerificationWorkflow } from '../server/services/unifiedWorkflow.js';
 
 function makeEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
@@ -613,5 +616,264 @@ describe('VERIQ Full HTTP Server Orchestration & Backward Compatibility', () => 
       await testApp.close();
     }
   });
+
+  it('logs sanitized diagnostics and always applies fallback X-VERIQ-History-* headers when persistence throws in orchestrator, evidence engine, and unified workflow', async () => {
+    const secretDsn =
+      'postgresql://veriq_api_history:LeakCheckPw!@ep-private-999.neon.tech/neondb?sslmode=verify-full';
+    const throwingErr = Object.assign(new Error(`boom ${secretDsn}`), { code: '42501' });
+
+    const veriq = await createVeriqApp({
+      skipFrontendMiddleware: true,
+      getEnv: () => makeEnv(),
+      runSearch: async (query: string) => ({
+        data: {
+          id: generateUuidV7(),
+          query,
+          detectedLanguage: 'en',
+          responseLanguage: 'en',
+          createdAt: new Date().toISOString(),
+          searchQueriesExecuted: [query],
+          overview: 'Fallback header test overview',
+          keyTakeaways: ['Takeaway'],
+          sources: [],
+        },
+        cacheHit: false,
+        ageSeconds: 0,
+        ttlRemainingSeconds: 1200,
+        modelUsed: 'mock-search',
+        usedFallback: false,
+      }),
+      runInvestigate: async (query: string) => ({
+        data: {
+          id: generateUuidV7(),
+          query,
+          detectedLanguage: 'en',
+          reportLanguage: 'en',
+          createdAt: new Date().toISOString(),
+          searchQueriesExecuted: [query],
+          questionAnalysis: { mainClaim: query, context: 'test', subtopics: [] },
+          assessment: 'Not Sufficiently Supported',
+          assessmentRationale: 'test',
+          sections: {
+            directAnswer: 'test',
+            supportingEvidence: [],
+            contradictingEvidence: [],
+            sourceAnalysis: [],
+            evidenceAssessment: {
+              strength: 'low',
+              limitations: 'none',
+              sourceIndependence: 'none',
+              agreementAndDisagreement: 'none',
+              unresolvedQuestions: [],
+            },
+            finalAssessment: 'test',
+          },
+          evidenceMap: { nodes: [], edges: [] },
+          processTrace: [],
+        },
+        cacheHit: false,
+        ageSeconds: 0,
+        ttlRemainingSeconds: 1200,
+        modelUsed: 'mock-inv',
+        usedFallback: false,
+      }),
+    });
+
+    veriq.historyService.persistSearchOutcome = async () => {
+      throw throwingErr;
+    };
+    veriq.historyService.persistInvestigationOutcome = async () => {
+      throw throwingErr;
+    };
+
+    const warnLogs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnLogs.push(args.map((a) => String(a)).join(' '));
+    };
+
+    const server = http.createServer(veriq.app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    try {
+      // 1. /api/v1/search catch path preserves 200 contract and applies fallback history headers
+      const searchRes = await fetch(`${baseUrl}/api/v1/search`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'VERIQ-Client',
+        },
+        body: JSON.stringify({ query: 'Fallback search header test' }),
+      });
+      assert.equal(searchRes.status, 200);
+      assert.equal(searchRes.headers.get('x-veriq-history-persisted'), 'false');
+      assert.equal(searchRes.headers.get('x-veriq-history-status'), 'database_error');
+      assert.equal(searchRes.headers.get('x-veriq-history-backend'), 'sqlite');
+      const searchJson = (await searchRes.json()) as { ok: boolean };
+      assert.equal(searchJson.ok, true);
+
+      // 2. /api/v1/investigate catch path preserves 200 contract and applies fallback history headers
+      const invRes = await fetch(`${baseUrl}/api/v1/investigate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'VERIQ-Client',
+        },
+        body: JSON.stringify({ query: 'Fallback investigate header test' }),
+      });
+      assert.equal(invRes.status, 200);
+      assert.equal(invRes.headers.get('x-veriq-history-persisted'), 'false');
+      assert.equal(invRes.headers.get('x-veriq-history-status'), 'database_error');
+      assert.equal(invRes.headers.get('x-veriq-history-backend'), 'sqlite');
+
+      // 3. EvidenceIntelligenceService.verifyClaim catch path applies fallback headers without crashing
+      const evidenceHeaders: Record<string, string> = {};
+      const evidenceService = createEvidenceIntelligenceService({
+        collector: {
+          collect: async () => ({
+            candidates: [],
+            queryExecuted: 'test claim',
+            retrievedAt: new Date().toISOString(),
+            providerStatuses: [],
+          }),
+        } as never,
+        historyService: veriq.historyService,
+      });
+      await evidenceService.verifyClaim('Evidence persistence failure test claim', {
+        req: { headers: { 'x-requested-with': 'VERIQ-Client' } } as never,
+        res: {
+          headersSent: false,
+          setHeader(name: string, val: string) {
+            evidenceHeaders[name.toLowerCase()] = val;
+          },
+        } as never,
+      });
+      assert.equal(evidenceHeaders['x-veriq-history-persisted'], 'false');
+      assert.equal(evidenceHeaders['x-veriq-history-status'], 'database_error');
+      assert.equal(evidenceHeaders['x-veriq-history-backend'], 'sqlite');
+
+      // 4. UnifiedVerificationWorkflow catch path applies fallback headers and returns generic failure
+      const workflowHeaders: Record<string, string> = {};
+      const workflow = createUnifiedVerificationWorkflow({
+        evidenceEngine: evidenceService,
+        historyService: veriq.historyService,
+        runSearchBundle: async () => ({
+          sources: [],
+          searchQueriesExecuted: ['workflow test'],
+          institutionalStatus: [],
+          qualitySummary: { duplicatesRemovedCount: 0 } as never,
+        } as never),
+      });
+      const wfResult = await workflow.runUnifiedInvestigation({
+        query: 'Unified workflow persistence failure test',
+        req: { headers: { 'x-requested-with': 'VERIQ-Client' } } as never,
+        res: {
+          headersSent: false,
+          setHeader(name: string, val: string) {
+            workflowHeaders[name.toLowerCase()] = val;
+          },
+        } as never,
+      });
+      assert.equal(wfResult.historyPersistence?.persisted, false);
+      assert.equal(wfResult.historyPersistence?.status, 'database_error');
+      assert.equal(wfResult.historyPersistence?.errorCode, 'HISTORY_STORAGE_UNAVAILABLE');
+      assert.equal(workflowHeaders['x-veriq-history-persisted'], 'false');
+      assert.equal(workflowHeaders['x-veriq-history-status'], 'database_error');
+      assert.equal(workflowHeaders['x-veriq-history-backend'], 'sqlite');
+
+      const combinedLogs = warnLogs.join('\n');
+      assert.ok(combinedLogs.includes('PG_42501_PERMISSION_DENIED'));
+      assert.ok(combinedLogs.includes('api_orchestrator.search'));
+      assert.ok(combinedLogs.includes('api_orchestrator.investigate'));
+      assert.ok(combinedLogs.includes('evidence_intelligence.verify'));
+      assert.ok(combinedLogs.includes('unified_workflow.investigate'));
+      assert.equal(combinedLogs.includes('LeakCheckPw!'), false);
+      assert.equal(combinedLogs.includes('ep-private-999.neon.tech'), false);
+      assert.equal(combinedLogs.includes('postgresql://'), false);
+    } finally {
+      console.warn = origWarn;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await veriq.jobService.stopWorker();
+      if (typeof (veriq.historyStore as { close?: () => void })?.close === 'function') {
+        (veriq.historyStore as { close: () => void }).close();
+      }
+      if (typeof (veriq.store as { close?: () => void | Promise<void> })?.close === 'function') {
+        await (veriq.store as { close: () => void | Promise<void> }).close();
+      }
+    }
+  });
+
+  it('createOrchestratedApiRouter propagates injected getEnv instead of hardcoding process.env', async () => {
+    let orchestratorEnvCalls = 0;
+    let routerOptionEnvCalls = 0;
+    const customEnv = makeEnv({ ALLOWED_ORIGINS: 'https://trusted-orchestrator.example' });
+
+    const veriq = await createVeriqApp({
+      skipFrontendMiddleware: true,
+      getEnv: () => {
+        orchestratorEnvCalls += 1;
+        return customEnv;
+      },
+    });
+
+    try {
+      const express = (await import('express')).default;
+
+      // 1. Default router inherits orchestrator.getEnvProvider()
+      const baselineCalls = orchestratorEnvCalls;
+      const app1 = express();
+      app1.use(express.json());
+      app1.use('/api/v1', createOrchestratedApiRouter(veriq.apiOrchestrator));
+      const srv1 = http.createServer(app1);
+      await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', () => resolve()));
+      try {
+        await fetch(
+          `http://127.0.0.1:${(srv1.address() as { port: number }).port}/api/v1/nonexistent`
+        );
+        assert.ok(
+          orchestratorEnvCalls > baselineCalls,
+          'Expected createOrchestratedApiRouter to call orchestrator getEnv provider'
+        );
+      } finally {
+        await new Promise<void>((resolve) => srv1.close(() => resolve()));
+      }
+
+      // 2. Explicit options.getEnv overrides orchestrator getEnv inside router middleware
+      const app2 = express();
+      app2.use(express.json());
+      app2.use(
+        '/api/v1',
+        createOrchestratedApiRouter(veriq.apiOrchestrator, {
+          getEnv: () => {
+            routerOptionEnvCalls += 1;
+            return customEnv;
+          },
+        })
+      );
+      const srv2 = http.createServer(app2);
+      await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', () => resolve()));
+      try {
+        await fetch(
+          `http://127.0.0.1:${(srv2.address() as { port: number }).port}/api/v1/nonexistent`
+        );
+        assert.ok(
+          routerOptionEnvCalls > 0,
+          'Expected createOrchestratedApiRouter to call options.getEnv when provided'
+        );
+      } finally {
+        await new Promise<void>((resolve) => srv2.close(() => resolve()));
+      }
+    } finally {
+      await veriq.jobService.stopWorker();
+      if (typeof (veriq.historyStore as { close?: () => void })?.close === 'function') {
+        (veriq.historyStore as { close: () => void }).close();
+      }
+      if (typeof (veriq.store as { close?: () => void | Promise<void> })?.close === 'function') {
+        await (veriq.store as { close: () => void | Promise<void> }).close();
+      }
+    }
+  });
 });
+
 

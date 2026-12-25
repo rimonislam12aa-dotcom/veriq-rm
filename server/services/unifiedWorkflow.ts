@@ -23,9 +23,11 @@ import type {
   ProviderCollectionStatus,
 } from './evidence/types.js';
 import type { EvidenceIntelligenceService } from './evidence/evidenceIntelligenceService.js';
-import type {
-  HistoryMutationResult,
-  HistoryPersistenceService,
+import {
+  applyHistoryResponseHeaders,
+  logSafeHistoryPersistenceFailure,
+  type HistoryMutationResult,
+  type HistoryPersistenceService,
 } from './historyPersistence.js';
 import { generateUuidV7 } from './idGenerator.js';
 
@@ -627,8 +629,13 @@ export class UnifiedVerificationWorkflow {
         input.res,
         report
       );
-    } catch {
-      return {
+    } catch (persistErr) {
+      logSafeHistoryPersistenceFailure(
+        'unified_workflow.investigate',
+        persistErr,
+        this.historyService.backend
+      );
+      const fallbackOutcome: HistoryMutationResult = {
         persisted: false,
         status: 'database_error',
         backend: this.historyService.backend,
@@ -636,6 +643,10 @@ export class UnifiedVerificationWorkflow {
         errorCode: 'HISTORY_STORAGE_UNAVAILABLE',
         message: 'Persistent history storage write failed.',
       };
+      if (!input.res.headersSent) {
+        applyHistoryResponseHeaders(input.res, fallbackOutcome);
+      }
+      return fallbackOutcome;
     }
   }
 

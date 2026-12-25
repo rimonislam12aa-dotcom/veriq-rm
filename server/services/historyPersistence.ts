@@ -108,6 +108,158 @@ export function applyHistoryResponseHeaders(
   res.setHeader('X-VERIQ-History-Status', outcome.status);
 }
 
+export type HistoryErrorCategory =
+  | 'permission_denied'
+  | 'missing_relation'
+  | 'auth_failed'
+  | 'missing_database'
+  | 'schema_mismatch'
+  | 'constraint_violation'
+  | 'invalid_input'
+  | 'connection_exhausted'
+  | 'server_unavailable'
+  | 'connection_error'
+  | 'postgres_error'
+  | 'not_configured'
+  | 'timeout'
+  | 'storage_error';
+
+export interface HistoryErrorDiagnostic {
+  /** Safe uppercase identifier (<= 80 chars) suitable for logs and strict event metadata */
+  diagnosticCode: string;
+  /** Safe coarse failure category */
+  category: HistoryErrorCategory;
+  /** Validated 5-char PostgreSQL SQLSTATE code when present, otherwise null */
+  sqlState: string | null;
+}
+
+const PG_SQLSTATE_RE = /^[0-9A-Z]{5}$/;
+
+const PG_SQLSTATE_MAP: Record<
+  string,
+  { diagnosticCode: string; category: HistoryErrorCategory }
+> = {
+  '42501': { diagnosticCode: 'PG_42501_PERMISSION_DENIED', category: 'permission_denied' },
+  '42P01': { diagnosticCode: 'PG_42P01_UNDEFINED_TABLE', category: 'missing_relation' },
+  '28P01': { diagnosticCode: 'PG_28P01_AUTH_FAILED', category: 'auth_failed' },
+  '28000': { diagnosticCode: 'PG_28000_INVALID_AUTH', category: 'auth_failed' },
+  '3D000': { diagnosticCode: 'PG_3D000_INVALID_CATALOG', category: 'missing_database' },
+  '42703': { diagnosticCode: 'PG_42703_UNDEFINED_COLUMN', category: 'schema_mismatch' },
+  '23505': { diagnosticCode: 'PG_23505_UNIQUE_VIOLATION', category: 'constraint_violation' },
+  '23514': { diagnosticCode: 'PG_23514_CHECK_VIOLATION', category: 'constraint_violation' },
+  '23503': { diagnosticCode: 'PG_23503_FK_VIOLATION', category: 'constraint_violation' },
+  '22P02': { diagnosticCode: 'PG_22P02_INVALID_SYNTAX', category: 'invalid_input' },
+  '53300': {
+    diagnosticCode: 'PG_53300_TOO_MANY_CONNECTIONS',
+    category: 'connection_exhausted',
+  },
+  '57P01': { diagnosticCode: 'PG_57P01_SERVER_UNAVAILABLE', category: 'server_unavailable' },
+  '57P02': { diagnosticCode: 'PG_57P02_SERVER_UNAVAILABLE', category: 'server_unavailable' },
+  '57P03': { diagnosticCode: 'PG_57P03_SERVER_UNAVAILABLE', category: 'server_unavailable' },
+  '08001': { diagnosticCode: 'PG_08001_CONNECTION_ERROR', category: 'connection_error' },
+  '08003': { diagnosticCode: 'PG_08003_CONNECTION_ERROR', category: 'connection_error' },
+  '08004': { diagnosticCode: 'PG_08004_CONNECTION_ERROR', category: 'connection_error' },
+  '08006': { diagnosticCode: 'PG_08006_CONNECTION_ERROR', category: 'connection_error' },
+  '08P01': { diagnosticCode: 'PG_08P01_CONNECTION_ERROR', category: 'connection_error' },
+};
+
+const SAFE_NETWORK_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+/**
+ * Extracts only allowlisted PostgreSQL SQLSTATE codes, network error codes, and
+ * coarse categories from an unknown error. Never returns raw messages, DSNs,
+ * hostnames, credentials, tokens, or query parameters.
+ */
+export function classifyHistoryPersistenceError(err: unknown): HistoryErrorDiagnostic {
+  const seen = new Set<object>();
+  let current: unknown = err;
+
+  for (let depth = 0; depth < 3 && current && typeof current === 'object'; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+
+    if (current instanceof DatabaseNotConfiguredError) {
+      return {
+        diagnosticCode: 'DATABASE_NOT_CONFIGURED',
+        category: 'not_configured',
+        sqlState: null,
+      };
+    }
+
+    const record = current as { code?: unknown; name?: unknown; cause?: unknown };
+    const rawCode =
+      typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+
+    if (rawCode && PG_SQLSTATE_MAP[rawCode]) {
+      return {
+        ...PG_SQLSTATE_MAP[rawCode],
+        sqlState: rawCode,
+      };
+    }
+
+    if (rawCode && PG_SQLSTATE_RE.test(rawCode)) {
+      return {
+        diagnosticCode: `PG_${rawCode}`,
+        category: 'postgres_error',
+        sqlState: rawCode,
+      };
+    }
+
+    if (rawCode && SAFE_NETWORK_ERROR_CODES.has(rawCode)) {
+      return {
+        diagnosticCode: `NET_${rawCode}`,
+        category: rawCode === 'ETIMEDOUT' ? 'timeout' : 'connection_error',
+        sqlState: null,
+      };
+    }
+
+    const rawName = typeof record.name === 'string' ? record.name : '';
+    if (rawName === 'TimeoutError' || rawName === 'AbortError') {
+      return {
+        diagnosticCode: 'HISTORY_STORAGE_TIMEOUT',
+        category: 'timeout',
+        sqlState: null,
+      };
+    }
+
+    current = record.cause;
+  }
+
+  return {
+    diagnosticCode: 'HISTORY_STORAGE_UNAVAILABLE',
+    category: 'storage_error',
+    sqlState: null,
+  };
+}
+
+/**
+ * Logs a strictly sanitized, secret-free diagnostic line for history persistence failures.
+ */
+export function logSafeHistoryPersistenceFailure(
+  context: string,
+  err: unknown,
+  backend: HistoryBackend | 'unknown' = 'unknown'
+): HistoryErrorDiagnostic {
+  const safeContext = context.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64) || 'unknown';
+  const safeBackend = backend === 'postgres' || backend === 'sqlite' ? backend : 'unknown';
+  const diagnostic = classifyHistoryPersistenceError(err);
+  console.warn(
+    `[veriq-history] Persistence degraded (context=${safeContext}, backend=${safeBackend}, category=${diagnostic.category}, code=${diagnostic.diagnosticCode})`
+  );
+  return diagnostic;
+}
+
 export interface HistoryPersistenceServiceOptions {
   getEnv?: () => NodeJS.ProcessEnv;
   sessionCreateRateLimitMax?: number;
@@ -707,6 +859,11 @@ export class HistoryPersistenceService {
         applyHistoryResponseHeaders(res, outcome);
         return outcome;
       }
+      const diagnostic = logSafeHistoryPersistenceFailure(
+        `persist_${entry.type}`,
+        err,
+        this.store.backend
+      );
       const outcome: HistoryMutationResult = {
         persisted: false,
         status: 'database_error',
@@ -729,7 +886,7 @@ export class HistoryPersistenceService {
           },
           metadata: {
             operation: entry.type,
-            errorCode: 'HISTORY_STORAGE_UNAVAILABLE',
+            errorCode: diagnostic.diagnosticCode,
           },
         });
       }

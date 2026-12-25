@@ -4,7 +4,11 @@ import type { RawRetrievedCandidate } from '../../searchQuality.js';
 import type { AuditService } from '../auditService.js';
 import { hashForTelemetry, type EventActorContext } from '../eventRegistry.js';
 import type { EventService } from '../eventService.js';
-import type { HistoryPersistenceService } from '../historyPersistence.js';
+import {
+  applyHistoryResponseHeaders,
+  logSafeHistoryPersistenceFailure,
+  type HistoryPersistenceService,
+} from '../historyPersistence.js';
 import { generateUuidV7 } from '../idGenerator.js';
 import type { BackgroundJobService } from '../jobService.js';
 import { extractStructuredClaim } from './claimExtractor.js';
@@ -324,8 +328,20 @@ export class EvidenceIntelligenceService {
             options.res,
             report.legacyReport
           );
-        } catch {
+        } catch (persistErr) {
           // Persistence degradation must never discard verification report
+          logSafeHistoryPersistenceFailure(
+            'evidence_intelligence.verify',
+            persistErr,
+            this.historyService.backend
+          );
+          if (!options.res.headersSent) {
+            applyHistoryResponseHeaders(options.res, {
+              persisted: false,
+              status: 'database_error',
+              backend: this.historyService.backend,
+            });
+          }
         }
       }
 

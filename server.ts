@@ -443,6 +443,14 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
               liveEnv.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
           );
 
+    const historyBackend = historyStore.backend;
+    let historyConfigured = false;
+    try {
+      historyConfigured = historyService.isConfigured();
+    } catch {
+      historyConfigured = false;
+    }
+
     res.status(overallHealthy ? 200 : 503).json({
       ok: overallHealthy,
       status: overallHealthy ? 'ok' : 'degraded',
@@ -453,6 +461,8 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       adminStoreHealthy,
       postgresConfigured,
       postgresHealthy,
+      historyConfigured,
+      historyBackend,
       message: dbMessage,
       timestamp: new Date().toISOString(),
       searchConfigured,

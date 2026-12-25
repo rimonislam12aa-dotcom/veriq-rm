@@ -311,4 +311,72 @@ describe('Operational Database Health Check Endpoint Tests', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('reports non-secret historyConfigured and historyBackend on /api/health without leaking DSNs or credentials', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veriq-health-history-'));
+    const dbPath = path.join(tmpDir, 'health_history.sqlite3');
+    const http = await import('http');
+
+    // 1. SQLite backend -> historyConfigured: true, historyBackend: 'sqlite'
+    const sqliteApp = await createVeriqApp({
+      sqlitePath: dbPath,
+      skipFrontendMiddleware: true,
+      getEnv: () => ({
+        NODE_ENV: 'test',
+        STRICT_ENV_VALIDATION: 'false',
+        VERIQ_STORAGE_BACKEND: 'sqlite',
+      }),
+    });
+    const sqliteServer = http.createServer(sqliteApp.app);
+    await new Promise<void>((resolve) => sqliteServer.listen(0, resolve));
+    const sqlitePort = (sqliteServer.address() as import('net').AddressInfo).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${sqlitePort}/api/health`);
+      assert.strictEqual(res.status, 200);
+      const json = (await res.json()) as {
+        historyConfigured: boolean;
+        historyBackend: string;
+      };
+      assert.strictEqual(json.historyConfigured, true);
+      assert.strictEqual(json.historyBackend, 'sqlite');
+    } finally {
+      await new Promise<void>((resolve) => sqliteServer.close(() => resolve()));
+      await sqliteApp.store.close();
+    }
+
+    // 2. Postgres backend with privileged/wrong DSN role -> historyConfigured: false, zero secret leakage
+    const pgApp = await createVeriqApp({
+      skipFrontendMiddleware: true,
+      getEnv: () => ({
+        NODE_ENV: 'production',
+        STRICT_ENV_VALIDATION: 'false',
+        VERIQ_STORAGE_BACKEND: 'postgres',
+        DATABASE_URL_HISTORY:
+          'postgresql://secret_owner_user:super_secret_pw@ep-secret-pooler.us-east-1.aws.neon.tech/neondb?sslmode=verify-full',
+      }),
+    });
+    const pgServer = http.createServer(pgApp.app);
+    await new Promise<void>((resolve) => pgServer.listen(0, resolve));
+    const pgPort = (pgServer.address() as import('net').AddressInfo).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${pgPort}/api/health`);
+      const raw = await res.text();
+      assert.strictEqual(raw.includes('secret_owner_user'), false);
+      assert.strictEqual(raw.includes('super_secret_pw'), false);
+      assert.strictEqual(raw.includes('ep-secret-pooler'), false);
+      assert.strictEqual(raw.includes('neon.tech'), false);
+      assert.strictEqual(raw.includes('postgresql://'), false);
+      const json = JSON.parse(raw) as {
+        historyConfigured: boolean;
+        historyBackend: string;
+      };
+      assert.strictEqual(json.historyConfigured, false);
+      assert.strictEqual(json.historyBackend, 'postgres');
+    } finally {
+      await new Promise<void>((resolve) => pgServer.close(() => resolve()));
+      await pgApp.store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
+

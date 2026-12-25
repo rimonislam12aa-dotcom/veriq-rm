@@ -24,7 +24,11 @@ import {
   normalizeHostname,
   resolvePublicDomain,
 } from '../server/services/domainResolver.js';
-import { createHistoryPersistenceService } from '../server/services/historyPersistence.js';
+import { createEventService } from '../server/services/eventService.js';
+import {
+  classifyHistoryPersistenceError,
+  createHistoryPersistenceService,
+} from '../server/services/historyPersistence.js';
 import {
   InvalidUuidError,
   assertValidUuid,
@@ -728,5 +732,154 @@ describe('Session Security Separation: Entity UUIDv7 vs CSPRNG Session Credentia
       await closeHttpServer(srv.server);
     }
   });
+
+  it('classifies PostgreSQL 42501 and 42P01 safely without leaking DSNs, passwords, or tokens and emits sanitized event metadata', async () => {
+    const secretDsn =
+      'postgresql://veriq_api_history:TopSecretPass99!@ep-hidden-123.neon.tech/neondb?sslmode=verify-full&token=tok_secret_xyz';
+
+    const permErr = Object.assign(new Error(`permission denied for ${secretDsn}`), {
+      code: '42501',
+    });
+    const missingTableErr = new Error(`wrapped failure for ${secretDsn}`, {
+      cause: Object.assign(new Error(`relation does not exist at ${secretDsn}`), {
+        code: '42P01',
+      }),
+    });
+
+    assert.deepEqual(classifyHistoryPersistenceError(permErr), {
+      diagnosticCode: 'PG_42501_PERMISSION_DENIED',
+      category: 'permission_denied',
+      sqlState: '42501',
+    });
+    assert.deepEqual(classifyHistoryPersistenceError(missingTableErr), {
+      diagnosticCode: 'PG_42P01_UNDEFINED_TABLE',
+      category: 'missing_relation',
+      sqlState: '42P01',
+    });
+    assert.deepEqual(
+      classifyHistoryPersistenceError(Object.assign(new Error(secretDsn), { code: secretDsn })),
+      {
+        diagnosticCode: 'HISTORY_STORAGE_UNAVAILABLE',
+        category: 'storage_error',
+        sqlState: null,
+      }
+    );
+
+    const emittedEvents: Array<{ eventType: string; metadata: Record<string, unknown> }> = [];
+    const eventService = createEventService();
+    eventService.on('history.persistence_degraded', async (evt) => {
+      emittedEvents.push({
+        eventType: evt.eventType,
+        metadata: evt.metadata as Record<string, unknown>,
+      });
+    });
+
+    const pgEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_ENV: 'test',
+      STORAGE_BACKEND: 'postgres',
+      STRICT_ENV_VALIDATION: 'false',
+    };
+
+    for (const [label, errToThrow, expectedCode, expectedCategory] of [
+      ['42501', permErr, 'PG_42501_PERMISSION_DENIED', 'permission_denied'],
+      ['42P01', missingTableErr, 'PG_42P01_UNDEFINED_TABLE', 'missing_relation'],
+    ] as const) {
+      emittedEvents.length = 0;
+      const adapter = {
+        isConfigured: () => true,
+        async query(sql: string) {
+          if (sql.includes('current_user')) {
+            return { rows: [{ role_name: 'veriq_api_history' }], rowCount: 1 };
+          }
+          throw errToThrow;
+        },
+        async transaction() {
+          throw errToThrow;
+        },
+        async healthCheck() {
+          return false;
+        },
+        async close() {},
+      } as unknown as PostgresNodeAdapter;
+
+      const store = new HistoryPostgresStore({ adapter, getEnv: () => pgEnv });
+      const service = createHistoryPersistenceService(store, {
+        getEnv: () => pgEnv,
+        eventService,
+      });
+
+      const warnLogs: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        warnLogs.push(args.map((a) => String(a)).join(' '));
+      };
+      const mockHeaders: Record<string, string> = {};
+      const mockReq = {
+        headers: { 'x-requested-with': 'VERIQ-Client' },
+        socket: { remoteAddress: '127.0.0.1' },
+        ip: '127.0.0.1',
+      } as unknown as Parameters<typeof service.persistSearchOutcome>[0];
+      const mockRes = {
+        setHeader(name: string, val: string) {
+          mockHeaders[name.toLowerCase()] = val;
+        },
+        append() {},
+      } as unknown as Parameters<typeof service.persistSearchOutcome>[1];
+
+      try {
+        const outcome = await service.persistSearchOutcome(
+          mockReq,
+          mockRes,
+          makeSearchResponse({ query: `Sanitized PG ${label}` })
+        );
+        assert.equal(outcome.persisted, false);
+        assert.equal(outcome.status, 'database_error');
+        assert.equal(outcome.errorCode, 'HISTORY_STORAGE_UNAVAILABLE');
+        assert.equal(outcome.message, 'Persistent history storage write failed.');
+        assert.equal(mockHeaders['x-veriq-history-persisted'], 'false');
+        assert.equal(mockHeaders['x-veriq-history-status'], 'database_error');
+        assert.equal(mockHeaders['x-veriq-history-backend'], 'postgres');
+
+        const combinedLogs = warnLogs.join('\n');
+        assert.ok(combinedLogs.includes(`code=${expectedCode}`), `Expected ${expectedCode} in log`);
+        assert.ok(
+          combinedLogs.includes(`category=${expectedCategory}`),
+          `Expected ${expectedCategory} in log`
+        );
+        assert.equal(combinedLogs.includes('TopSecretPass99!'), false);
+        assert.equal(combinedLogs.includes('ep-hidden-123.neon.tech'), false);
+        assert.equal(combinedLogs.includes('tok_secret_xyz'), false);
+        assert.equal(combinedLogs.includes('postgresql://'), false);
+
+        assert.equal(emittedEvents.length, 1);
+        assert.equal(emittedEvents[0]?.eventType, 'history.persistence_degraded');
+        assert.equal(emittedEvents[0]?.metadata.operation, 'search');
+        assert.equal(emittedEvents[0]?.metadata.errorCode, expectedCode);
+      } finally {
+        console.warn = origWarn;
+      }
+    }
+  });
+
+  it('avoids redundant POST /api/history retries after skipped_csrf or validation_error', async () => {
+    const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    assert.match(appSource, /statusHeader === 'skipped_csrf'/);
+    assert.match(appSource, /statusHeader === 'validation_error'/);
+    assert.equal(
+      (appSource.match(/resolvePostExecutionHistoryAction\(/g) ?? []).length,
+      3,
+      'Expected helper definition plus both investigate and search handlers to use it'
+    );
+    const mod = await import('../src/App.js');
+    assert.equal(mod.resolvePostExecutionHistoryAction('true', 'persisted'), 'synced');
+    assert.equal(mod.resolvePostExecutionHistoryAction('false', 'not_configured'), 'local_only');
+    assert.equal(mod.resolvePostExecutionHistoryAction('false', 'skipped_csrf'), 'skip_retry');
+    assert.equal(mod.resolvePostExecutionHistoryAction('false', 'validation_error'), 'skip_retry');
+    assert.equal(mod.resolvePostExecutionHistoryAction('false', 'database_error'), 'skip_retry');
+    assert.equal(mod.resolvePostExecutionHistoryAction('false', 'rate_limited'), 'skip_retry');
+    assert.equal(mod.resolvePostExecutionHistoryAction(null, null), 'retry_upload');
+  });
 });
+
 

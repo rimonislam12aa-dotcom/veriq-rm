@@ -64,6 +64,23 @@ function mergeHistoryLists(
   return merged.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
+export function resolvePostExecutionHistoryAction(
+  persistedHeader: string | null,
+  statusHeader: string | null
+): 'synced' | 'local_only' | 'skip_retry' | 'retry_upload' {
+  if (persistedHeader === 'true') return 'synced';
+  if (statusHeader === 'not_configured') return 'local_only';
+  if (
+    statusHeader === 'database_error' ||
+    statusHeader === 'rate_limited' ||
+    statusHeader === 'skipped_csrf' ||
+    statusHeader === 'validation_error'
+  ) {
+    return 'skip_retry';
+  }
+  return 'retry_upload';
+}
+
 export default function App() {
   const [uiLanguage, setUiLanguage] = useState<Language>(() => loadSavedLanguage());
   const [activeView, setActiveView] = useState<AppView>('home');
@@ -232,7 +249,8 @@ export default function App() {
       setHistory((prev) => mergeHistoryLists(localUpdated, prev));
       setActiveView('report');
 
-      if (persistedHeader === 'true') {
+      const historyAction = resolvePostExecutionHistoryAction(persistedHeader, statusHeader);
+      if (historyAction === 'synced') {
         if (backendHeader === 'postgres' || backendHeader === 'sqlite') {
           setHistoryBackend(backendHeader);
         }
@@ -240,11 +258,11 @@ export default function App() {
         const remainingPending = loadPendingHistoryIds();
         setCanSyncLocalHistory(remainingPending.length > 0);
         setHistorySyncState(remainingPending.length > 0 ? 'sync_pending' : 'server_synced');
-      } else if (statusHeader === 'not_configured') {
+      } else if (historyAction === 'local_only') {
         addPendingHistoryId(entry.id);
         setCanSyncLocalHistory(true);
         setHistorySyncState('local_only');
-      } else if (statusHeader === 'database_error' || statusHeader === 'rate_limited') {
+      } else if (historyAction === 'skip_retry') {
         addPendingHistoryId(entry.id);
         setCanSyncLocalHistory(true);
         setHistorySyncState('sync_error');
@@ -321,7 +339,8 @@ export default function App() {
       setHistory((prev) => mergeHistoryLists(localUpdated, prev));
       setActiveView('search');
 
-      if (persistedHeader === 'true') {
+      const historyAction = resolvePostExecutionHistoryAction(persistedHeader, statusHeader);
+      if (historyAction === 'synced') {
         if (backendHeader === 'postgres' || backendHeader === 'sqlite') {
           setHistoryBackend(backendHeader);
         }
@@ -329,11 +348,11 @@ export default function App() {
         const remainingPending = loadPendingHistoryIds();
         setCanSyncLocalHistory(remainingPending.length > 0);
         setHistorySyncState(remainingPending.length > 0 ? 'sync_pending' : 'server_synced');
-      } else if (statusHeader === 'not_configured') {
+      } else if (historyAction === 'local_only') {
         addPendingHistoryId(entry.id);
         setCanSyncLocalHistory(true);
         setHistorySyncState('local_only');
-      } else if (statusHeader === 'database_error' || statusHeader === 'rate_limited') {
+      } else if (historyAction === 'skip_retry') {
         addPendingHistoryId(entry.id);
         setCanSyncLocalHistory(true);
         setHistorySyncState('sync_error');
