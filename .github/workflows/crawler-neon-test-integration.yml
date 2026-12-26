@@ -1,0 +1,188 @@
+name: VERIQ Crawler Neon Migration-Test Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Verification mode (preflight-only executes zero writes)'
+        type: choice
+        required: true
+        default: 'preflight-only'
+        options:
+          - preflight-only
+          - live-integration
+      confirm_live_integration:
+        description: 'Required ONLY for live-integration mode: type RUN_NEON_MIGRATION_TEST_INTEGRATION'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crawler-neon-test-integration-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  offline-tests:
+    name: Offline Python Verification (Zero DB Connections)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Run offline Python test suite (no live database access)
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          VERIQ_PG16_LIVE_TESTS: '0'
+        run: |
+          set -euo pipefail
+          python -m unittest \
+            tests/neon_test_guard_test.py \
+            tests/postgres_adapter_test.py \
+            tests/frontier_worker_test.py \
+            tests/crawler_phase1_test.py \
+            tests/extraction_metadata_test.py \
+            tests/robots_compliance_test.py \
+            tests/test_sqlite_postgres_migration.py \
+            -v
+
+  neon-migration-test:
+    name: Neon Migration-Test Preflight & Controlled Integration
+    needs: offline-tests
+    runs-on: ubuntu-latest
+    environment: migration-test
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate live-integration confirmation input
+        env:
+          MODE_INPUT: ${{ inputs.mode }}
+          CONFIRM_INPUT: ${{ inputs.confirm_live_integration }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE_INPUT" = "live-integration" ] && [ "${CONFIRM_INPUT:-}" != "RUN_NEON_MIGRATION_TEST_INTEGRATION" ]; then
+            echo "::error::BLOCKED: live-integration mode requires confirm_live_integration=RUN_NEON_MIGRATION_TEST_INTEGRATION."
+            {
+              echo "### VERIQ Crawler Neon Migration-Test Integration"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Reason:** Explicit confirmation input did not match \`RUN_NEON_MIGRATION_TEST_INTEGRATION\`."
+              echo "- **Connections opened:** \`0\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install PostgreSQL adapter dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "psycopg[binary]>=3.2.0,<4.0" "psycopg-pool>=3.2.0,<4.0"
+
+      - name: Verify dedicated Neon TEST secret and identity variables
+        env:
+          VERIQ_CRAWLER_TEST_DSN: ${{ secrets.VERIQ_CRAWLER_TEST_DSN }}
+          VERIQ_CRAWLER_TEST_FIXTURE_DSN: ${{ secrets.VERIQ_CRAWLER_TEST_FIXTURE_DSN }}
+          VERIQ_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_EXPECTED_NEON_PROJECT_ID }}
+          VERIQ_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_EXPECTED_NEON_BRANCH_ID }}
+          VERIQ_EXPECTED_NEON_ALLOWED_HOST: ${{ vars.VERIQ_EXPECTED_NEON_ALLOWED_HOST }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          for VAR_NAME in \
+            VERIQ_CRAWLER_TEST_DSN \
+            VERIQ_EXPECTED_NEON_PROJECT_ID \
+            VERIQ_EXPECTED_NEON_BRANCH_ID \
+            VERIQ_EXPECTED_NEON_ALLOWED_HOST; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              MISSING="${MISSING} ${VAR_NAME}"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::BLOCKED: Missing required migration-test configuration:${MISSING}. Zero database connections opened."
+            {
+              echo "### VERIQ Crawler Neon Migration-Test Integration"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Missing required variables/secrets:** \`${MISSING# }\`"
+              echo "- **Connections opened:** \`0\`"
+              echo "- **Fallback to DATABASE_URL / DATABASE_URL_HISTORY / ADMIN_DIRECT_DATABASE_URL:** Disabled"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$VERIQ_CRAWLER_TEST_DSN"
+          if [ -n "${VERIQ_CRAWLER_TEST_FIXTURE_DSN:-}" ]; then
+            printf '::add-mask::%s\n' "$VERIQ_CRAWLER_TEST_FIXTURE_DSN"
+          fi
+
+      - name: Run isolated Neon migration-test verification
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          MODE_INPUT: ${{ inputs.mode }}
+          VERIQ_CRAWLER_TEST_DSN: ${{ secrets.VERIQ_CRAWLER_TEST_DSN }}
+          VERIQ_CRAWLER_TEST_FIXTURE_DSN: ${{ secrets.VERIQ_CRAWLER_TEST_FIXTURE_DSN }}
+          VERIQ_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_EXPECTED_NEON_PROJECT_ID }}
+          VERIQ_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_EXPECTED_NEON_BRANCH_ID }}
+          VERIQ_EXPECTED_NEON_ALLOWED_HOST: ${{ vars.VERIQ_EXPECTED_NEON_ALLOWED_HOST }}
+          VERIQ_EXPECTED_NEON_BLOCKED_HOSTS: ${{ vars.VERIQ_EXPECTED_NEON_BLOCKED_HOSTS }}
+        run: |
+          set -euo pipefail
+          printf '::add-mask::%s\n' "$VERIQ_CRAWLER_TEST_DSN"
+          if [ -n "${VERIQ_CRAWLER_TEST_FIXTURE_DSN:-}" ]; then
+            printf '::add-mask::%s\n' "$VERIQ_CRAWLER_TEST_FIXTURE_DSN"
+          fi
+
+          # Strip all ambient DB/PG variables to prevent accidental fallback or host override
+          env \
+            -u DATABASE_URL \
+            -u DATABASE_URL_HISTORY \
+            -u DATABASE_URL_READONLY \
+            -u ADMIN_DIRECT_DATABASE_URL \
+            -u VERIQ_HISTORY_LIVE_ADMIN_URL \
+            -u PGHOST \
+            -u PGHOSTADDR \
+            -u PGPORT \
+            -u PGUSER \
+            -u PGPASSWORD \
+            -u PGDATABASE \
+            -u PGSSLMODE \
+            -u PGSSLROOTCERT \
+            -u PGSSLCERT \
+            -u PGSSLKEY \
+            -u PGSERVICE \
+            -u PGSERVICEFILE \
+            python -m tests.crawler_neon_test_integration \
+              --mode "$MODE_INPUT" \
+              --summary-file "$GITHUB_STEP_SUMMARY"
