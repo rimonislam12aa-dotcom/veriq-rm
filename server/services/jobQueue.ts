@@ -14,6 +14,10 @@ import {
   PostgresConfigurationError,
   PostgresNodeAdapter,
 } from '../postgresAdapter.js';
+import {
+  formatSafeHistoryDbTargetSummary,
+  inspectHistoryDbTarget,
+} from './historyDbDiagnostics.js';
 import type { IdentityKind } from './identityService.js';
 import { generateUuidV7, isValidUuid } from './idGenerator.js';
 import {
@@ -912,6 +916,10 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
     this.getEnv = options?.getEnv ?? (() => process.env);
   }
 
+  public getRuntimeEnv(): NodeJS.ProcessEnv {
+    return this.getEnv();
+  }
+
   public isConfigured(): boolean {
     if (this.injectedAdapter) return true;
     try {
@@ -1578,6 +1586,13 @@ export class InProcessBackgroundJobQueue {
         console.warn(
           `[veriq-job-worker] Background poll error (${safeErr.errorCode}): ${safeErr.errorMessage} (backing off ${backoffMs}ms)`
         );
+        if (this.store.backend === 'postgres' && safeErr.errorCode === '28P01') {
+          const workerEnv =
+            this.store instanceof PostgresBackgroundJobStore
+              ? this.store.getRuntimeEnv()
+              : process.env;
+          console.warn(formatSafeHistoryDbTargetSummary(inspectHistoryDbTarget(workerEnv), false));
+        }
       }
     }
   }

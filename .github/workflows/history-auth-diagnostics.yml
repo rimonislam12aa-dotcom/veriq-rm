@@ -1,0 +1,219 @@
+name: VERIQ History Authentication Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Diagnostic mode (dry-run opens ZERO database connections)'
+        type: choice
+        required: true
+        default: 'dry-run'
+        options:
+          - dry-run
+          - live-read-only
+      confirm_live_read_only:
+        description: 'Required ONLY for live-read-only mode: type READ_ONLY_AUTH_CHECK'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-auth-diagnostics-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dry-run-diagnostics:
+    name: Offline History Auth Metadata Check (Zero DB Connections)
+    runs-on: ubuntu-latest
+    environment: migration-test
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: 'npm'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run zero-connection dry-run auth diagnostic
+        env:
+          DATABASE_URL_HISTORY: ${{ secrets.DATABASE_URL_HISTORY }}
+          NODE_ENV: 'production'
+          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
+        run: |
+          set -euo pipefail
+
+          # Fail closed and report BLOCKED if secret is missing (never fall back to DATABASE_URL)
+          if [ -z "${DATABASE_URL_HISTORY:-}" ]; then
+            echo "::error::BLOCKED: Secret DATABASE_URL_HISTORY is not configured (checked repository and migration-test environment secrets). DATABASE_URL fallback is disabled."
+            {
+              echo "### History Auth Diagnostics — Dry Run"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Reason:** GitHub secret \`DATABASE_URL_HISTORY\` is missing or empty."
+              echo "- **Connections opened:** \`0\`"
+              echo "- **DATABASE_URL fallback:** Disabled"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # Mask full secret value before any subprocess executes
+          printf '::add-mask::%s\n' "$DATABASE_URL_HISTORY"
+
+          # Run strictly dry-run with ambient DATABASE_URL / PG* variables cleared
+          DIAG_OUTPUT="$(
+            env \
+              -u DATABASE_URL \
+              -u ALLOW_SHARED_HISTORY_DATABASE_URL \
+              -u DATABASE_URL_READONLY \
+              -u PGHOST \
+              -u PGHOSTADDR \
+              -u PGPORT \
+              -u PGUSER \
+              -u PGPASSWORD \
+              -u PGDATABASE \
+              -u PGSSLMODE \
+              -u PGSSLROOTCERT \
+              -u PGSSLCERT \
+              -u PGSSLKEY \
+              -u PGSERVICE \
+              -u PGSERVICEFILE \
+              node --import tsx scripts/diagnose-history-auth.ts --dry-run
+          )"
+
+          echo "$DIAG_OUTPUT"
+          {
+            echo "### History Auth Diagnostics — Dry Run"
+            echo "- **Status:** \`PASS\` (metadata only — zero database connections opened)"
+            echo "- **DATABASE_URL fallback:** Disabled"
+            echo ""
+            echo '```text'
+            echo "$DIAG_OUTPUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  live-read-only-auth-check:
+    name: Authorized Live Read-Only Auth Check (SELECT current_user, current_database())
+    needs: dry-run-diagnostics
+    if: inputs.mode == 'live-read-only'
+    runs-on: ubuntu-latest
+    environment: migration-test
+    timeout-minutes: 10
+
+    steps:
+      - name: Verify explicit live read-only confirmation
+        env:
+          CONFIRM_INPUT: ${{ inputs.confirm_live_read_only }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM_INPUT:-}" != "READ_ONLY_AUTH_CHECK" ]; then
+            echo "::error::BLOCKED: live-read-only mode requires input confirm_live_read_only=READ_ONLY_AUTH_CHECK."
+            {
+              echo "### History Auth Diagnostics — Live Read-Only Check"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Reason:** Explicit confirmation input \`confirm_live_read_only\` did not equal \`READ_ONLY_AUTH_CHECK\`."
+              echo "- **Connections opened:** \`0\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: 'npm'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run strictly read-only authentication test
+        env:
+          DATABASE_URL_HISTORY: ${{ secrets.DATABASE_URL_HISTORY }}
+          NODE_ENV: 'production'
+          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
+          VERIQ_AUTH_DIAG_CONFIRM: 'READ_ONLY_AUTH_CHECK'
+        run: |
+          set -euo pipefail
+
+          if [ -z "${DATABASE_URL_HISTORY:-}" ]; then
+            echo "::error::BLOCKED: Secret DATABASE_URL_HISTORY is not configured. DATABASE_URL fallback is disabled."
+            {
+              echo "### History Auth Diagnostics — Live Read-Only Check"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Reason:** GitHub secret \`DATABASE_URL_HISTORY\` is missing or empty."
+              echo "- **Connections opened:** \`0\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          printf '::add-mask::%s\n' "$DATABASE_URL_HISTORY"
+
+          set +e
+          LIVE_OUTPUT="$(
+            env \
+              -u DATABASE_URL \
+              -u ALLOW_SHARED_HISTORY_DATABASE_URL \
+              -u DATABASE_URL_READONLY \
+              -u PGHOST \
+              -u PGHOSTADDR \
+              -u PGPORT \
+              -u PGUSER \
+              -u PGPASSWORD \
+              -u PGDATABASE \
+              -u PGSSLMODE \
+              -u PGSSLROOTCERT \
+              -u PGSSLCERT \
+              -u PGSSLKEY \
+              -u PGSERVICE \
+              -u PGSERVICEFILE \
+              node --import tsx scripts/diagnose-history-auth.ts --connect 2>&1
+          )"
+          LIVE_RC=$?
+          set -e
+
+          echo "$LIVE_OUTPUT"
+          {
+            echo "### History Auth Diagnostics — Live Read-Only Check"
+            if [ "$LIVE_RC" -eq 0 ]; then
+              echo "- **Status:** \`PASS\`"
+            else
+              echo "- **Status:** \`FAIL\` (exit code \`$LIVE_RC\`)"
+            fi
+            echo "- **Query executed:** \`SELECT current_user, current_database();\` (inside \`BEGIN READ ONLY\`)"
+            echo "- **DATABASE_URL fallback:** Disabled"
+            echo ""
+            echo '```text'
+            echo "$LIVE_OUTPUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$LIVE_RC"

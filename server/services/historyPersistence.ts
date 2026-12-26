@@ -19,6 +19,10 @@ import type { Phase2Store } from '../phase2Db.js';
 import { DatabaseNotConfiguredError } from '../phase2Db.js';
 import type { AuditService } from './auditService.js';
 import type { EventService } from './eventService.js';
+import {
+  formatSafeHistoryDbTargetSummary,
+  inspectHistoryDbTarget,
+} from './historyDbDiagnostics.js';
 import { isValidEntryIdentifier } from './idGenerator.js';
 import {
   createIdentityService,
@@ -249,7 +253,8 @@ export function classifyHistoryPersistenceError(err: unknown): HistoryErrorDiagn
 export function logSafeHistoryPersistenceFailure(
   context: string,
   err: unknown,
-  backend: HistoryBackend | 'unknown' = 'unknown'
+  backend: HistoryBackend | 'unknown' = 'unknown',
+  env: NodeJS.ProcessEnv = process.env
 ): HistoryErrorDiagnostic {
   const safeContext = context.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64) || 'unknown';
   const safeBackend = backend === 'postgres' || backend === 'sqlite' ? backend : 'unknown';
@@ -257,6 +262,9 @@ export function logSafeHistoryPersistenceFailure(
   console.warn(
     `[veriq-history] Persistence degraded (context=${safeContext}, backend=${safeBackend}, category=${diagnostic.category}, code=${diagnostic.diagnosticCode})`
   );
+  if (safeBackend === 'postgres' && diagnostic.sqlState === '28P01') {
+    console.warn(formatSafeHistoryDbTargetSummary(inspectHistoryDbTarget(env), false));
+  }
   return diagnostic;
 }
 
@@ -862,7 +870,8 @@ export class HistoryPersistenceService {
       const diagnostic = logSafeHistoryPersistenceFailure(
         `persist_${entry.type}`,
         err,
-        this.store.backend
+        this.store.backend,
+        this.getEnv()
       );
       const outcome: HistoryMutationResult = {
         persisted: false,

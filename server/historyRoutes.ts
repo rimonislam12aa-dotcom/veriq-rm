@@ -20,7 +20,8 @@ function handleHistoryRouteError(
   res: Response,
   err: unknown,
   context: string,
-  backend: HistoryBackend
+  backend: HistoryBackend,
+  env: NodeJS.ProcessEnv
 ): void {
   if (err instanceof HistoryValidationError) {
     res.status(err.status).json({
@@ -36,7 +37,7 @@ function handleHistoryRouteError(
     });
     return;
   }
-  logSafeHistoryPersistenceFailure(context, err, backend);
+  logSafeHistoryPersistenceFailure(context, err, backend, env);
   res.status(503).json({
     code: 'HISTORY_STORAGE_UNAVAILABLE',
     message: 'Persistent history storage is temporarily unavailable.',
@@ -111,7 +112,7 @@ export function createHistoryRouter(
         const result = await service.listForRequest(req, res);
         res.json(result);
       } catch (err) {
-        handleHistoryRouteError(res, err, 'history_list', store.backend);
+        handleHistoryRouteError(res, err, 'history_list', store.backend, getEnv());
       }
     }
   );
@@ -142,7 +143,7 @@ export function createHistoryRouter(
           maxEntries: result.maxEntries,
         });
       } catch (err) {
-        handleHistoryRouteError(res, err, 'history_save', store.backend);
+        handleHistoryRouteError(res, err, 'history_save', store.backend, getEnv());
       }
     }
   );
@@ -174,7 +175,7 @@ export function createHistoryRouter(
           maxEntries: result.maxEntries,
         });
       } catch (err) {
-        handleHistoryRouteError(res, err, 'history_import', store.backend);
+        handleHistoryRouteError(res, err, 'history_import', store.backend, getEnv());
       }
     }
   );
@@ -193,7 +194,7 @@ export function createHistoryRouter(
         );
         res.json(result);
       } catch (err) {
-        handleHistoryRouteError(res, err, 'history_delete', store.backend);
+        handleHistoryRouteError(res, err, 'history_delete', store.backend, getEnv());
       }
     }
   );
@@ -208,7 +209,7 @@ export function createHistoryRouter(
         const result = await service.clearForRequest(req, res);
         res.json(result);
       } catch (err) {
-        handleHistoryRouteError(res, err, 'history_clear', store.backend);
+        handleHistoryRouteError(res, err, 'history_clear', store.backend, getEnv());
       }
     }
   );
