@@ -235,4 +235,81 @@ describe('History/Worker DB Auth Diagnostics (Offline)', () => {
       console.warn = origWarn;
     }
   });
+
+  it('detects and rejects query-parameter role/target overrides that make pg connect as neondb_owner', async () => {
+    const { assertHistoryRuntimeDsnRole } = await import('../server/historyStore.js');
+    const overrideCases = [
+      `postgresql://veriq_api_history:${encodeURIComponent(SECRET_PW)}@ep-wispy-glitter-bonxzmb6.c-11.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&user=neondb_owner`,
+      `postgresql://veriq_api_history:${encodeURIComponent(SECRET_PW)}@ep-wispy-glitter-bonxzmb6.c-11.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&options=-c%20role%3Dneondb_owner`,
+      `postgresql://veriq_api_history:${encodeURIComponent(SECRET_PW)}@ep-wispy-glitter-bonxzmb6.c-11.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&host=ep-other.neon.tech`,
+      `postgresql://veriq_api_history:${encodeURIComponent(SECRET_PW)}@ep-wispy-glitter-bonxzmb6.c-11.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&password=override`,
+    ];
+
+    for (const dsn of overrideCases) {
+      const env: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+        DATABASE_URL_HISTORY: dsn,
+      };
+      const diag = inspectHistoryDbTarget(env);
+      const summary = formatSafeHistoryDbTargetSummary(diag);
+      assert.equal(summary.includes(SECRET_PW), false);
+      assert.equal(summary.includes('override'), false);
+      assert.equal(
+        diag.hasQueryUserOverride || diag.hasQueryOptionsRoleOverride || diag.hasQueryTargetOverride,
+        true
+      );
+      if (dsn.includes('&user=neondb_owner')) {
+        assert.equal(diag.username, 'veriq_api_history');
+        assert.equal(diag.effectiveUser, 'neondb_owner');
+        assert.equal(diag.hasQueryUserOverride, true);
+      }
+      assert.throws(() => assertHistoryRuntimeDsnRole(dsn, env));
+
+      let connectCalls = 0;
+      const res = await runHistoryAuthDiagnostic({
+        env: { ...env, [AUTH_DIAG_CONFIRM_ENV]: AUTH_DIAG_CONFIRM_VALUE },
+        connect: true,
+        createAdapter: () => {
+          connectCalls += 1;
+          throw new Error('Must fail before opening any connection');
+        },
+      });
+      assert.equal(connectCalls, 0);
+      assert.equal(res.authOk, false);
+      assert.equal(res.errorCode, 'ROLE_GUARD_REJECTED');
+    }
+  });
+
+  it('fails immediately with ROLE_IDENTITY_MISMATCH when live current_user returns neondb_owner', async () => {
+    const confirmedEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: 'production',
+      HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+      [AUTH_DIAG_CONFIRM_ENV]: AUTH_DIAG_CONFIRM_VALUE,
+      DATABASE_URL_HISTORY: `postgresql://veriq_api_history:${encodeURIComponent(SECRET_PW)}@ep-wispy-glitter-bonxzmb6.c-11.us-east-2.aws.neon.tech/neondb?sslmode=verify-full`,
+    };
+
+    let closed = false;
+    const mismatchRes = await runHistoryAuthDiagnostic({
+      env: confirmedEnv,
+      connect: true,
+      createAdapter: () => ({
+        readOnlyQuery: async <T,>() => ({
+          rows: [{ current_user: 'neondb_owner', current_database: 'neondb' } as T],
+        }),
+        close: async () => {
+          closed = true;
+        },
+      }),
+    });
+    assert.equal(closed, true);
+    assert.equal(mismatchRes.authOk, false);
+    assert.equal(mismatchRes.expectedUser, 'veriq_api_history');
+    assert.equal(mismatchRes.currentUser, 'neondb_owner');
+    assert.equal(mismatchRes.currentDatabase, 'neondb');
+    assert.equal(mismatchRes.errorCode, 'ROLE_IDENTITY_MISMATCH');
+    assert.equal(mismatchRes.errorCategory, 'auth_failed');
+    assert.match(mismatchRes.summary, /authOk=false/);
+    assert.equal(mismatchRes.summary.includes(SECRET_PW), false);
+  });
 });

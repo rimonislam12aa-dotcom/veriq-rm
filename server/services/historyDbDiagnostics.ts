@@ -1,5 +1,8 @@
 import { URL } from 'node:url';
-import { resolveHistoryPostgresConnectionString } from '../historyStore.js';
+import {
+  inspectHistoryDsnQueryOverrides,
+  resolveHistoryPostgresConnectionString,
+} from '../historyStore.js';
 import { isNeonPoolerHostname } from './neonBranchGuard.js';
 
 export type SelectedHistoryEnvVar = 'DATABASE_URL_HISTORY' | 'DATABASE_URL' | 'PG*' | 'NONE';
@@ -22,6 +25,10 @@ export interface HistoryDbTargetDiagnostics {
   port: string | null;
   database: string | null;
   username: string | null;
+  effectiveUser: string | null;
+  hasQueryUserOverride: boolean;
+  hasQueryOptionsRoleOverride: boolean;
+  hasQueryTargetOverride: boolean;
   sslMode: string;
   passwordPresent: boolean;
   passwordSource: HistoryPasswordSource;
@@ -110,6 +117,10 @@ export function inspectHistoryDbTarget(
       port: null,
       database: null,
       username: null,
+      effectiveUser: null,
+      hasQueryUserOverride: false,
+      hasQueryOptionsRoleOverride: false,
+      hasQueryTargetOverride: false,
       sslMode: envSslMode ? `env:${envSslMode}` : isProd ? 'prod-enforced-verify-full' : 'unspecified',
       passwordPresent: false,
       passwordSource: 'none',
@@ -134,6 +145,10 @@ export function inspectHistoryDbTarget(
       port: null,
       database: null,
       username: null,
+      effectiveUser: null,
+      hasQueryUserOverride: false,
+      hasQueryOptionsRoleOverride: false,
+      hasQueryTargetOverride: false,
       sslMode: envSslMode ? `env:${envSslMode}` : isProd ? 'prod-enforced-verify-full' : 'unspecified',
       passwordPresent: false,
       passwordSource: 'none',
@@ -161,6 +176,10 @@ export function inspectHistoryDbTarget(
       port: null,
       database: null,
       username: null,
+      effectiveUser: null,
+      hasQueryUserOverride: false,
+      hasQueryOptionsRoleOverride: false,
+      hasQueryTargetOverride: false,
       sslMode: envSslMode ? `env:${envSslMode}` : isProd ? 'prod-enforced-verify-full' : 'unspecified',
       passwordPresent: false,
       passwordSource: 'none',
@@ -185,6 +204,10 @@ export function inspectHistoryDbTarget(
       port: null,
       database: null,
       username: null,
+      effectiveUser: null,
+      hasQueryUserOverride: false,
+      hasQueryOptionsRoleOverride: false,
+      hasQueryTargetOverride: false,
       sslMode: envSslMode ? `env:${envSslMode}` : isProd ? 'prod-enforced-verify-full' : 'unspecified',
       passwordPresent: false,
       passwordSource: 'none',
@@ -287,6 +310,9 @@ export function inspectHistoryDbTarget(
     }
   }
 
+  const queryOverrides = inspectHistoryDsnQueryOverrides(dsn);
+  const effectiveUser = queryOverrides.queryUser ?? username;
+
   return {
     selectedEnvVar,
     nodeEnv,
@@ -294,6 +320,10 @@ export function inspectHistoryDbTarget(
     port,
     database,
     username,
+    effectiveUser,
+    hasQueryUserOverride: queryOverrides.hasQueryUserOverride,
+    hasQueryOptionsRoleOverride: queryOverrides.hasQueryOptionsRoleOverride,
+    hasQueryTargetOverride: queryOverrides.hasQueryTargetOverride,
     sslMode,
     passwordPresent: hasDsnPassword,
     passwordSource,
@@ -320,6 +350,10 @@ export function formatSafeHistoryDbTargetSummary(
     `port=${diag.port ?? 'none'}`,
     `db=${diag.database ?? 'none'}`,
     `user=${diag.username ?? 'none'}`,
+    `effectiveUser=${diag.effectiveUser ?? 'none'}`,
+    `queryUserOverride=${diag.hasQueryUserOverride}`,
+    `queryOptionsRoleOverride=${diag.hasQueryOptionsRoleOverride}`,
+    `queryTargetOverride=${diag.hasQueryTargetOverride}`,
     `sslmode=${diag.sslMode}`,
     `passwordPresent=${diag.passwordPresent}`,
     `passwordSource=${diag.passwordSource}`,

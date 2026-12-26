@@ -1,8 +1,10 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  HISTORY_DEFAULT_REQUIRED_DB_ROLE,
   assertHistoryRuntimeDsnRole,
   resolveHistoryPostgresConnectionString,
+  resolveHistoryRequiredDbRole,
 } from '../server/historyStore.js';
 import { PostgresNodeAdapter } from '../server/postgresAdapter.js';
 import {
@@ -28,6 +30,7 @@ export interface HistoryAuthDiagnosticResult {
   diagnostics: HistoryDbTargetDiagnostics;
   summary: string;
   authOk: boolean | null;
+  expectedUser: string;
   currentUser: string | null;
   currentDatabase: string | null;
   errorCode: string | null;
@@ -60,12 +63,30 @@ export async function runHistoryAuthDiagnostic(options?: {
   const connect = options?.connect === true;
   const diagnostics = inspectHistoryDbTarget(env);
 
+  let expectedUser = HISTORY_DEFAULT_REQUIRED_DB_ROLE;
+  try {
+    expectedUser = resolveHistoryRequiredDbRole(env) || HISTORY_DEFAULT_REQUIRED_DB_ROLE;
+  } catch {
+    return {
+      mode: connect ? 'connect' : 'dry_run',
+      diagnostics,
+      summary: formatSafeHistoryDbTargetSummary(diagnostics, connect ? false : undefined),
+      authOk: connect ? false : null,
+      expectedUser: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
+      currentUser: null,
+      currentDatabase: null,
+      errorCode: 'INVALID_REQUIRED_ROLE',
+      errorCategory: 'auth_failed',
+    };
+  }
+
   if (!connect) {
     return {
       mode: 'dry_run',
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics),
       authOk: null,
+      expectedUser,
       currentUser: null,
       currentDatabase: null,
       errorCode: null,
@@ -80,6 +101,7 @@ export async function runHistoryAuthDiagnostic(options?: {
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics, false),
       authOk: false,
+      expectedUser,
       currentUser: null,
       currentDatabase: null,
       errorCode: 'CONFIRMATION_REQUIRED',
@@ -96,6 +118,7 @@ export async function runHistoryAuthDiagnostic(options?: {
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics, false),
       authOk: false,
+      expectedUser,
       currentUser: null,
       currentDatabase: null,
       errorCode: 'INVALID_CONNECTION_CONFIG',
@@ -109,6 +132,7 @@ export async function runHistoryAuthDiagnostic(options?: {
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics, false),
       authOk: false,
+      expectedUser,
       currentUser: null,
       currentDatabase: null,
       errorCode: 'DATABASE_NOT_CONFIGURED',
@@ -124,6 +148,7 @@ export async function runHistoryAuthDiagnostic(options?: {
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics, false),
       authOk: false,
+      expectedUser,
       currentUser: null,
       currentDatabase: null,
       errorCode: 'ROLE_GUARD_REJECTED',
@@ -148,11 +173,27 @@ export async function runHistoryAuthDiagnostic(options?: {
       typeof row.current_database === 'string' && row.current_database.trim()
         ? row.current_database.trim()
         : null;
+
+    if (currentUser !== expectedUser) {
+      return {
+        mode: 'connect',
+        diagnostics,
+        summary: formatSafeHistoryDbTargetSummary(diagnostics, false),
+        authOk: false,
+        expectedUser,
+        currentUser,
+        currentDatabase,
+        errorCode: 'ROLE_IDENTITY_MISMATCH',
+        errorCategory: 'auth_failed',
+      };
+    }
+
     return {
       mode: 'connect',
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics, true),
       authOk: true,
+      expectedUser,
       currentUser,
       currentDatabase,
       errorCode: null,
@@ -165,6 +206,7 @@ export async function runHistoryAuthDiagnostic(options?: {
       diagnostics,
       summary: formatSafeHistoryDbTargetSummary(diagnostics, false),
       authOk: false,
+      expectedUser,
       currentUser: null,
       currentDatabase: null,
       errorCode: classified.diagnosticCode,
@@ -187,12 +229,12 @@ async function main(): Promise<void> {
   }
   if (result.authOk) {
     console.log(
-      `Read-only authentication PASS (current_user=${result.currentUser ?? 'unknown'}, current_database=${result.currentDatabase ?? 'unknown'}).`
+      `Read-only authentication PASS (expected_user=${result.expectedUser}, current_user=${result.currentUser ?? 'unknown'}, current_database=${result.currentDatabase ?? 'unknown'}).`
     );
     return;
   }
   console.error(
-    `Read-only authentication FAIL (category=${result.errorCategory ?? 'unknown'}, code=${result.errorCode ?? 'unknown'}).`
+    `Read-only authentication FAIL (category=${result.errorCategory ?? 'unknown'}, code=${result.errorCode ?? 'unknown'}, expected_user=${result.expectedUser}, actual_user=${result.currentUser ?? 'none'}, current_database=${result.currentDatabase ?? 'none'}).`
   );
   process.exitCode = 1;
 }

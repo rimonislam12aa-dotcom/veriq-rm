@@ -907,6 +907,71 @@ export function resolveHistoryRequiredDbRole(
   return expectedRole;
 }
 
+const FORBIDDEN_HISTORY_DSN_QUERY_OVERRIDES = new Set([
+  'user',
+  'password',
+  'host',
+  'hostaddr',
+  'port',
+  'database',
+  'dbname',
+  'service',
+]);
+
+const OPTIONS_ROLE_OVERRIDE_RE = /(?:^|[\s;,])-?c?\s*role\s*=/i;
+
+export interface HistoryDsnQueryOverrides {
+  hasQueryUserOverride: boolean;
+  queryUser: string | null;
+  hasQueryOptionsRoleOverride: boolean;
+  hasQueryTargetOverride: boolean;
+}
+
+export function inspectHistoryDsnQueryOverrides(dsn: string): HistoryDsnQueryOverrides {
+  try {
+    const parsed = new URL(dsn);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      return {
+        hasQueryUserOverride: false,
+        queryUser: null,
+        hasQueryOptionsRoleOverride: false,
+        hasQueryTargetOverride: false,
+      };
+    }
+    let hasQueryUserOverride = false;
+    let queryUser: string | null = null;
+    let hasQueryOptionsRoleOverride = false;
+    let hasQueryTargetOverride = false;
+
+    for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+      const key = rawKey.toLowerCase();
+      if (key === 'user') {
+        hasQueryUserOverride = true;
+        const trimmed = rawVal.trim();
+        if (trimmed) queryUser = trimmed;
+      } else if (FORBIDDEN_HISTORY_DSN_QUERY_OVERRIDES.has(key)) {
+        hasQueryTargetOverride = true;
+      } else if (key === 'options' && OPTIONS_ROLE_OVERRIDE_RE.test(rawVal)) {
+        hasQueryOptionsRoleOverride = true;
+      }
+    }
+
+    return {
+      hasQueryUserOverride,
+      queryUser,
+      hasQueryOptionsRoleOverride,
+      hasQueryTargetOverride,
+    };
+  } catch {
+    return {
+      hasQueryUserOverride: false,
+      queryUser: null,
+      hasQueryOptionsRoleOverride: false,
+      hasQueryTargetOverride: false,
+    };
+  }
+}
+
 export function extractDsnUsername(dsn: string): string | null {
   try {
     const parsed = new URL(dsn);
@@ -925,14 +990,27 @@ export function extractDsnUsername(dsn: string): string | null {
 
 /**
  * Validates the history runtime DSN username strictly BEFORE creating a pool
- * or opening any PostgreSQL connection. Rejects neondb_owner / admin / crawler
- * roles and enforces HISTORY_REQUIRED_DB_ROLE without leaking secrets.
+ * or opening any PostgreSQL connection. Rejects query-parameter overrides
+ * (which pg-connection-string applies over URL authority), neondb_owner / admin /
+ * crawler roles, and enforces HISTORY_REQUIRED_DB_ROLE without leaking secrets.
  */
 export function assertHistoryRuntimeDsnRole(
   dsn: string,
   env: NodeJS.ProcessEnv = process.env
 ): string | null {
   const expectedRole = resolveHistoryRequiredDbRole(env);
+  const overrides = inspectHistoryDsnQueryOverrides(dsn);
+  if (overrides.hasQueryUserOverride || overrides.hasQueryOptionsRoleOverride) {
+    throw new DatabaseNotConfiguredError(
+      'History API refused query-parameter role override in connection string.'
+    );
+  }
+  if (overrides.hasQueryTargetOverride) {
+    throw new DatabaseNotConfiguredError(
+      'History API refused query-parameter connection override in connection string.'
+    );
+  }
+
   const username = extractDsnUsername(dsn) ?? ((env.PGUSER ?? '').trim() || null);
   const isProd = env.NODE_ENV === 'production';
 
