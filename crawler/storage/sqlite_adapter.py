@@ -23,8 +23,27 @@ from crawler.models import (
     SearchHit,
 )
 from crawler.normalization import normalize_for_search
+from crawler.redaction import (
+    sanitize_audit_actor,
+    sanitize_audit_target_id,
+    sanitize_audit_text_field,
+)
 from crawler.retry import utc_now, utc_now_iso
 from crawler.storage.base import CrawlerStorageAdapter
+
+
+def _format_sqlite_job_stats_detail(stats_json_str: Optional[str], error_code: Optional[str]) -> str:
+    inserted = 0
+    fetched = 0
+    if stats_json_str:
+        try:
+            parsed = json.loads(stats_json_str)
+            if isinstance(parsed, dict):
+                inserted = int(parsed.get('documents_inserted', 0) or 0)
+                fetched = int(parsed.get('pages_fetched', 0) or 0)
+        except Exception:
+            pass
+    return f'inserted={inserted},fetched={fetched},error={error_code or "none"}'
 
 
 def _validate_document_invariants(doc: CrawledDocument) -> None:
@@ -1435,6 +1454,529 @@ class SqliteTemporaryStorageAdapter(CrawlerStorageAdapter):
                 row = self._conn.execute(f'SELECT COUNT(*) AS cnt FROM {table}').fetchone()
                 counts[table] = int(row['cnt']) if row is not None else 0
         return counts
+
+    def _append_audit_log_tx(
+        self,
+        *,
+        event_type: str,
+        actor: Any,
+        role: Optional[str],
+        target_type: Optional[str],
+        target_id: Optional[str],
+        status: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        safe_event_type = (
+            sanitize_audit_text_field(event_type, max_length=128, strip_control_chars=True)
+            or 'audit_event'
+        )
+        safe_actor = sanitize_audit_actor(actor)
+        safe_role = sanitize_audit_text_field(role, max_length=64, strip_control_chars=True)
+        safe_target_type = sanitize_audit_text_field(
+            target_type, max_length=64, strip_control_chars=True
+        )
+        safe_target_id = sanitize_audit_target_id(target_id, safe_target_type)
+        safe_status = status if status in ('success', 'failure', 'blocked') else 'failure'
+        safe_detail = sanitize_audit_text_field(detail, max_length=500)
+
+        self._conn.execute(
+            """
+            INSERT INTO audit_logs (
+              id, event_type, actor, role, ip_address, target_type, target_id, status, detail
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?);
+            """,
+            (
+                str(uuid.uuid4()),
+                safe_event_type,
+                safe_actor,
+                safe_role,
+                safe_target_type,
+                safe_target_id,
+                safe_status,
+                safe_detail,
+            ),
+        )
+
+    def append_audit_log(
+        self,
+        *,
+        event_type: str,
+        actor: Any,
+        role: Optional[str],
+        target_type: Optional[str],
+        target_id: Optional[str],
+        status: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            self._begin_immediate()
+            try:
+                self._append_audit_log_tx(
+                    event_type=event_type,
+                    actor=actor,
+                    role=role,
+                    target_type=target_type,
+                    target_id=target_id,
+                    status=status,
+                    detail=detail,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def _reconcile_timed_out_jobs_tx(self, *, now_iso: Optional[str] = None) -> int:
+        ref_expr = now_iso if now_iso is not None else utc_now_iso()
+        rows = self._conn.execute(
+            """
+            SELECT id, requested_by, status
+            FROM crawl_jobs
+            WHERE status IN ('running', 'cancel_requested')
+              AND started_at IS NOT NULL
+              AND (julianday(?) - julianday(started_at)) * 86400.0 > (timeout_sec + 5);
+            """,
+            (ref_expr,),
+        ).fetchall()
+        count = 0
+        for row in rows:
+            row_id = str(row['id'])
+            row_actor = row['requested_by']
+            row_status = str(row['status'])
+            if row_status == 'cancel_requested':
+                cur = self._conn.execute(
+                    """
+                    UPDATE crawl_jobs SET
+                      status = 'cancelled',
+                      error_code = 'CANCELLED_BY_REQUEST',
+                      finished_at = ?,
+                      updated_at = ?
+                    WHERE id = ? AND status = 'cancel_requested';
+                    """,
+                    (ref_expr, ref_expr, row_id),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    self._append_audit_log_tx(
+                        event_type='job_cancelled',
+                        actor=row_actor,
+                        role='crawler_admin',
+                        target_type='crawl_job',
+                        target_id=row_id,
+                        status='success',
+                        detail='Marked cancelled after exceeding timeout_sec',
+                    )
+                    count += 1
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE crawl_jobs SET
+                      status = 'failed',
+                      error_code = 'JOB_TIMEOUT',
+                      finished_at = ?,
+                      updated_at = ?
+                    WHERE id = ? AND status = 'running';
+                    """,
+                    (ref_expr, ref_expr, row_id),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    self._append_audit_log_tx(
+                        event_type='job_timeout_reconciled',
+                        actor=row_actor,
+                        role='crawler_admin',
+                        target_type='crawl_job',
+                        target_id=row_id,
+                        status='failure',
+                        detail='Marked failed after exceeding timeout_sec',
+                    )
+                    count += 1
+        return count
+
+    def reconcile_timed_out_jobs(
+        self,
+        *,
+        now_iso: Optional[str] = None,
+    ) -> int:
+        with self._lock:
+            self._begin_immediate()
+            try:
+                count = self._reconcile_timed_out_jobs_tx(now_iso=now_iso)
+                self._conn.commit()
+                return count
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> dict[str, Any]:
+        pid = os.getpid() if worker_pid is None else int(worker_pid)
+        ref_ts = now_iso or utc_now_iso()
+        with self._lock:
+            self._begin_immediate()
+            try:
+                self._reconcile_timed_out_jobs_tx(now_iso=ref_ts)
+
+                job_row = self._conn.execute(
+                    'SELECT * FROM crawl_jobs WHERE id = ?',
+                    (job_id,),
+                ).fetchone()
+                if job_row is None:
+                    self._conn.rollback()
+                    return {'ok': False, 'status': 'not_found', 'error_code': 'JOB_NOT_FOUND'}
+
+                current_status = str(job_row['status'])
+                if current_status != 'queued':
+                    self._conn.rollback()
+                    return {
+                        'ok': False,
+                        'status': current_status,
+                        'error_code': f'JOB_NOT_QUEUED:{current_status}',
+                    }
+
+                active_other = self._conn.execute(
+                    "SELECT id FROM crawl_jobs WHERE id != ? AND status IN ('running', 'cancel_requested') LIMIT 1",
+                    (job_id,),
+                ).fetchone()
+                if active_other is not None:
+                    self._conn.rollback()
+                    return {
+                        'ok': False,
+                        'status': 'conflict',
+                        'error_code': 'CONCURRENT_JOB_ACTIVE',
+                    }
+
+                requested_by = (
+                    str(job_row['requested_by'])
+                    if job_row['requested_by'] is not None
+                    else None
+                )
+                cur = self._conn.execute(
+                    """
+                    UPDATE crawl_jobs SET
+                      status = 'running',
+                      worker_pid = ?,
+                      started_at = COALESCE(started_at, datetime('now')),
+                      updated_at = datetime('now')
+                    WHERE id = ? AND status = 'queued';
+                    """,
+                    (pid, job_id),
+                )
+                if not cur.rowcount or cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return {
+                        'ok': False,
+                        'status': 'conflict',
+                        'error_code': 'JOB_CLAIM_CONFLICT',
+                    }
+
+                self._append_audit_log_tx(
+                    event_type='job_started',
+                    actor=actor if actor is not None else requested_by,
+                    role='crawler_admin',
+                    target_type='crawl_job',
+                    target_id=job_id,
+                    status='success',
+                    detail=f'worker_pid={pid}',
+                )
+                self._conn.commit()
+                seed_raw = str(job_row['seed_urls_json'])
+                seed_urls = json.loads(seed_raw)
+                return {
+                    'ok': True,
+                    'status': 'running',
+                    'job': {
+                        'id': str(job_row['id']),
+                        'run_label': str(job_row['run_label']),
+                        'status': 'running',
+                        'seed_urls_json': seed_urls if isinstance(seed_urls, list) else [],
+                        'max_documents': int(job_row['max_documents']),
+                        'max_depth': int(job_row['max_depth']),
+                        'follow_links': bool(job_row['follow_links']),
+                        'timeout_sec': int(job_row['timeout_sec']),
+                        'requested_by': requested_by,
+                        'crawl_run_id': job_row['crawl_run_id'],
+                        'worker_pid': pid,
+                    },
+                }
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def mark_job_running(
+        self,
+        job_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        result = self.claim_job(job_id, worker_pid=worker_pid, actor=actor, now_iso=now_iso)
+        if result['ok']:
+            return True, 'running'
+        return False, str(result.get('error_code') or result.get('status') or 'conflict')
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                'SELECT status FROM crawl_jobs WHERE id = ?',
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return True
+        return str(row['status']) in ('cancel_requested', 'cancelled')
+
+    def _transition_job_cancelled_tx(
+        self,
+        *,
+        job_id: str,
+        error_code: str,
+        crawl_run_id: Optional[str],
+        stats_json_str: Optional[str],
+        audit_actor: Any,
+    ) -> bool:
+        cur = self._conn.execute(
+            """
+            UPDATE crawl_jobs SET
+              status = 'cancelled',
+              crawl_run_id = COALESCE(?, crawl_run_id),
+              stats_json = COALESCE(?, stats_json),
+              error_code = ?,
+              finished_at = datetime('now'),
+              updated_at = datetime('now')
+            WHERE id = ? AND status IN ('queued', 'running', 'cancel_requested');
+            """,
+            (crawl_run_id, stats_json_str, error_code, job_id),
+        )
+        applied = bool(cur.rowcount and cur.rowcount > 0)
+        if applied:
+            self._append_audit_log_tx(
+                event_type='job_cancelled',
+                actor=audit_actor,
+                role='crawler_admin',
+                target_type='crawl_job',
+                target_id=job_id,
+                status='success',
+                detail=_format_sqlite_job_stats_detail(stats_json_str, error_code),
+            )
+        return applied
+
+    def finish_job(
+        self,
+        job_id: str,
+        *,
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        del now_iso
+        stats_str = (
+            stats_json
+            if isinstance(stats_json, str) or stats_json is None
+            else json.dumps(stats_json, ensure_ascii=False)
+        )
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    'SELECT status, requested_by FROM crawl_jobs WHERE id = ?',
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return False, 'not_found'
+                current_status = str(row['status'])
+                audit_actor = actor if actor is not None else row['requested_by']
+                if current_status == 'cancelled':
+                    self._conn.rollback()
+                    return False, 'cancelled'
+                if current_status == 'cancel_requested':
+                    self._transition_job_cancelled_tx(
+                        job_id=job_id,
+                        error_code='CANCELLED_BY_REQUEST',
+                        crawl_run_id=crawl_run_id,
+                        stats_json_str=stats_str,
+                        audit_actor=audit_actor,
+                    )
+                    self._conn.commit()
+                    return False, 'cancelled'
+                if current_status != 'running':
+                    self._conn.rollback()
+                    return False, current_status
+
+                cur = self._conn.execute(
+                    """
+                    UPDATE crawl_jobs SET
+                      status = 'completed',
+                      crawl_run_id = COALESCE(?, crawl_run_id),
+                      stats_json = COALESCE(?, stats_json),
+                      error_code = NULL,
+                      finished_at = datetime('now'),
+                      updated_at = datetime('now')
+                    WHERE id = ? AND status = 'running';
+                    """,
+                    (crawl_run_id, stats_str, job_id),
+                )
+                if not cur.rowcount or cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return False, 'conflict'
+                self._append_audit_log_tx(
+                    event_type='job_completed',
+                    actor=audit_actor,
+                    role='crawler_admin',
+                    target_type='crawl_job',
+                    target_id=job_id,
+                    status='success',
+                    detail=_format_sqlite_job_stats_detail(stats_str, None),
+                )
+                self._conn.commit()
+                return True, 'completed'
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def mark_job_failed(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        del now_iso
+        stats_str = (
+            stats_json
+            if isinstance(stats_json, str) or stats_json is None
+            else json.dumps(stats_json, ensure_ascii=False)
+        )
+        safe_error_code = (
+            sanitize_audit_text_field(error_code, max_length=128, strip_control_chars=True)
+            or 'WORKER_FAILURE'
+        )
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    'SELECT status, requested_by FROM crawl_jobs WHERE id = ?',
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return False, 'not_found'
+                current_status = str(row['status'])
+                audit_actor = actor if actor is not None else row['requested_by']
+                if current_status == 'cancelled':
+                    self._conn.rollback()
+                    return False, 'cancelled'
+                if current_status == 'cancel_requested':
+                    self._transition_job_cancelled_tx(
+                        job_id=job_id,
+                        error_code='CANCELLED_BY_REQUEST',
+                        crawl_run_id=crawl_run_id,
+                        stats_json_str=stats_str,
+                        audit_actor=audit_actor,
+                    )
+                    self._conn.commit()
+                    return False, 'cancelled'
+                if current_status not in ('queued', 'running'):
+                    self._conn.rollback()
+                    return False, current_status
+
+                cur = self._conn.execute(
+                    """
+                    UPDATE crawl_jobs SET
+                      status = 'failed',
+                      crawl_run_id = COALESCE(?, crawl_run_id),
+                      stats_json = COALESCE(?, stats_json),
+                      error_code = ?,
+                      finished_at = datetime('now'),
+                      updated_at = datetime('now')
+                    WHERE id = ? AND status IN ('queued', 'running');
+                    """,
+                    (crawl_run_id, stats_str, safe_error_code, job_id),
+                )
+                if not cur.rowcount or cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return False, 'conflict'
+                self._append_audit_log_tx(
+                    event_type='job_failed',
+                    actor=audit_actor,
+                    role='crawler_admin',
+                    target_type='crawl_job',
+                    target_id=job_id,
+                    status='failure',
+                    detail=(
+                        _format_sqlite_job_stats_detail(stats_str, safe_error_code)
+                        if stats_str
+                        else safe_error_code
+                    ),
+                )
+                self._conn.commit()
+                return True, 'failed'
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def mark_job_cancelled(
+        self,
+        job_id: str,
+        *,
+        error_code: str = 'CANCELLED_BY_REQUEST',
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        del now_iso
+        stats_str = (
+            stats_json
+            if isinstance(stats_json, str) or stats_json is None
+            else json.dumps(stats_json, ensure_ascii=False)
+        )
+        safe_error_code = (
+            sanitize_audit_text_field(error_code, max_length=128, strip_control_chars=True)
+            or 'CANCELLED_BY_REQUEST'
+        )
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    'SELECT status, requested_by FROM crawl_jobs WHERE id = ?',
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return False, 'not_found'
+                current_status = str(row['status'])
+                audit_actor = actor if actor is not None else row['requested_by']
+                if current_status == 'cancelled':
+                    self._conn.rollback()
+                    return True, 'cancelled'
+                if current_status in ('completed', 'failed'):
+                    self._conn.rollback()
+                    return False, current_status
+
+                applied = self._transition_job_cancelled_tx(
+                    job_id=job_id,
+                    error_code=safe_error_code,
+                    crawl_run_id=crawl_run_id,
+                    stats_json_str=stats_str,
+                    audit_actor=audit_actor,
+                )
+                if not applied:
+                    self._conn.rollback()
+                    return False, 'conflict'
+                self._conn.commit()
+                return True, 'cancelled'
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def close(self) -> None:
         with self._lock:

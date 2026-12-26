@@ -898,7 +898,7 @@ class TestPersistentFrontierAndWorker(unittest.TestCase):
             finally:
                 verify.close()
 
-    def test_worker_routes_through_storage_factory_and_fails_closed_for_postgres(self) -> None:
+    def test_worker_routes_through_storage_factory_and_runs_postgres_lifecycle(self) -> None:
         # 1. VERIQ_STORAGE_BACKEND=postgres without DATABASE_URL must fail closed (never fall back to SQLite)
         with patch.dict(
             os.environ,
@@ -921,25 +921,124 @@ class TestPersistentFrontierAndWorker(unittest.TestCase):
                     hmac_secret='k' * 40,
                 )
 
-        # 2. Explicit non-SQLite adapter returned by create_storage_adapter:
-        #    - CrawlerWorkerService creates a single maintenance adapter (no duplicate pools), reuses it, and closes on stop()
-        #    - run_crawl_job closes the adapter and returns fail-closed error instead of falling back to SQLite
+        # 2. Explicit Postgres adapter returned by create_storage_adapter:
+        #    - run_crawl_job uses unified lifecycle methods (claim_job, is_cancel_requested, finish_job)
+        #    - Handles JSONB list seed_urls_json and closes adapter cleanly
+        job_id = str(uuid.uuid4())
+        run_id = str(uuid.uuid4())
         fake_pg = MagicMock()
         fake_pg.backend_name = 'postgres'
-        with patch('crawler.worker.create_storage_adapter', return_value=fake_pg) as factory_mock:
+        fake_pg.claim_job.return_value = {
+            'ok': True,
+            'status': 'running',
+            'job': {
+                'id': job_id,
+                'run_label': 'pg-lifecycle-test',
+                'status': 'running',
+                'seed_urls_json': ['https://www.who.int/news/item-pg'],
+                'max_documents': 5,
+                'max_depth': 0,
+                'follow_links': False,
+                'timeout_sec': 60,
+                'requested_by': 'veriq_admin',
+                'crawl_run_id': None,
+                'worker_pid': 4242,
+            },
+        }
+        fake_pg.is_cancel_requested.return_value = False
+        fake_pg.finish_job.return_value = (True, 'completed')
+
+        from crawler.models import CrawlRunStats
+
+        fake_stats = CrawlRunStats(run_id=run_id, pages_fetched=1, documents_inserted=1)
+        with (
+            patch('crawler.worker.create_storage_adapter', return_value=fake_pg) as factory_mock,
+            patch('crawler.worker.VeriqBasicCrawler') as crawler_cls,
+        ):
+            crawler_cls.return_value.crawl_urls.return_value = fake_stats
             pg_dsn = 'postgresql://pg_u:PgSecretPass@db.example.invalid:5432/veriq?sslmode=require'
             res = run_crawl_job(
-                str(uuid.uuid4()),
+                job_id,
                 storage_backend='postgres',
                 postgres_dsn=pg_dsn,
+                seed_domains_path='/nonexistent/seed_domains.json',
             )
-            self.assertFalse(res['ok'])
-            self.assertEqual(res['status'], 'failed')
-            self.assertEqual(res['error_code'], 'POSTGRES_JOB_LIFECYCLE_UNSUPPORTED')
-            self.assertEqual(res['backend'], 'postgres')
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['status'], 'completed')
+            self.assertEqual(res['crawl_run_id'], run_id)
+            self.assertIsNone(res['error_code'])
             factory_mock.assert_called_once()
+            fake_pg.initialize.assert_called_once()
+            fake_pg.claim_job.assert_called_once()
+            fake_pg.finish_job.assert_called_once()
             fake_pg.close.assert_called_once()
 
+            # 3. Cancel/completion race returned by finish_job is respected
+            fake_pg.reset_mock()
+            fake_pg.claim_job.return_value = {
+                'ok': True,
+                'status': 'running',
+                'job': {
+                    'id': job_id,
+                    'run_label': 'pg-race-test',
+                    'status': 'running',
+                    'seed_urls_json': ['https://www.who.int/news/item-pg'],
+                    'max_documents': 5,
+                    'max_depth': 0,
+                    'follow_links': False,
+                    'timeout_sec': 60,
+                    'requested_by': 'veriq_admin',
+                    'crawl_run_id': None,
+                    'worker_pid': 4242,
+                },
+            }
+            fake_pg.is_cancel_requested.return_value = False
+            fake_pg.finish_job.return_value = (False, 'cancelled')
+            res_race = run_crawl_job(
+                job_id,
+                storage_backend='postgres',
+                postgres_dsn=pg_dsn,
+                seed_domains_path='/nonexistent/seed_domains.json',
+            )
+            self.assertTrue(res_race['ok'])
+            self.assertEqual(res_race['status'], 'cancelled')
+            self.assertEqual(res_race['error_code'], 'CANCELLED_BY_REQUEST')
+            fake_pg.close.assert_called_once()
+
+            # 4. Worker exception preserves cancelled if mark_job_failed detects cancel race
+            fake_pg.reset_mock()
+            fake_pg.claim_job.return_value = {
+                'ok': True,
+                'status': 'running',
+                'job': {
+                    'id': job_id,
+                    'run_label': 'pg-exc-race',
+                    'status': 'running',
+                    'seed_urls_json': ['https://www.who.int/news/item-pg'],
+                    'max_documents': 5,
+                    'max_depth': 0,
+                    'follow_links': False,
+                    'timeout_sec': 60,
+                    'requested_by': 'veriq_admin',
+                    'crawl_run_id': None,
+                    'worker_pid': 4242,
+                },
+            }
+            crawler_cls.return_value.crawl_urls.side_effect = RuntimeError('boom')
+            fake_pg.mark_job_failed.return_value = (False, 'cancelled')
+            res_exc = run_crawl_job(
+                job_id,
+                storage_backend='postgres',
+                postgres_dsn=pg_dsn,
+                seed_domains_path='/nonexistent/seed_domains.json',
+            )
+            self.assertFalse(res_exc['ok'])
+            self.assertEqual(res_exc['status'], 'cancelled')
+            self.assertEqual(res_exc['error_code'], 'CANCELLED_BY_REQUEST')
+            fake_pg.mark_job_failed.assert_called_once()
+            fake_pg.close.assert_called_once()
+
+            # 5. CrawlerWorkerService creates a single maintenance adapter and closes on stop()
             fake_pg.reset_mock()
             factory_mock.reset_mock()
             svc = CrawlerWorkerService(
@@ -954,7 +1053,6 @@ class TestPersistentFrontierAndWorker(unittest.TestCase):
                 factory_mock.assert_called_once()
                 svc._run_startup_and_maintenance_tick()
                 svc._run_startup_and_maintenance_tick()
-                # Maintenance initializes once and never calls create_storage_adapter repeatedly per tick
                 factory_mock.assert_called_once()
                 fake_pg.initialize.assert_called_once()
                 self.assertEqual(fake_pg.reclaim_expired_leases.call_count, 2)
@@ -962,6 +1060,92 @@ class TestPersistentFrontierAndWorker(unittest.TestCase):
             finally:
                 svc.stop()
             fake_pg.close.assert_called_once()
+
+    def test_sqlite_concurrent_job_claiming_and_cancel_completion_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = str(Path(tmp_dir) / 'concurrent_jobs.sqlite3')
+            setup = SqliteTemporaryStorageAdapter(db_path)
+            setup.initialize()
+            job_a = str(uuid.uuid4())
+            job_b = str(uuid.uuid4())
+            for jid, uhash in ((job_a, 'a' * 64), (job_b, 'b' * 64)):
+                setup._conn.execute(
+                    """
+                    INSERT INTO crawl_jobs (
+                      id, run_label, status, seed_urls_json, urls_hash,
+                      max_documents, max_depth, follow_links, timeout_sec, requested_by
+                    ) VALUES (?, ?, 'queued', ?, ?, 5, 0, 0, 60, 'veriq_admin');
+                    """,
+                    (jid, f'job-{jid[:6]}', json.dumps(['https://www.who.int/news/x']), uhash),
+                )
+            setup._conn.commit()
+            setup.close()
+
+            # Two workers race to claim job_a simultaneously -> exactly one wins
+            results: list[dict] = []
+            barrier = threading.Barrier(2)
+
+            def _claim_same() -> None:
+                s = SqliteTemporaryStorageAdapter(db_path)
+                try:
+                    barrier.wait()
+                    results.append(s.claim_job(job_a))
+                finally:
+                    s.close()
+
+            t1 = threading.Thread(target=_claim_same)
+            t2 = threading.Thread(target=_claim_same)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            winners = [r for r in results if r['ok']]
+            losers = [r for r in results if not r['ok']]
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(len(losers), 1)
+            self.assertEqual(losers[0]['status'], 'running')
+
+            # Second job cannot be claimed while job_a is running
+            checker = SqliteTemporaryStorageAdapter(db_path)
+            try:
+                blocked = checker.claim_job(job_b)
+                self.assertFalse(blocked['ok'])
+                self.assertEqual(blocked['error_code'], 'CONCURRENT_JOB_ACTIVE')
+
+                # Simulate admin marking job_a as cancel_requested right before finish_job()
+                checker._conn.execute(
+                    "UPDATE crawl_jobs SET status = 'cancel_requested' WHERE id = ?",
+                    (job_a,),
+                )
+                checker._conn.commit()
+
+                ok_fin, st_fin = checker.finish_job(
+                    job_a,
+                    stats_json=json.dumps({'documents_inserted': 1, 'pages_fetched': 1}),
+                )
+                self.assertFalse(ok_fin)
+                self.assertEqual(st_fin, 'cancelled')
+                row = checker._conn.execute(
+                    'SELECT status, error_code FROM crawl_jobs WHERE id = ?',
+                    (job_a,),
+                ).fetchone()
+                self.assertEqual(row['status'], 'cancelled')
+                self.assertEqual(row['error_code'], 'CANCELLED_BY_REQUEST')
+
+                # Now that job_a is cancelled, job_b can be claimed and completed
+                claimed_b = checker.claim_job(job_b)
+                self.assertTrue(claimed_b['ok'])
+                ok_b, st_b = checker.finish_job(job_b)
+                self.assertTrue(ok_b)
+                self.assertEqual(st_b, 'completed')
+
+                # mark_job_cancelled must never overwrite completed
+                ok_cc, st_cc = checker.mark_job_cancelled(job_b)
+                self.assertFalse(ok_cc)
+                self.assertEqual(st_cc, 'completed')
+            finally:
+                checker.close()
 
     def test_worker_health_endpoint_method_handling_and_zero_secret_leakage(self) -> None:
         secret = 'h' * 40

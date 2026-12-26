@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import logging
+import os
 import uuid
 from typing import Optional, Any
 from urllib.parse import urlparse
@@ -21,10 +22,63 @@ from crawler.normalization import (
     normalize_for_search,
     normalize_unicode_and_digits,
 )
+from crawler.redaction import (
+    sanitize_audit_actor,
+    sanitize_audit_target_id,
+    sanitize_audit_text_field,
+)
 from crawler.retry import utc_now, utc_now_iso
 from crawler.storage.base import CrawlerStorageAdapter
 
 logger = logging.getLogger('veriq.crawler.postgres')
+
+
+def _parse_uuid(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return str(uuid.UUID(raw))
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    return getattr(exc, 'sqlstate', None) == '23505' or type(exc).__name__ == 'UniqueViolation'
+
+
+def _normalize_stats_json(stats_json: Optional[Any]) -> Optional[str]:
+    if stats_json is None:
+        return None
+    if isinstance(stats_json, str):
+        return stats_json
+    return json.dumps(stats_json, ensure_ascii=False)
+
+
+def _normalize_seed_urls(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        return [str(u) for u in raw]
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(u) for u in parsed]
+    return []
+
+
+def _format_job_stats_detail(stats_json_str: Optional[str], error_code: Optional[str]) -> str:
+    inserted = 0
+    fetched = 0
+    if stats_json_str:
+        try:
+            parsed = json.loads(stats_json_str)
+            if isinstance(parsed, dict):
+                inserted = int(parsed.get('documents_inserted', 0) or 0)
+                fetched = int(parsed.get('pages_fetched', 0) or 0)
+        except Exception:
+            pass
+    return f'inserted={inserted},fetched={fetched},error={error_code or "none"}'
 
 try:
     import psycopg
@@ -288,7 +342,18 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
                             item.priority,
                         ),
                     )
-                    counts['inserted'] += 1
+                    if (cur.rowcount or 0) > 0:
+                        counts['inserted'] += 1
+                    else:
+                        cur.execute(
+                            'SELECT status FROM public.crawl_urls WHERE url_hash = %s;',
+                            (item.url_hash,),
+                        )
+                        raced = cur.fetchone()
+                        if raced is not None and str(raced['status']) in ('fetched', 'completed'):
+                            counts['already_completed'] += 1
+                        else:
+                            counts['already_existing'] += 1
             conn.commit()
         return counts
 
@@ -761,64 +826,81 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
                         conn.commit()
                         return str(dup['id']), False
 
-                    cur.execute(
-                        """
-                        UPDATE public.documents SET
-                          crawl_url_id = COALESCE(%s, crawl_url_id),
-                          doi = COALESCE(%s, doi),
-                          fetched_url = COALESCE(%s, fetched_url),
-                          title_original = %s,
-                          title_normalized = %s,
-                          publisher = COALESCE(%s, publisher),
-                          authors_json = CASE WHEN %s != '[]' THEN %s::jsonb ELSE authors_json END,
-                          metadata_json = COALESCE(%s::jsonb, metadata_json),
-                          category_hint = %s,
-                          language = %s,
-                          publication_date = COALESCE(%s, publication_date),
-                          publication_date_raw = COALESCE(%s, publication_date_raw),
-                          publication_date_source = COALESCE(%s, publication_date_source),
-                          excerpt = %s,
-                          extracted_text = %s,
-                          normalized_text = %s,
-                          content_depth = %s,
-                          content_format = %s,
-                          word_count = %s,
-                          content_sha256 = %s,
-                          simhash64 = %s,
-                          authority_tier = %s,
-                          is_indexable = %s,
-                          fetched_at = NOW(),
-                          updated_at = NOW()
-                        WHERE id::text = %s;
-                        """,
-                        (
-                            doc.crawl_url_id,
-                            doc.doi,
-                            doc.fetched_url,
-                            doc.title_original,
-                            doc.title_normalized,
-                            doc.publisher,
-                            authors_json,
-                            authors_json,
-                            metadata_json,
-                            doc.category_hint,
-                            doc.language,
-                            doc.publication_date,
-                            doc.publication_date_raw,
-                            doc.publication_date_source,
-                            doc.excerpt,
-                            doc.extracted_text,
-                            doc.normalized_text,
-                            doc.content_depth,
-                            doc.content_format,
-                            doc.word_count,
-                            doc.content_sha256,
-                            doc.simhash64,
-                            doc.authority_tier,
-                            doc.is_indexable,
-                            doc_id,
-                        ),
-                    )
+                    cur.execute('SAVEPOINT sp_doc_update;')
+                    try:
+                        cur.execute(
+                            """
+                            UPDATE public.documents SET
+                              crawl_url_id = COALESCE(%s, crawl_url_id),
+                              doi = COALESCE(%s, doi),
+                              fetched_url = COALESCE(%s, fetched_url),
+                              title_original = %s,
+                              title_normalized = %s,
+                              publisher = COALESCE(%s, publisher),
+                              authors_json = CASE WHEN %s != '[]' THEN %s::jsonb ELSE authors_json END,
+                              metadata_json = COALESCE(%s::jsonb, metadata_json),
+                              category_hint = %s,
+                              language = %s,
+                              publication_date = COALESCE(%s, publication_date),
+                              publication_date_raw = COALESCE(%s, publication_date_raw),
+                              publication_date_source = COALESCE(%s, publication_date_source),
+                              excerpt = %s,
+                              extracted_text = %s,
+                              normalized_text = %s,
+                              content_depth = %s,
+                              content_format = %s,
+                              word_count = %s,
+                              content_sha256 = %s,
+                              simhash64 = %s,
+                              authority_tier = %s,
+                              is_indexable = %s,
+                              fetched_at = NOW(),
+                              updated_at = NOW()
+                            WHERE id::text = %s;
+                            """,
+                            (
+                                doc.crawl_url_id,
+                                doc.doi,
+                                doc.fetched_url,
+                                doc.title_original,
+                                doc.title_normalized,
+                                doc.publisher,
+                                authors_json,
+                                authors_json,
+                                metadata_json,
+                                doc.category_hint,
+                                doc.language,
+                                doc.publication_date,
+                                doc.publication_date_raw,
+                                doc.publication_date_source,
+                                doc.excerpt,
+                                doc.extracted_text,
+                                doc.normalized_text,
+                                doc.content_depth,
+                                doc.content_format,
+                                doc.word_count,
+                                doc.content_sha256,
+                                doc.simhash64,
+                                doc.authority_tier,
+                                doc.is_indexable,
+                                doc_id,
+                            ),
+                        )
+                        cur.execute('RELEASE SAVEPOINT sp_doc_update;')
+                    except Exception as exc:
+                        if not _is_unique_violation(exc):
+                            raise
+                        cur.execute('ROLLBACK TO SAVEPOINT sp_doc_update;')
+                        cur.execute('RELEASE SAVEPOINT sp_doc_update;')
+                        cur.execute(
+                            'SELECT id::text FROM public.documents WHERE content_sha256 = %s LIMIT 1;',
+                            (doc.content_sha256,),
+                        )
+                        raced_dup = cur.fetchone()
+                        conn.commit()
+                        if raced_dup is not None:
+                            return str(raced_dup['id']), False
+                        return doc_id, False
                     conn.commit()
                     return doc_id, False
 
@@ -848,7 +930,9 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
                       %s, %s, %s, %s,
                       %s, %s, %s, %s, %s,
                       %s, %s
-                    );
+                    )
+                    ON CONFLICT DO NOTHING
+                    RETURNING id::text;
                     """,
                     (
                         doc_id,
@@ -881,8 +965,32 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
                         doc.is_indexable,
                     ),
                 )
+                inserted_row = cur.fetchone()
+                if inserted_row is not None:
+                    conn.commit()
+                    return str(inserted_row['id']), True
+
+                cur.execute(
+                    """
+                    SELECT id::text
+                    FROM public.documents
+                    WHERE canonical_url = %s OR url_hash = %s OR content_sha256 = %s
+                    ORDER BY (canonical_url = %s) DESC, (content_sha256 = %s) DESC
+                    LIMIT 1;
+                    """,
+                    (
+                        doc.canonical_url,
+                        doc.url_hash,
+                        doc.content_sha256,
+                        doc.canonical_url,
+                        doc.content_sha256,
+                    ),
+                )
+                winner = cur.fetchone()
                 conn.commit()
-                return doc_id, True
+                if winner is not None:
+                    return str(winner['id']), False
+                raise RuntimeError('DOCUMENT_INSERT_CONFLICT_UNRESOLVED')
 
     def search_documents(
         self,
@@ -1019,6 +1127,625 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
                     row = cur.fetchone()
                     counts[table] = int(row['cnt']) if row is not None else 0
         return counts
+
+    def _append_audit_log_cur(
+        self,
+        cur: Any,
+        *,
+        event_type: str,
+        actor: Any,
+        role: Optional[str],
+        target_type: Optional[str],
+        target_id: Optional[str],
+        status: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        """
+        Insert a redacted append-only audit log entry without RETURNING.
+        Strictly complies with veriq_crawler_rw INSERT-only grant on public.audit_logs.
+        """
+        safe_event_type = (
+            sanitize_audit_text_field(event_type, max_length=128, strip_control_chars=True)
+            or 'audit_event'
+        )
+        safe_actor = sanitize_audit_actor(actor)
+        safe_role = sanitize_audit_text_field(role, max_length=64, strip_control_chars=True)
+        safe_target_type = sanitize_audit_text_field(
+            target_type, max_length=64, strip_control_chars=True
+        )
+        safe_target_id = sanitize_audit_target_id(target_id, safe_target_type)
+        safe_status = status if status in ('success', 'failure', 'blocked') else 'failure'
+        safe_detail = sanitize_audit_text_field(detail, max_length=500)
+
+        cur.execute(
+            """
+            INSERT INTO public.audit_logs (
+              id, event_type, actor, role, ip_address, target_type, target_id, status, detail
+            ) VALUES (%s::uuid, %s, %s, %s, NULL, %s, %s, %s, %s);
+            """,
+            (
+                str(uuid.uuid4()),
+                safe_event_type,
+                safe_actor,
+                safe_role,
+                safe_target_type,
+                safe_target_id,
+                safe_status,
+                safe_detail,
+            ),
+        )
+
+    def append_audit_log(
+        self,
+        *,
+        event_type: str,
+        actor: Any,
+        role: Optional[str],
+        target_type: Optional[str],
+        target_id: Optional[str],
+        status: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    self._append_audit_log_cur(
+                        cur,
+                        event_type=event_type,
+                        actor=actor,
+                        role=role,
+                        target_type=target_type,
+                        target_id=target_id,
+                        status=status,
+                        detail=detail,
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _reconcile_timed_out_jobs_cur(
+        self,
+        cur: Any,
+        *,
+        now_iso: Optional[str] = None,
+    ) -> int:
+        ref_ts = now_iso
+        cur.execute(
+            """
+            UPDATE public.crawl_jobs SET
+              status = CASE WHEN status = 'cancel_requested' THEN 'cancelled' ELSE 'failed' END,
+              error_code = CASE WHEN status = 'cancel_requested' THEN 'CANCELLED_BY_REQUEST' ELSE 'JOB_TIMEOUT' END,
+              finished_at = COALESCE(%s::timestamptz, NOW()),
+              updated_at = COALESCE(%s::timestamptz, NOW())
+            WHERE status IN ('running', 'cancel_requested')
+              AND started_at IS NOT NULL
+              AND (started_at + make_interval(secs => timeout_sec + 5)) < COALESCE(%s::timestamptz, NOW())
+            RETURNING id::text, requested_by, status;
+            """,
+            (ref_ts, ref_ts, ref_ts),
+        )
+        rows = cur.fetchall()
+        for row in rows:
+            row_id = str(row['id'])
+            row_actor = row.get('requested_by')
+            row_status = str(row.get('status') or 'failed')
+            if row_status == 'cancelled':
+                self._append_audit_log_cur(
+                    cur,
+                    event_type='job_cancelled',
+                    actor=row_actor,
+                    role='crawler_admin',
+                    target_type='crawl_job',
+                    target_id=row_id,
+                    status='success',
+                    detail='Marked cancelled after exceeding timeout_sec',
+                )
+            else:
+                self._append_audit_log_cur(
+                    cur,
+                    event_type='job_timeout_reconciled',
+                    actor=row_actor,
+                    role='crawler_admin',
+                    target_type='crawl_job',
+                    target_id=row_id,
+                    status='failure',
+                    detail='Marked failed after exceeding timeout_sec',
+                )
+        return len(rows)
+
+    def reconcile_timed_out_jobs(
+        self,
+        *,
+        now_iso: Optional[str] = None,
+    ) -> int:
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    count = self._reconcile_timed_out_jobs_cur(cur, now_iso=now_iso)
+                conn.commit()
+                return count
+            except Exception:
+                conn.rollback()
+                raise
+
+    def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> dict[str, Any]:
+        parsed_id = _parse_uuid(job_id)
+        if parsed_id is None:
+            return {'ok': False, 'status': 'not_found', 'error_code': 'JOB_NOT_FOUND'}
+
+        pid = os.getpid() if worker_pid is None else int(worker_pid)
+        ref_ts = now_iso
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    self._reconcile_timed_out_jobs_cur(cur, now_iso=ref_ts)
+
+                    cur.execute(
+                        """
+                        SELECT id::text, run_label, status, seed_urls_json, max_documents,
+                               max_depth, follow_links, timeout_sec, requested_by,
+                               crawl_run_id::text AS crawl_run_id, worker_pid
+                        FROM public.crawl_jobs
+                        WHERE id = %s::uuid
+                        FOR UPDATE SKIP LOCKED;
+                        """,
+                        (parsed_id,),
+                    )
+                    job_row = cur.fetchone()
+                    if job_row is None:
+                        cur.execute(
+                            'SELECT status FROM public.crawl_jobs WHERE id = %s::uuid;',
+                            (parsed_id,),
+                        )
+                        existing = cur.fetchone()
+                        conn.rollback()
+                        if existing is None:
+                            return {
+                                'ok': False,
+                                'status': 'not_found',
+                                'error_code': 'JOB_NOT_FOUND',
+                            }
+                        existing_status = str(existing['status'])
+                        if existing_status == 'queued':
+                            return {
+                                'ok': False,
+                                'status': 'conflict',
+                                'error_code': 'JOB_LOCKED_BY_OTHER_WORKER',
+                            }
+                        return {
+                            'ok': False,
+                            'status': existing_status,
+                            'error_code': f'JOB_NOT_QUEUED:{existing_status}',
+                        }
+
+                    current_status = str(job_row['status'])
+                    if current_status != 'queued':
+                        conn.rollback()
+                        return {
+                            'ok': False,
+                            'status': current_status,
+                            'error_code': f'JOB_NOT_QUEUED:{current_status}',
+                        }
+
+                    cur.execute(
+                        """
+                        SELECT id::text
+                        FROM public.crawl_jobs
+                        WHERE id != %s::uuid AND status IN ('running', 'cancel_requested')
+                        LIMIT 1;
+                        """,
+                        (parsed_id,),
+                    )
+                    active_other = cur.fetchone()
+                    if active_other is not None:
+                        conn.rollback()
+                        return {
+                            'ok': False,
+                            'status': 'conflict',
+                            'error_code': 'CONCURRENT_JOB_ACTIVE',
+                        }
+
+                    cur.execute('SAVEPOINT sp_claim_job;')
+                    try:
+                        cur.execute(
+                            """
+                            UPDATE public.crawl_jobs SET
+                              status = 'running',
+                              worker_pid = %s,
+                              started_at = COALESCE(started_at, COALESCE(%s::timestamptz, NOW())),
+                              updated_at = COALESCE(%s::timestamptz, NOW())
+                            WHERE id = %s::uuid AND status = 'queued';
+                            """,
+                            (pid, ref_ts, ref_ts, parsed_id),
+                        )
+                        updated_rows = cur.rowcount
+                        if updated_rows is None or int(updated_rows) == 0:
+                            cur.execute('ROLLBACK TO SAVEPOINT sp_claim_job;')
+                            cur.execute('RELEASE SAVEPOINT sp_claim_job;')
+                            conn.rollback()
+                            return {
+                                'ok': False,
+                                'status': 'conflict',
+                                'error_code': 'JOB_CLAIM_CONFLICT',
+                            }
+                        cur.execute('RELEASE SAVEPOINT sp_claim_job;')
+                    except Exception as exc:
+                        if _is_unique_violation(exc):
+                            cur.execute('ROLLBACK TO SAVEPOINT sp_claim_job;')
+                            cur.execute('RELEASE SAVEPOINT sp_claim_job;')
+                            conn.rollback()
+                            return {
+                                'ok': False,
+                                'status': 'conflict',
+                                'error_code': 'CONCURRENT_JOB_ACTIVE',
+                            }
+                        raise
+
+                    audit_actor = actor if actor is not None else job_row.get('requested_by')
+                    self._append_audit_log_cur(
+                        cur,
+                        event_type='job_started',
+                        actor=audit_actor,
+                        role='crawler_admin',
+                        target_type='crawl_job',
+                        target_id=parsed_id,
+                        status='success',
+                        detail=f'worker_pid={pid}',
+                    )
+                    conn.commit()
+                    return {
+                        'ok': True,
+                        'status': 'running',
+                        'job': {
+                            'id': str(job_row['id']),
+                            'run_label': str(job_row['run_label']),
+                            'status': 'running',
+                            'seed_urls_json': _normalize_seed_urls(job_row['seed_urls_json']),
+                            'max_documents': int(job_row['max_documents']),
+                            'max_depth': int(job_row['max_depth']),
+                            'follow_links': bool(job_row['follow_links']),
+                            'timeout_sec': int(job_row['timeout_sec']),
+                            'requested_by': (
+                                str(job_row['requested_by'])
+                                if job_row.get('requested_by') is not None
+                                else None
+                            ),
+                            'crawl_run_id': job_row.get('crawl_run_id'),
+                            'worker_pid': pid,
+                        },
+                    }
+            except Exception:
+                conn.rollback()
+                raise
+
+    def mark_job_running(
+        self,
+        job_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        result = self.claim_job(job_id, worker_pid=worker_pid, actor=actor, now_iso=now_iso)
+        if result['ok']:
+            return True, 'running'
+        return False, str(result.get('error_code') or result.get('status') or 'conflict')
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        parsed_id = _parse_uuid(job_id)
+        if parsed_id is None:
+            return True
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    'SELECT status FROM public.crawl_jobs WHERE id = %s::uuid;',
+                    (parsed_id,),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return True
+        return str(row['status']) in ('cancel_requested', 'cancelled')
+
+    def _transition_job_cancelled_cur(
+        self,
+        cur: Any,
+        *,
+        parsed_id: str,
+        error_code: str,
+        crawl_run_id: Optional[str],
+        stats_json_str: Optional[str],
+        audit_actor: Any,
+        ref_ts: Optional[str],
+    ) -> bool:
+        cur.execute(
+            """
+            UPDATE public.crawl_jobs SET
+              status = 'cancelled',
+              crawl_run_id = COALESCE(%s::uuid, crawl_run_id),
+              stats_json = COALESCE(%s::jsonb, stats_json),
+              error_code = %s,
+              finished_at = COALESCE(%s::timestamptz, NOW()),
+              updated_at = COALESCE(%s::timestamptz, NOW())
+            WHERE id = %s::uuid AND status IN ('queued', 'running', 'cancel_requested');
+            """,
+            (crawl_run_id, stats_json_str, error_code, ref_ts, ref_ts, parsed_id),
+        )
+        applied = cur.rowcount is not None and int(cur.rowcount) > 0
+        if applied:
+            self._append_audit_log_cur(
+                cur,
+                event_type='job_cancelled',
+                actor=audit_actor,
+                role='crawler_admin',
+                target_type='crawl_job',
+                target_id=parsed_id,
+                status='success',
+                detail=_format_job_stats_detail(stats_json_str, error_code),
+            )
+        return applied
+
+    def finish_job(
+        self,
+        job_id: str,
+        *,
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        parsed_id = _parse_uuid(job_id)
+        if parsed_id is None:
+            return False, 'not_found'
+        parsed_run_id = _parse_uuid(crawl_run_id)
+        stats_str = _normalize_stats_json(stats_json)
+        ref_ts = now_iso
+
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT status, requested_by
+                        FROM public.crawl_jobs
+                        WHERE id = %s::uuid
+                        FOR UPDATE;
+                        """,
+                        (parsed_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return False, 'not_found'
+
+                    current_status = str(row['status'])
+                    audit_actor = actor if actor is not None else row.get('requested_by')
+                    if current_status == 'cancelled':
+                        conn.rollback()
+                        return False, 'cancelled'
+                    if current_status == 'cancel_requested':
+                        self._transition_job_cancelled_cur(
+                            cur,
+                            parsed_id=parsed_id,
+                            error_code='CANCELLED_BY_REQUEST',
+                            crawl_run_id=parsed_run_id,
+                            stats_json_str=stats_str,
+                            audit_actor=audit_actor,
+                            ref_ts=ref_ts,
+                        )
+                        conn.commit()
+                        return False, 'cancelled'
+                    if current_status != 'running':
+                        conn.rollback()
+                        return False, current_status
+
+                    cur.execute(
+                        """
+                        UPDATE public.crawl_jobs SET
+                          status = 'completed',
+                          crawl_run_id = COALESCE(%s::uuid, crawl_run_id),
+                          stats_json = COALESCE(%s::jsonb, stats_json),
+                          error_code = NULL,
+                          finished_at = COALESCE(%s::timestamptz, NOW()),
+                          updated_at = COALESCE(%s::timestamptz, NOW())
+                        WHERE id = %s::uuid AND status = 'running';
+                        """,
+                        (parsed_run_id, stats_str, ref_ts, ref_ts, parsed_id),
+                    )
+                    if cur.rowcount is None or int(cur.rowcount) == 0:
+                        conn.rollback()
+                        return False, 'conflict'
+
+                    self._append_audit_log_cur(
+                        cur,
+                        event_type='job_completed',
+                        actor=audit_actor,
+                        role='crawler_admin',
+                        target_type='crawl_job',
+                        target_id=parsed_id,
+                        status='success',
+                        detail=_format_job_stats_detail(stats_str, None),
+                    )
+                    conn.commit()
+                    return True, 'completed'
+            except Exception:
+                conn.rollback()
+                raise
+
+    def mark_job_failed(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        parsed_id = _parse_uuid(job_id)
+        if parsed_id is None:
+            return False, 'not_found'
+        parsed_run_id = _parse_uuid(crawl_run_id)
+        stats_str = _normalize_stats_json(stats_json)
+        safe_error_code = (
+            sanitize_audit_text_field(error_code, max_length=128, strip_control_chars=True)
+            or 'WORKER_FAILURE'
+        )
+        ref_ts = now_iso
+
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT status, requested_by
+                        FROM public.crawl_jobs
+                        WHERE id = %s::uuid
+                        FOR UPDATE;
+                        """,
+                        (parsed_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return False, 'not_found'
+
+                    current_status = str(row['status'])
+                    audit_actor = actor if actor is not None else row.get('requested_by')
+                    if current_status == 'cancelled':
+                        conn.rollback()
+                        return False, 'cancelled'
+                    if current_status == 'cancel_requested':
+                        self._transition_job_cancelled_cur(
+                            cur,
+                            parsed_id=parsed_id,
+                            error_code='CANCELLED_BY_REQUEST',
+                            crawl_run_id=parsed_run_id,
+                            stats_json_str=stats_str,
+                            audit_actor=audit_actor,
+                            ref_ts=ref_ts,
+                        )
+                        conn.commit()
+                        return False, 'cancelled'
+                    if current_status not in ('queued', 'running'):
+                        conn.rollback()
+                        return False, current_status
+
+                    cur.execute(
+                        """
+                        UPDATE public.crawl_jobs SET
+                          status = 'failed',
+                          crawl_run_id = COALESCE(%s::uuid, crawl_run_id),
+                          stats_json = COALESCE(%s::jsonb, stats_json),
+                          error_code = %s,
+                          finished_at = COALESCE(%s::timestamptz, NOW()),
+                          updated_at = COALESCE(%s::timestamptz, NOW())
+                        WHERE id = %s::uuid AND status IN ('queued', 'running');
+                        """,
+                        (parsed_run_id, stats_str, safe_error_code, ref_ts, ref_ts, parsed_id),
+                    )
+                    if cur.rowcount is None or int(cur.rowcount) == 0:
+                        conn.rollback()
+                        return False, 'conflict'
+
+                    self._append_audit_log_cur(
+                        cur,
+                        event_type='job_failed',
+                        actor=audit_actor,
+                        role='crawler_admin',
+                        target_type='crawl_job',
+                        target_id=parsed_id,
+                        status='failure',
+                        detail=(
+                            _format_job_stats_detail(stats_str, safe_error_code)
+                            if stats_str
+                            else safe_error_code
+                        ),
+                    )
+                    conn.commit()
+                    return True, 'failed'
+            except Exception:
+                conn.rollback()
+                raise
+
+    def mark_job_cancelled(
+        self,
+        job_id: str,
+        *,
+        error_code: str = 'CANCELLED_BY_REQUEST',
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        parsed_id = _parse_uuid(job_id)
+        if parsed_id is None:
+            return False, 'not_found'
+        parsed_run_id = _parse_uuid(crawl_run_id)
+        stats_str = _normalize_stats_json(stats_json)
+        safe_error_code = (
+            sanitize_audit_text_field(error_code, max_length=128, strip_control_chars=True)
+            or 'CANCELLED_BY_REQUEST'
+        )
+        ref_ts = now_iso
+
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT status, requested_by
+                        FROM public.crawl_jobs
+                        WHERE id = %s::uuid
+                        FOR UPDATE;
+                        """,
+                        (parsed_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return False, 'not_found'
+
+                    current_status = str(row['status'])
+                    audit_actor = actor if actor is not None else row.get('requested_by')
+                    if current_status == 'cancelled':
+                        conn.rollback()
+                        return True, 'cancelled'
+                    if current_status in ('completed', 'failed'):
+                        conn.rollback()
+                        return False, current_status
+
+                    applied = self._transition_job_cancelled_cur(
+                        cur,
+                        parsed_id=parsed_id,
+                        error_code=safe_error_code,
+                        crawl_run_id=parsed_run_id,
+                        stats_json_str=stats_str,
+                        audit_actor=audit_actor,
+                        ref_ts=ref_ts,
+                    )
+                    if not applied:
+                        conn.rollback()
+                        return False, 'conflict'
+                    conn.commit()
+                    return True, 'cancelled'
+            except Exception:
+                conn.rollback()
+                raise
 
     def close(self) -> None:
         if self._pool is not None:

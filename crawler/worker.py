@@ -95,22 +95,15 @@ def _append_audit_log(
     )
 
 
-def _ensure_seed_domains_present(storage: SqliteTemporaryStorageAdapter) -> None:
+def _ensure_seed_domains_present(storage: CrawlerStorageAdapter) -> None:
     for domain in load_seed_domains():
         host = normalize_domain_host(domain.domain)
         if storage.get_domain_by_host(host) is None:
             storage.upsert_domain(domain)
 
 
-def _is_cancel_requested(storage: SqliteTemporaryStorageAdapter, job_id: str) -> bool:
-    with storage._lock:
-        row = storage._conn.execute(
-            'SELECT status FROM crawl_jobs WHERE id = ?',
-            (job_id,),
-        ).fetchone()
-    if row is None:
-        return True
-    return str(row['status']) in ('cancel_requested', 'cancelled')
+def _is_cancel_requested(storage: CrawlerStorageAdapter, job_id: str) -> bool:
+    return bool(storage.is_cancel_requested(job_id))
 
 
 def _serialize_stats(stats: CrawlRunStats) -> str:
@@ -161,11 +154,10 @@ def run_crawl_job(
 ) -> dict[str, Any]:
     """
     Execute a queued crawl_jobs record using create_storage_adapter storage resolution.
-    Worker confirms 'running' before crawling, reclaims stale URL leases,
-    processes eligible frontier items with bounded concurrency, and atomically
-    records 'completed', 'cancelled', or 'failed' upon completion.
-    If a non-SQLite backend (e.g., postgres) is selected, fails closed because
-    PostgresStorageAdapter does not yet implement crawl_jobs/audit_logs lifecycle methods.
+    Supports both SQLite and PostgreSQL backends through the unified CrawlerStorageAdapter
+    job lifecycle contract: atomically claims 'queued' -> 'running', reclaims stale jobs,
+    processes eligible frontier items with bounded concurrency, and records 'completed',
+    'cancelled', or 'failed' with guarded state transitions and redacted append-only audit logs.
     """
     cfg = load_crawler_config()
     resolved_backend = (storage_backend or cfg.storage_backend or 'postgres').strip().lower()
@@ -178,76 +170,23 @@ def run_crawl_job(
     )
 
     try:
-        if not isinstance(storage, SqliteTemporaryStorageAdapter):
+        storage.initialize()
+        claim = storage.claim_job(job_id, worker_pid=os.getpid())
+        if not claim.get('ok'):
             return {
                 'ok': False,
                 'job_id': job_id,
-                'status': 'failed',
-                'error_code': 'POSTGRES_JOB_LIFECYCLE_UNSUPPORTED',
+                'status': str(claim.get('status') or 'failed'),
+                'error_code': str(claim.get('error_code') or 'JOB_CLAIM_FAILED'),
                 'backend': getattr(storage, 'backend_name', resolved_backend),
             }
 
-        storage.initialize()
-        conn = storage._conn
-
-        with storage._lock:
-            storage._begin_immediate()
-            job_row = conn.execute(
-                'SELECT * FROM crawl_jobs WHERE id = ?',
-                (job_id,),
-            ).fetchone()
-            if job_row is None:
-                conn.rollback()
-                return {'ok': False, 'status': 'not_found', 'error_code': 'JOB_NOT_FOUND'}
-
-            current_status = str(job_row['status'])
-            if current_status != 'queued':
-                conn.rollback()
-                return {
-                    'ok': False,
-                    'status': current_status,
-                    'error_code': f'JOB_NOT_QUEUED:{current_status}',
-                }
-
-            active_other = conn.execute(
-                "SELECT id FROM crawl_jobs WHERE id != ? AND status IN ('running', 'cancel_requested') LIMIT 1",
-                (job_id,),
-            ).fetchone()
-            if active_other is not None:
-                conn.rollback()
-                return {
-                    'ok': False,
-                    'status': 'conflict',
-                    'error_code': 'CONCURRENT_JOB_ACTIVE',
-                }
-
-            requested_by = (
-                str(job_row['requested_by'])
-                if job_row['requested_by'] is not None
-                else None
-            )
-            conn.execute(
-                """
-                UPDATE crawl_jobs SET
-                  status = 'running',
-                  worker_pid = ?,
-                  started_at = COALESCE(started_at, datetime('now')),
-                  updated_at = datetime('now')
-                WHERE id = ? AND status = 'queued';
-                """,
-                (os.getpid(), job_id),
-            )
-            _append_audit_log(
-                conn,
-                event_type='job_started',
-                actor=requested_by,
-                role='crawler_admin',
-                target_type='crawl_job',
-                target_id=job_id,
-                status='success',
-                detail=f'worker_pid={os.getpid()}',
-            )
-            conn.commit()
+        job_row = claim['job']
+        requested_by = (
+            str(job_row['requested_by'])
+            if job_row.get('requested_by') is not None
+            else None
+        )
 
         if Path(seed_domains_path).exists():
             for domain in load_seed_domains(seed_domains_path):
@@ -255,7 +194,15 @@ def run_crawl_job(
                 if storage.get_domain_by_host(host) is None:
                     storage.upsert_domain(domain)
 
-        seed_urls = json.loads(str(job_row['seed_urls_json']))
+        raw_seed_urls = job_row['seed_urls_json']
+        if isinstance(raw_seed_urls, str):
+            parsed_urls = json.loads(raw_seed_urls)
+            seed_urls = [str(u) for u in parsed_urls] if isinstance(parsed_urls, list) else []
+        elif isinstance(raw_seed_urls, (list, tuple)):
+            seed_urls = [str(u) for u in raw_seed_urls]
+        else:
+            raise ValueError('Invalid seed_urls_json payload')
+
         timeout_sec = (
             max_runtime_override
             if max_runtime_override is not None
@@ -289,50 +236,41 @@ def run_crawl_job(
                 max_workers=bounded_workers,
                 job_id=job_id,
             )
+            stats_json = _serialize_stats(stats)
             cancel_flag = stats.cancelled or _should_cancel()
             if cancel_flag:
-                final_status = 'cancelled'
-                error_code: Optional[str] = 'CANCELLED_BY_REQUEST'
-                audit_event = 'job_cancelled'
-                audit_status = 'success'
-            elif stats.timed_out:
-                final_status = 'failed'
-                error_code = 'JOB_TIMEOUT'
-                audit_event = 'job_failed'
-                audit_status = 'failure'
-            else:
-                final_status = 'completed'
-                error_code = None
-                audit_event = 'job_completed'
-                audit_status = 'success'
-
-            stats_json = _serialize_stats(stats)
-            with storage._lock:
-                storage._begin_immediate()
-                conn.execute(
-                    """
-                    UPDATE crawl_jobs SET
-                      status = ?,
-                      crawl_run_id = COALESCE(?, crawl_run_id),
-                      stats_json = ?,
-                      error_code = ?,
-                      finished_at = datetime('now'),
-                      updated_at = datetime('now')
-                    WHERE id = ?;
-                    """,
-                    (final_status, stats.run_id, stats_json, error_code, job_id),
-                )
-                _append_audit_log(
-                    conn,
-                    event_type=audit_event,
+                _applied, final_status = storage.mark_job_cancelled(
+                    job_id,
+                    error_code='CANCELLED_BY_REQUEST',
+                    crawl_run_id=stats.run_id,
+                    stats_json=stats_json,
                     actor=requested_by,
-                    role='crawler_admin',
-                    target_type='crawl_job',
-                    target_id=job_id,
-                    status=audit_status,
-                    detail=f'inserted={stats.documents_inserted},fetched={stats.pages_fetched},error={error_code or "none"}',
                 )
-                conn.commit()
+                error_code: Optional[str] = (
+                    'CANCELLED_BY_REQUEST' if final_status == 'cancelled' else None
+                )
+            elif stats.timed_out:
+                _applied, final_status = storage.mark_job_failed(
+                    job_id,
+                    error_code='JOB_TIMEOUT',
+                    crawl_run_id=stats.run_id,
+                    stats_json=stats_json,
+                    actor=requested_by,
+                )
+                error_code = (
+                    'CANCELLED_BY_REQUEST' if final_status == 'cancelled' else 'JOB_TIMEOUT'
+                )
+            else:
+                _applied, final_status = storage.finish_job(
+                    job_id,
+                    crawl_run_id=stats.run_id,
+                    stats_json=stats_json,
+                    actor=requested_by,
+                )
+                error_code = (
+                    'CANCELLED_BY_REQUEST' if final_status == 'cancelled' else None
+                )
+
             return {
                 'ok': final_status != 'failed',
                 'job_id': job_id,
@@ -343,35 +281,19 @@ def run_crawl_job(
             }
         except Exception as exc:
             err_code = f'WORKER_EXCEPTION:{type(exc).__name__}'
-            with storage._lock:
-                storage._begin_immediate()
-                conn.execute(
-                    """
-                    UPDATE crawl_jobs SET
-                      status = 'failed',
-                      error_code = ?,
-                      finished_at = datetime('now'),
-                      updated_at = datetime('now')
-                    WHERE id = ?;
-                    """,
-                    (err_code, job_id),
-                )
-                _append_audit_log(
-                    conn,
-                    event_type='job_failed',
-                    actor=requested_by,
-                    role='crawler_admin',
-                    target_type='crawl_job',
-                    target_id=job_id,
-                    status='failure',
-                    detail=err_code,
-                )
-                conn.commit()
+            _applied, final_status = storage.mark_job_failed(
+                job_id,
+                error_code=err_code,
+                actor=requested_by,
+            )
+            resolved_status = (
+                final_status if final_status in ('cancelled', 'completed', 'failed') else 'failed'
+            )
             return {
                 'ok': False,
                 'job_id': job_id,
-                'status': 'failed',
-                'error_code': err_code,
+                'status': resolved_status,
+                'error_code': 'CANCELLED_BY_REQUEST' if resolved_status == 'cancelled' else err_code,
             }
     finally:
         storage.close()
