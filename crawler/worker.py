@@ -374,6 +374,7 @@ class CrawlerWorkerService:
         self._maintenance_initialized = False
         self._last_maintenance_ok: Optional[bool] = None
         self._last_maintenance_error_code: Optional[str] = None
+        self._last_reconciled_timeouts = 0
         self._maintenance_storage: Optional[CrawlerStorageAdapter] = create_storage_adapter(
             backend=self.storage_backend,
             sqlite_path=self.sqlite_path,
@@ -566,6 +567,12 @@ class CrawlerWorkerService:
                     storage.initialize()
                     self._maintenance_initialized = True
                 storage.reclaim_expired_leases()
+                reconciled_raw = storage.reconcile_timed_out_jobs()
+                self._last_reconciled_timeouts = (
+                    reconciled_raw
+                    if isinstance(reconciled_raw, int) and not isinstance(reconciled_raw, bool)
+                    else 0
+                )
                 with self._lock:
                     active_count = len(self._inflight_jobs)
                     shutting_down = self._shutting_down

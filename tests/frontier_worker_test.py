@@ -1056,6 +1056,7 @@ class TestPersistentFrontierAndWorker(unittest.TestCase):
                 factory_mock.assert_called_once()
                 fake_pg.initialize.assert_called_once()
                 self.assertEqual(fake_pg.reclaim_expired_leases.call_count, 2)
+                self.assertEqual(fake_pg.reconcile_timed_out_jobs.call_count, 2)
                 self.assertEqual(fake_pg.upsert_worker_heartbeat.call_count, 2)
             finally:
                 svc.stop()

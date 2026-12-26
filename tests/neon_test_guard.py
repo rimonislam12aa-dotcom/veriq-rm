@@ -15,12 +15,21 @@ EXPECTED_ALLOWED_HOST_ENV = 'VERIQ_EXPECTED_NEON_ALLOWED_HOST'
 EXPECTED_BLOCKED_HOSTS_ENV = 'VERIQ_EXPECTED_NEON_BLOCKED_HOSTS'
 
 REQUIRED_RUNTIME_ROLE = 'veriq_crawler_rw'
+PRIVILEGED_ADMIN_ROLES = frozenset({
+    'neondb_owner',
+    'postgres',
+    'neon_superuser',
+    'cloud_admin',
+    'supabase_admin',
+    'rdsadmin',
+    'azure_pg_admin',
+})
 FORBIDDEN_FIXTURE_ROLES = frozenset({
     'veriq_crawler_rw',
     'veriq_api_history',
     'veriq_api_ro',
     'veriq_backup_ro',
-})
+}) | PRIVILEGED_ADMIN_ROLES
 
 _PROD_HOST_TOKEN_RE = re.compile(r'(?:^|[.\-_])(prod|production)(?:$|[.\-_])', re.IGNORECASE)
 _DNS_HOSTNAME_RE = re.compile(
@@ -198,7 +207,12 @@ def validate_remote_neon_test_target(
     username = unquote(parsed.username).strip()
     if not username:
         raise NeonTestGuardError(f'BLOCKED: {dsn_label} username is empty.')
-    if username in forbidden_usernames:
+    username_lower = username.lower()
+    if username_lower in PRIVILEGED_ADMIN_ROLES:
+        raise NeonTestGuardError(
+            f'BLOCKED: {dsn_label} must not authenticate as privileged role "{username}".'
+        )
+    if username_lower in {u.lower() for u in forbidden_usernames}:
         raise NeonTestGuardError(
             f'BLOCKED: {dsn_label} must not authenticate as forbidden role "{username}".'
         )
@@ -266,11 +280,13 @@ def verify_server_identity(
     target: ValidatedNeonTestTarget,
     *,
     require_non_superuser: bool = True,
+    forbidden_usernames: frozenset[str] = frozenset(),
 ) -> VerifiedNeonIdentity:
     """
     Verify server-reported database identity, TLS state, Neon project/branch IDs,
     and role attributes immediately after connecting and BEFORE any write.
     """
+    privileged_roles_list = tuple(sorted(PRIVILEGED_ADMIN_ROLES))
     cur.execute(
         """
         SELECT
@@ -288,11 +304,18 @@ def verify_server_identity(
           r.rolcreaterole,
           r.rolreplication,
           r.rolbypassrls,
-          r.rolinherit
+          r.rolinherit,
+          EXISTS (
+            SELECT 1
+            FROM pg_roles pr
+            WHERE pr.rolname = ANY(%s)
+              AND pg_has_role(current_user, pr.oid, 'MEMBER')
+          ) AS has_privileged_membership
         FROM pg_roles r
         LEFT JOIN pg_stat_ssl s ON s.pid = pg_backend_pid()
         WHERE r.rolname = current_user;
-        """
+        """,
+        (list(privileged_roles_list),),
     )
     row = cur.fetchone()
     if row is None:
@@ -307,6 +330,16 @@ def verify_server_identity(
     ssl_active = bool(row.get('ssl_active'))
     ssl_version = str(row.get('ssl_version')) if row.get('ssl_version') else None
 
+    if not db_user:
+        raise NeonTestGuardError('BLOCKED: Server reported an empty current_user.')
+    if db_user.lower() in PRIVILEGED_ADMIN_ROLES:
+        raise NeonTestGuardError(
+            f'BLOCKED: Connected role "{db_user}" is a privileged administrative role.'
+        )
+    if db_user.lower() in {u.lower() for u in forbidden_usernames}:
+        raise NeonTestGuardError(
+            f'BLOCKED: Connected role "{db_user}" is forbidden for this connection.'
+        )
     if db_name != target.database_name:
         raise NeonTestGuardError(
             f'BLOCKED: Connected database "{db_name}" != expected "{target.database_name}".'
@@ -314,6 +347,10 @@ def verify_server_identity(
     if target.expected_username and db_user != target.expected_username:
         raise NeonTestGuardError(
             f'BLOCKED: Connected role "{db_user}" != expected "{target.expected_username}".'
+        )
+    if not target.expected_username and db_user != target.username:
+        raise NeonTestGuardError(
+            f'BLOCKED: Connected role "{db_user}" != DSN role "{target.username}".'
         )
     if schema_name != 'public':
         raise NeonTestGuardError(
@@ -349,11 +386,30 @@ def verify_server_identity(
     replication = bool(row.get('rolreplication'))
     bypassrls = bool(row.get('rolbypassrls'))
     inherit = bool(row.get('rolinherit'))
+    has_priv_membership = bool(row.get('has_privileged_membership'))
 
     if not can_login:
         raise NeonTestGuardError(f'BLOCKED: Role "{db_user}" does not have LOGIN.')
-    if require_non_superuser and is_super:
-        raise NeonTestGuardError(f'BLOCKED: Runtime role "{db_user}" must not be SUPERUSER.')
+    if has_priv_membership:
+        raise NeonTestGuardError(
+            f'BLOCKED: Role "{db_user}" is a member of a privileged administrative role.'
+        )
+    if require_non_superuser:
+        elevated_flags = [
+            name
+            for name, active in (
+                ('SUPERUSER', is_super),
+                ('CREATEDB', createdb),
+                ('CREATEROLE', createrole),
+                ('REPLICATION', replication),
+                ('BYPASSRLS', bypassrls),
+            )
+            if active
+        ]
+        if elevated_flags:
+            raise NeonTestGuardError(
+                f'BLOCKED: Role "{db_user}" has elevated privilege(s): {",".join(elevated_flags)}.'
+            )
 
     return VerifiedNeonIdentity(
         database_name=db_name,

@@ -8,6 +8,7 @@ import uuid
 from typing import Optional, Any
 from urllib.parse import urlparse
 
+from crawler.config import CrawlerDatabaseTarget, verify_crawler_server_identity
 from crawler.models import (
     CrawlDomain,
     CrawledDocument,
@@ -111,16 +112,17 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
         min_size: int = 1,
         max_size: int = 4,
         timeout_sec: float = 10.0,
+        isolation_target: Optional[CrawlerDatabaseTarget] = None,
     ) -> None:
         cleaned = (dsn or '').strip()
         if not cleaned or 'CHANGE_ME' in cleaned:
             raise PostgresConfigurationError(
-                'PostgreSQL backend requires a real DATABASE_URL environment variable.'
+                'PostgreSQL backend requires an explicit CRAWLER_DATABASE_URL environment variable.'
             )
         parsed = urlparse(cleaned)
         if parsed.scheme not in ('postgresql', 'postgres'):
             raise PostgresConfigurationError(
-                'Invalid DATABASE_URL scheme; expected postgresql:// or postgres://.'
+                'Invalid CRAWLER_DATABASE_URL scheme; expected postgresql:// or postgres://.'
             )
         if not HAS_PSYCOPG:
             raise ImportError(
@@ -129,6 +131,7 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
             )
 
         self.dsn = cleaned
+        self._isolation_target = isolation_target
         self._pool: Optional[Any] = None
         self._min_size = max(1, min_size)
         self._max_size = max(self._min_size, max_size)
@@ -152,11 +155,24 @@ class PostgresStorageAdapter(CrawlerStorageAdapter):
         return self._pool
 
     def initialize(self) -> None:
-        """Verify connection pool connectivity."""
+        """Verify connection pool connectivity and, when configured, server-side isolation identity."""
         pool = self._get_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute('SELECT 1;')
+                if self._isolation_target is not None:
+                    try:
+                        cur.execute('BEGIN READ ONLY;')
+                        verify_crawler_server_identity(cur, self._isolation_target)
+                        conn.rollback()
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        self.close()
+                        raise
+                else:
+                    cur.execute('SELECT 1;')
 
     def upsert_domain(self, domain: CrawlDomain) -> int:
         host = domain.domain.lower().removeprefix('www.')

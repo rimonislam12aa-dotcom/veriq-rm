@@ -52,26 +52,17 @@ def _fake_public_getaddrinfo(host, port, *args, **kwargs):
 
 class VeriqCrawlerPhase1Test(unittest.TestCase):
     def test_storage_factory_defaults_to_postgres_and_supports_pg_params(self) -> None:
-        from crawler.config import resolve_postgres_dsn_from_env
+        from crawler.config import CrawlerDatabaseIsolationError, resolve_postgres_dsn_from_env
 
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(PostgresConfigurationError):
                 create_storage_adapter()
 
-        # Legacy CRAWLER_DATABASE_URL alias must be ignored
-        with patch.dict(
-            os.environ,
-            {'CRAWLER_DATABASE_URL': 'postgresql://legacy:secret@127.0.0.1:5432/legacy_db'},
-            clear=True,
-        ):
-            self.assertEqual(resolve_postgres_dsn_from_env(), '')
-            with self.assertRaises(PostgresConfigurationError):
-                create_storage_adapter()
-
-        # Standard libpq PG* environment variables build a properly encoded DSN
+        # Main app DATABASE_URL and ambient PG* vars must NEVER be used as crawler fallback
         with patch.dict(
             os.environ,
             {
+                'DATABASE_URL': 'postgresql://veriq_crawler_rw:secret@ep-prod-main.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full',
                 'PGHOST': '2001:db8::2',
                 'PGPORT': '6432',
                 'PGDATABASE': 'veriq_hybrid',
@@ -81,10 +72,21 @@ class VeriqCrawlerPhase1Test(unittest.TestCase):
             },
             clear=True,
         ):
-            dsn = resolve_postgres_dsn_from_env()
-        self.assertIn('[2001:db8::2]:6432/veriq_hybrid', dsn)
-        self.assertIn('veriq%40role:', dsn)
-        self.assertIn('sslmode=verify-full', dsn)
+            self.assertEqual(resolve_postgres_dsn_from_env(), '')
+            with self.assertRaises(PostgresConfigurationError):
+                create_storage_adapter()
+
+        # Dedicated CRAWLER_DATABASE_URL is strictly required and isolation-checked
+        with patch.dict(
+            os.environ,
+            {
+                'CRAWLER_DATABASE_URL': 'postgresql://veriq_crawler_rw:secret@ep-test-branch.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full',
+            },
+            clear=True,
+        ):
+            self.assertIn('ep-test-branch.us-east-2.aws.neon.tech', resolve_postgres_dsn_from_env())
+            with self.assertRaises(CrawlerDatabaseIsolationError):
+                create_storage_adapter()
 
         # Explicit SQLite opt-in still works for offline tests
         with patch.dict(os.environ, {'VERIQ_STORAGE_BACKEND': 'sqlite'}, clear=True):
@@ -119,7 +121,13 @@ class VeriqCrawlerPhase1Test(unittest.TestCase):
             )
         with patch.dict(
             os.environ,
-            {'VERIQ_STORAGE_BACKEND': 'postgres', 'DATABASE_URL': 'postgresql://user:pass@localhost:5432/veriq'},
+            {
+                'VERIQ_STORAGE_BACKEND': 'postgres',
+                'CRAWLER_DATABASE_URL': 'postgresql://veriq_crawler_rw:pass@ep-test-branch.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full',
+                'CRAWLER_EXPECTED_DB_HOST': 'ep-test-branch.us-east-2.aws.neon.tech',
+                'CRAWLER_EXPECTED_NEON_PROJECT_ID': 'proj-test-123',
+                'CRAWLER_EXPECTED_NEON_BRANCH_ID': 'br-test-456',
+            },
             clear=True,
         ):
             pg_adapter = create_storage_adapter()
@@ -150,31 +158,33 @@ class VeriqCrawlerPhase1Test(unittest.TestCase):
             ok_dns_public, _ = validate_public_fetch_target('https://sreda.gov.bd/news')
             self.assertTrue(ok_dns_public)
 
-        # Verify redirect SSRF protection blocks 302 -> 127.0.0.1
+        # Verify redirect SSRF protection blocks 302 -> 127.0.0.1 using IP-pinned connections
         class _RedirectResp:
             status = 302
-            headers = {'Location': 'http://127.0.0.1:3000/internal'}
 
-            def __enter__(self):
-                return self
+            def getheaders(self):
+                return [('Location', 'http://127.0.0.1:3000/internal')]
 
-            def __exit__(self, *args):
-                return False
+            def read(self, _n=-1):
+                return b''
 
-        import urllib.error
+        class _FakePinnedConn:
+            def __init__(self, *args, **kwargs):
+                pass
 
-        redirect_err = urllib.error.HTTPError(
-            url='https://example.org/redir',
-            code=302,
-            msg='Found',
-            hdrs={'Location': 'http://127.0.0.1:3000/internal'},  # type: ignore[arg-type]
-            fp=None,
-        )
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return _RedirectResp()
+
+            def close(self):
+                pass
+
         with (
             patch.object(crawler_security.socket, 'getaddrinfo', side_effect=_fake_public_getaddrinfo),
-            patch.object(crawler_security.urllib.request, 'build_opener') as mock_build_opener,
+            patch.object(crawler_security, '_PinnedHTTPSConnection', _FakePinnedConn),
         ):
-            mock_build_opener.return_value.open.side_effect = redirect_err
             with self.assertRaises(ValueError) as ctx:
                 safe_http_fetch('https://example.org/redir')
             self.assertIn('SSRF_BLOCKED', str(ctx.exception))

@@ -135,15 +135,24 @@ class TestNeonTestGuard(unittest.TestCase):
                 expected_username=REQUIRED_RUNTIME_ROLE,
             )
 
-        # Fixture DSN cannot reuse restricted runtime roles
-        with self.assertRaises(NeonTestGuardError):
-            validate_remote_neon_test_target(
-                dsn=_valid_dsn(user='veriq_crawler_rw'),
-                dsn_label=FIXTURE_DSN_ENV,
-                env=_valid_env(),
-                expected_username=None,
-                forbidden_usernames=FORBIDDEN_FIXTURE_ROLES,
-            )
+        # Fixture DSN cannot reuse restricted runtime roles or privileged admin roles
+        for forbidden_role in (
+            'veriq_crawler_rw',
+            'veriq_api_history',
+            'neondb_owner',
+            'NEONDB_OWNER',
+            'postgres',
+            'neon_superuser',
+            'cloud_admin',
+        ):
+            with self.assertRaises(NeonTestGuardError):
+                validate_remote_neon_test_target(
+                    dsn=_valid_dsn(user=forbidden_role),
+                    dsn_label=FIXTURE_DSN_ENV,
+                    env=_valid_env(),
+                    expected_username=None,
+                    forbidden_usernames=FORBIDDEN_FIXTURE_ROLES,
+                )
 
     def test_verify_server_identity_checks_project_branch_tls_and_role_flags(self) -> None:
         target = validate_remote_neon_test_target(dsn=_valid_dsn(), env=_valid_env())
@@ -163,6 +172,7 @@ class TestNeonTestGuard(unittest.TestCase):
             'rolreplication': False,
             'rolbypassrls': False,
             'rolinherit': False,
+            'has_privileged_membership': False,
         }
         cur = MagicMock()
         cur.fetchone.return_value = good_row
@@ -170,15 +180,24 @@ class TestNeonTestGuard(unittest.TestCase):
         self.assertEqual(ident.neon_branch_id, 'br-migration-test-456')
         self.assertTrue(ident.ssl_active)
 
-        # Fails closed on missing/wrong branch_id, project_id, TLS off, superuser, or wrong role
+        # Fails closed on missing/wrong branch_id, project_id, TLS off, superuser, elevated flags,
+        # privileged role membership, or wrong/privileged role
         for bad_patch in (
             {'neon_branch_id': ''},
             {'neon_branch_id': 'br-production-999'},
             {'neon_project_id': 'proj-wrong'},
             {'ssl_active': False},
             {'rolsuper': True},
+            {'rolcreatedb': True},
+            {'rolcreaterole': True},
+            {'rolreplication': True},
+            {'rolbypassrls': True},
+            {'has_privileged_membership': True},
             {'rolcanlogin': False},
+            {'db_user': ''},
             {'db_user': 'neondb_owner'},
+            {'db_user': 'postgres'},
+            {'db_user': 'neon_superuser'},
             {'db_name': 'otherdb'},
             {'schema_name': 'private'},
         ):
@@ -187,6 +206,43 @@ class TestNeonTestGuard(unittest.TestCase):
             cur.fetchone.return_value = bad_row
             with self.assertRaises(NeonTestGuardError):
                 verify_server_identity(cur, target, require_non_superuser=True)
+
+        # Fixture identity verification also rejects privileged roles & forbidden roles
+        fixture_target = validate_remote_neon_test_target(
+            dsn=_valid_dsn(user='veriq_test_fixture'),
+            dsn_label=FIXTURE_DSN_ENV,
+            env=_valid_env(),
+            expected_username=None,
+            forbidden_usernames=FORBIDDEN_FIXTURE_ROLES,
+        )
+        fixture_good = dict(good_row, db_user='veriq_test_fixture')
+        cur.fetchone.return_value = fixture_good
+        verify_server_identity(
+            cur,
+            fixture_target,
+            require_non_superuser=True,
+            forbidden_usernames=FORBIDDEN_FIXTURE_ROLES,
+        )
+        for bad_fixture_patch in (
+            {'db_user': 'neondb_owner'},
+            {'db_user': 'postgres'},
+            {'db_user': 'neon_superuser'},
+            {'db_user': 'veriq_crawler_rw'},
+            {'db_user': 'different_fixture_role'},
+            {'rolsuper': True},
+            {'rolcreatedb': True},
+            {'has_privileged_membership': True},
+        ):
+            bad_row = dict(fixture_good)
+            bad_row.update(bad_fixture_patch)
+            cur.fetchone.return_value = bad_row
+            with self.assertRaises(NeonTestGuardError):
+                verify_server_identity(
+                    cur,
+                    fixture_target,
+                    require_non_superuser=True,
+                    forbidden_usernames=FORBIDDEN_FIXTURE_ROLES,
+                )
 
     def test_workflow_file_enforces_required_safety_invariants(self) -> None:
         wf_path = Path('.github/workflows/crawler-neon-test-integration.yml')

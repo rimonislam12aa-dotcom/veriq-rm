@@ -857,7 +857,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             with psycopg.connect(fixture_dsn, autocommit=False, row_factory=dict_row) as fconn:
                 with fconn.cursor() as cur:
                     cur.execute('BEGIN READ ONLY;')
-                    verify_server_identity(cur, fixture_target, require_non_superuser=False)
+                    verify_server_identity(
+                        cur,
+                        fixture_target,
+                        require_non_superuser=True,
+                        forbidden_usernames=FORBIDDEN_FIXTURE_ROLES,
+                    )
                     fconn.rollback()
             _run_fixture_job_lifecycle_tests(
                 crawler_dsn,

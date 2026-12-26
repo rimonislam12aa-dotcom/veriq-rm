@@ -1,10 +1,9 @@
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import socket
 import ssl
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 from urllib.parse import urljoin, urlparse
@@ -83,26 +82,63 @@ def validate_public_http_url(raw_url: str) -> tuple[bool, Optional[str]]:
     return True, None
 
 
-def validate_dns_resolution(hostname: str, port: Optional[int] = None) -> tuple[bool, Optional[str]]:
-    """Resolve hostname via DNS and verify every returned IP is strictly public."""
+def resolve_and_validate_public_ips(
+    hostname: str,
+    port: Optional[int] = None,
+) -> tuple[list[str], Optional[str]]:
+    """
+    Resolve hostname via DNS and verify EVERY returned IP is strictly public.
+    Mixed public/private responses fail closed immediately.
+    """
     clean_host = hostname.strip().lower().strip('[]')
+    if not clean_host:
+        return [], 'missing_host'
+    if clean_host in BLOCKED_HOSTNAMES or any(clean_host.endswith(suf) for suf in BLOCKED_SUFFIXES):
+        return [], 'blocked_hostname'
+
+    try:
+        literal_ip = ipaddress.ip_address(clean_host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_disallowed_ip(literal_ip):
+            return [], 'blocked_ip_literal'
+        return [str(literal_ip)], None
+
     try:
         addr_info = socket.getaddrinfo(clean_host, port or 443, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        return False, 'dns_resolution_failed'
+        return [], 'dns_resolution_failed'
 
     if not addr_info:
-        return False, 'dns_empty'
+        return [], 'dns_empty'
 
+    validated_ips: list[str] = []
+    seen: set[str] = set()
     for _, _, _, _, sockaddr in addr_info:
-        ip_str = sockaddr[0]
+        ip_str = sockaddr[0].split('%', 1)[0]
         try:
-            ip_obj = ipaddress.ip_address(ip_str.split('%', 1)[0])
+            ip_obj = ipaddress.ip_address(ip_str)
         except ValueError:
-            return False, 'invalid_resolved_ip'
+            return [], 'invalid_resolved_ip'
         if _is_disallowed_ip(ip_obj):
-            return False, 'dns_resolved_private_ip'
+            return [], 'dns_resolved_private_ip'
+        normalized_ip = str(ip_obj)
+        if normalized_ip not in seen:
+            seen.add(normalized_ip)
+            validated_ips.append(normalized_ip)
 
+    if not validated_ips:
+        return [], 'dns_empty'
+    return validated_ips, None
+
+
+def validate_dns_resolution(hostname: str, port: Optional[int] = None) -> tuple[bool, Optional[str]]:
+    """Resolve hostname via DNS and verify every returned IP is strictly public."""
+    ips, reason = resolve_and_validate_public_ips(hostname, port)
+    if not ips:
+        return False, reason
     return True, None
 
 
@@ -117,9 +153,90 @@ def validate_public_fetch_target(raw_url: str) -> tuple[bool, Optional[str]]:
     return validate_dns_resolution(parsed.hostname, parsed.port or default_port)
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+def _assert_pinned_ip_public(pinned_ip: str) -> str:
+    try:
+        ip_obj = ipaddress.ip_address(pinned_ip)
+    except ValueError as exc:
+        raise ValueError('SSRF_BLOCKED:invalid_pinned_ip') from exc
+    if _is_disallowed_ip(ip_obj):
+        raise ValueError('SSRF_BLOCKED:pinned_ip_disallowed')
+    return str(ip_obj)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials a pre-validated IP literal without re-resolving DNS."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        timeout: float,
+    ) -> None:
+        self._pinned_ip = _assert_pinned_ip_public(pinned_ip)
+        super().__init__(host=host, port=port, timeout=timeout)
+
+    def connect(self) -> None:
+        pinned_ip = _assert_pinned_ip_public(self._pinned_ip)
+        sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+        sock.settimeout(self.timeout)
+        self.sock = sock
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """
+    HTTPSConnection that dials a pre-validated IP literal while preserving strict
+    TLS SNI and X.509 certificate hostname verification against the original hostname.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        timeout: float,
+        context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        self._pinned_ip = _assert_pinned_ip_public(pinned_ip)
+        ssl_context = context if context is not None else ssl.create_default_context()
+        if ssl_context.verify_mode != ssl.CERT_REQUIRED or not ssl_context.check_hostname:
+            raise ValueError('TLS_VERIFICATION_REQUIRED')
+        self._ssl_context = ssl_context
+        super().__init__(host=host, port=port, timeout=timeout, context=ssl_context)
+
+    def connect(self) -> None:
+        pinned_ip = _assert_pinned_ip_public(self._pinned_ip)
+        raw_sock = socket.create_connection(
+            (pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        raw_sock.settimeout(self.timeout)
+        try:
+            self.sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            finally:
+                self.sock = None
+            raise
+
+
+def _format_host_header(hostname: str, scheme: str, port: int) -> str:
+    default_port = 443 if scheme == 'https' else 80
+    formatted_host = f'[{hostname}]' if ':' in hostname else hostname
+    return formatted_host if port == default_port else f'{formatted_host}:{port}'
+
+
+def _build_request_target(parsed) -> str:
+    path = parsed.path or '/'
+    if not path.startswith('/'):
+        path = f'/{path}'
+    if parsed.query:
+        return f'{path}?{parsed.query}'
+    return path
 
 
 def safe_http_fetch(
@@ -129,49 +246,75 @@ def safe_http_fetch(
     max_bytes: int = 2_000_000,
 ) -> HttpResponseData:
     """
-    Fetch a public HTTP/HTTPS URL while validating every redirect hop against
-    both URL and DNS SSRF rules.
+    Fetch a public HTTP/HTTPS URL with connection-time IP pinning to prevent
+    DNS rebinding (TOCTOU). Every redirect hop is independently validated,
+    resolved, and IP-pinned while preserving original Host header, TLS SNI,
+    and strict X.509 hostname verification.
     """
     current_url = url
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    ssl_context = ssl.create_default_context()
+    timeout_val = max(1.0, float(timeout_sec))
 
     for _ in range(max_redirects + 1):
-        allowed, reason = validate_public_fetch_target(current_url)
-        if not allowed:
+        ok, reason = validate_public_http_url(current_url)
+        if not ok:
             raise ValueError(f'SSRF_BLOCKED:{reason}')
 
-        req = urllib.request.Request(
-            current_url,
-            headers={
-                'User-Agent': USER_AGENT,
-                'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
-            },
-            method='GET',
-        )
+        parsed = urlparse(current_url.strip())
+        assert parsed.hostname is not None
+        hostname = parsed.hostname.strip().lower().strip('[]')
+        default_port = 443 if parsed.scheme == 'https' else 80
+        port = parsed.port or default_port
+
+        validated_ips, dns_reason = resolve_and_validate_public_ips(hostname, port)
+        if not validated_ips:
+            raise ValueError(f'SSRF_BLOCKED:{dns_reason}')
+        pinned_ip = _assert_pinned_ip_public(validated_ips[0])
+
+        req_target = _build_request_target(parsed)
+        req_headers = {
+            'Host': _format_host_header(hostname, parsed.scheme, port),
+            'User-Agent': USER_AGENT,
+            'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+            'Connection': 'close',
+        }
+
+        if parsed.scheme == 'https':
+            conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
+                hostname,
+                port,
+                pinned_ip=pinned_ip,
+                timeout=timeout_val,
+                context=ssl_context,
+            )
+        else:
+            conn = _PinnedHTTPConnection(
+                hostname,
+                port,
+                pinned_ip=pinned_ip,
+                timeout=timeout_val,
+            )
+
         try:
-            with opener.open(req, timeout=timeout_sec) as resp:
-                headers = {k.lower(): v for k, v in resp.headers.items()}
-                body = resp.read(max_bytes)
-                return HttpResponseData(
-                    final_url=current_url,
-                    status=int(resp.status),
-                    headers=headers,
-                    body=body,
-                )
-        except urllib.error.HTTPError as exc:
-            if exc.code in (301, 302, 303, 307, 308):
-                location = exc.headers.get('Location') if exc.headers else None
+            conn.request('GET', req_target, headers=req_headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            if status in (301, 302, 303, 307, 308):
+                location = headers.get('location')
                 if not location:
-                    raise ValueError('HTTP_REDIRECT_MISSING_LOCATION') from exc
+                    raise ValueError('HTTP_REDIRECT_MISSING_LOCATION')
                 current_url = urljoin(current_url, location)
                 continue
-            headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            body = resp.read(max_bytes) if status < 400 else b''
             return HttpResponseData(
                 final_url=current_url,
-                status=int(exc.code),
+                status=status,
                 headers=headers,
-                body=b'',
+                body=body,
             )
+        finally:
+            conn.close()
 
     raise ValueError('TOO_MANY_REDIRECTS')
 
@@ -199,4 +342,3 @@ def classify_fetch_error(err: Exception) -> str:
     if isinstance(err, ssl.SSLError) or isinstance(reason, ssl.SSLError):
         return 'ssl_error'
     return type(err).__name__
-
