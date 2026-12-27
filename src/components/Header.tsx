@@ -1,177 +1,83 @@
 import React from 'react';
-import { VeriqLogo } from './VeriqLogo';
-import { TRANSLATIONS } from '../i18n/translations';
 import type { Language } from '../types/veriq';
 
 export type AppView = 'home' | 'report' | 'search' | 'methodology' | 'history';
 
-interface HeaderProps {
+export interface HeaderProps {
   uiLanguage: Language;
-  onChangeLanguage: (lang: Language) => void;
-  activeView: AppView;
-  onNavigate: (view: AppView) => void;
-  hasActiveReport: boolean;
-  hasActiveSearch: boolean;
+  showBack: boolean;
+  avatarSrc: string;
+  onOpenDrawer: () => void;
+  onBack: () => void;
+  onOpenProfile: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   uiLanguage,
-  onChangeLanguage,
-  activeView,
-  onNavigate,
-  hasActiveReport,
-  hasActiveSearch,
+  showBack,
+  avatarSrc,
+  onOpenDrawer,
+  onBack,
+  onOpenProfile,
 }) => {
-  const t = TRANSLATIONS[uiLanguage];
-
-  const reportLabel = uiLanguage === 'bn' ? 'প্রতিবেদন' : 'Report';
-
-  const navItems: Array<{ id: AppView; label: string; enabled: boolean }> = [
-    {
-      id: 'home',
-      label: t.nav.investigate,
-      enabled: true,
-    },
-    ...(hasActiveReport
-      ? [
-          {
-            id: 'report' as AppView,
-            label: reportLabel,
-            enabled: true,
-          },
-        ]
-      : []),
-    {
-      id: hasActiveSearch ? 'search' : 'home',
-      label: t.nav.search,
-      enabled: true,
-    },
-    {
-      id: 'methodology',
-      label: t.nav.methodology,
-      enabled: true,
-    },
-    {
-      id: 'history',
-      label: t.nav.history,
-      enabled: true,
-    },
-  ];
-
-  const isNavActive = (item: { id: AppView; label: string }) => {
-    if (item.label === t.nav.investigate) {
-      return activeView === 'home';
-    }
-    if (item.label === reportLabel) {
-      return activeView === 'report';
-    }
-    if (item.label === t.nav.search) {
-      return activeView === 'search';
-    }
-    return activeView === item.id;
-  };
+  const isBn = uiLanguage === 'bn';
 
   return (
-    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-slate-200">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
-        {/* Zone 1: Brand Wordmark */}
+    <header className="veriq-header">
+      <div className="left">
         <button
           type="button"
-          onClick={() => onNavigate('home')}
-          className="cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#16C7B7] rounded shrink-0"
-          aria-label="VERIQ Home"
+          className="veriq-ib"
+          id="veriq-menu"
+          onClick={onOpenDrawer}
+          aria-label={isBn ? 'চ্যাট হিস্ট্রি খুলুন' : 'Open chat history'}
         >
-          <VeriqLogo variant="light" size="md" />
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h16M4 12h11M4 17h16" />
+          </svg>
         </button>
-
-        {/* Zone 2: Concise single-line navigation links */}
-        <nav
-          className="hidden md:flex items-center gap-6 text-sm font-medium"
-          aria-label="Primary Navigation"
+        <button
+          type="button"
+          className="veriq-ib"
+          id="veriq-hback"
+          onClick={onBack}
+          aria-label={isBn ? 'পেছনে যান' : 'Go back'}
+          style={{ visibility: showBack ? 'visible' : 'hidden' }}
         >
-          {navItems.map((item) => {
-            const active = isNavActive(item);
-            return (
-              <button
-                key={item.label}
-                type="button"
-                onClick={() => {
-                  if (item.label === t.nav.search && !hasActiveSearch) {
-                    onNavigate('home');
-                  } else {
-                    onNavigate(item.id);
-                  }
-                }}
-                className={`py-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
-                  active
-                    ? 'border-[#16C7B7] text-[#101B33] font-semibold'
-                    : 'border-transparent text-slate-600 hover:text-[#101B33] hover:border-slate-300'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Zone 3: Language Switcher */}
-        <div
-          className="flex items-center bg-[#F2F5F9] p-1 rounded-md border border-slate-200 shrink-0"
-          role="group"
-          aria-label="Language Selector"
-        >
-          <button
-            type="button"
-            onClick={() => onChangeLanguage('bn')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[32px] ${
-              uiLanguage === 'bn'
-                ? 'bg-[#101B33] text-white'
-                : 'text-slate-600 hover:text-[#101B33]'
-            }`}
-          >
-            বাংলা
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeLanguage('en')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[32px] ${
-              uiLanguage === 'en'
-                ? 'bg-[#101B33] text-white'
-                : 'text-slate-600 hover:text-[#101B33]'
-            }`}
-          >
-            EN
-          </button>
-        </div>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M19 12H5M11 6l-6 6 6 6" />
+          </svg>
+        </button>
       </div>
 
-      {/* Compact single-row mobile nav */}
-      <nav
-        className="flex md:hidden items-center justify-around border-t border-slate-100 px-2 py-1.5 bg-white text-xs font-medium"
-        aria-label="Mobile Navigation"
+      <div className="veriq-logo" aria-label="VERIQ">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 2.5l8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5z" />
+          <path d="M8 11.5l3 3.5 5-6" />
+        </svg>
+        <span>VERIQ</span>
+      </div>
+
+      <button
+        type="button"
+        className="veriq-ib"
+        id="veriq-user"
+        onClick={onOpenProfile}
+        aria-label={isBn ? 'প্রোফাইল' : 'Profile'}
       >
-        {navItems.map((item) => {
-          const active = isNavActive(item);
-          return (
-            <button
-              key={item.label}
-              type="button"
-              onClick={() => {
-                if (item.label === t.nav.search && !hasActiveSearch) {
-                  onNavigate('home');
-                } else {
-                  onNavigate(item.id);
-                }
-              }}
-              className={`px-2.5 py-2 rounded whitespace-nowrap shrink-0 cursor-pointer ${
-                active ? 'text-[#101B33] font-semibold bg-[#F2F5F9]' : 'text-slate-600'
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-      </nav>
+        {avatarSrc ? (
+          <img className="avatar" src={avatarSrc} alt="" />
+        ) : (
+          <svg className="avatar" viewBox="0 0 40 40" aria-hidden="true">
+            <circle cx="20" cy="20" r="20" fill="#223038" />
+            <circle cx="20" cy="15.5" r="7" fill="#a9d6d2" />
+            <path
+              d="M6.5 34.8c2.3-7 7.4-10 13.5-10s11.2 3 13.5 10a20 20 0 01-27 0z"
+              fill="#7cc4c2"
+            />
+          </svg>
+        )}
+      </button>
     </header>
   );
 };

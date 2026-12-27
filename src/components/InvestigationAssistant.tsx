@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { ExternalLink, MessageSquare, Send } from 'lucide-react';
 import { TRANSLATIONS } from '../i18n/translations';
 import { apiUrl, parseJsonResponse } from '../utils/api';
+import { detectQueryLanguage } from '../utils/language';
 import { toSafeExternalUrl } from '../utils/url';
 import type { AssistantMessage, InvestigationReport, Language } from '../types/veriq';
 
@@ -17,6 +17,7 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
   onHighlightSources,
 }) => {
   const t = TRANSLATIONS[uiLanguage];
+  const isBn = uiLanguage === 'bn';
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -25,6 +26,8 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
   const askQuestion = async (questionText: string) => {
     const trimmed = questionText.trim();
     if (!trimmed || isLoading) return;
+
+    const detectedLang = detectQueryLanguage(trimmed, uiLanguage);
 
     const userMsg: AssistantMessage = {
       id: `usr_${Date.now()}`,
@@ -47,11 +50,11 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
           report,
           question: trimmed,
           history: updatedMessages.map((m) => ({ role: m.role, content: m.content })),
-          language: uiLanguage,
+          language: detectedLang,
         }),
       });
 
-      const assistantReply = await parseJsonResponse<AssistantMessage>(res, uiLanguage);
+      const assistantReply = await parseJsonResponse<AssistantMessage>(res, detectedLang);
       setMessages((prev) => [...prev, assistantReply]);
       if (assistantReply.sourceIdsCited && assistantReply.sourceIdsCited.length > 0) {
         onHighlightSources(assistantReply.sourceIdsCited);
@@ -63,73 +66,68 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    askQuestion(input);
-  };
-
   return (
-    <section
-      aria-labelledby="assistant-heading"
-      className="p-6 bg-[#F2F5F9] rounded-lg border border-slate-200"
-    >
-      <div className="pb-4 border-b border-slate-200">
-        <div className="flex items-center gap-2 text-[#101B33]">
-          <MessageSquare className="w-5 h-5 text-[#0D8A7E]" />
-          <h2 id="assistant-heading" className="text-lg font-bold">
-            {t.assistant.heading}
-          </h2>
-        </div>
-        <p className="mt-1 text-sm text-slate-600">{t.assistant.subtitle}</p>
-      </div>
+    <section className="veriq-more" aria-labelledby="veriq-assistant-heading">
+      <h4 id="veriq-assistant-heading" style={{ color: '#a9d6d2' }}>
+        {t.assistant.heading}
+      </h4>
+      <p className="veriq-note" style={{ marginTop: 4, padding: 0 }}>
+        {t.assistant.subtitle}
+      </p>
 
-      {/* Quick Follow-Up Prompts */}
-      <div className="mt-4 flex flex-wrap gap-2">
+      <div className="veriq-follow" style={{ marginTop: 10 }}>
         {t.assistant.suggestions.map((suggestion, idx) => (
           <button
             key={idx}
             type="button"
+            className="veriq-fchip"
             disabled={isLoading}
             onClick={() => askQuestion(suggestion)}
-            className="text-left px-3 py-2 text-xs font-medium text-[#101B33] bg-white hover:bg-[#16C7B7]/15 border border-slate-200 hover:border-[#16C7B7] rounded-md transition-colors cursor-pointer disabled:opacity-50"
           >
             {suggestion}
           </button>
         ))}
       </div>
 
-      {/* Conversation History */}
       {messages.length > 0 && (
-        <div className="mt-5 space-y-4">
+        <div style={{ marginTop: 12, display: 'grid', gap: 10 }}>
           {messages.map((msg) => (
             <div
               key={msg.id}
-              className={`p-4 rounded-lg border ${
-                msg.role === 'user'
-                  ? 'bg-white border-slate-200 ml-0 sm:ml-8'
-                  : 'bg-white border-[#16C7B7]/40 mr-0 sm:mr-8'
-              }`}
+              style={{
+                padding: '10px 12px',
+                borderRadius: 12,
+                border: `1px solid ${msg.role === 'user' ? '#2c383f' : '#3f6462'}`,
+                background: msg.role === 'user' ? '#233039' : '#141a1f',
+              }}
             >
-              <div className="text-xs font-semibold text-slate-500 mb-1.5">
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color: msg.role === 'user' ? '#9daab2' : '#7cc4c2',
+                  marginBottom: 4,
+                }}
+              >
                 {msg.role === 'user'
-                  ? uiLanguage === 'bn'
+                  ? isBn
                     ? 'আপনার প্রশ্ন'
                     : 'Your Question'
-                  : 'VERIQ Assistant'}
+                  : 'VERIQ'}
               </div>
-              <p className="text-sm text-[#101B33] leading-relaxed whitespace-pre-line">
+              <p style={{ fontSize: 14, color: '#d9e0e4', whiteSpace: 'pre-line', lineHeight: 1.6 }}>
                 {msg.content}
               </p>
 
               {msg.sourceIdsCited && msg.sourceIdsCited.length > 0 && (
-                <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-slate-500 font-medium">{t.assistant.sourcesUsed}:</span>
+                <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                   {msg.sourceIdsCited.map((sid) => (
                     <button
                       key={sid}
                       type="button"
+                      className="veriq-action-btn"
+                      style={{ minHeight: 28, padding: '2px 8px', fontSize: 11.5 }}
                       onClick={() => onHighlightSources([sid])}
-                      className="font-mono font-semibold px-2 py-0.5 bg-[#F2F5F9] hover:bg-[#F5B942]/30 text-[#101B33] border border-slate-200 rounded cursor-pointer"
                     >
                       {sid}
                     </button>
@@ -138,27 +136,25 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
               )}
 
               {msg.additionalSources && msg.additionalSources.length > 0 && (
-                <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1.5">
-                  <div className="text-xs font-semibold text-[#0D8A7E]">
-                    {t.assistant.newSourcesFound}:
-                  </div>
+                <div style={{ marginTop: 8 }}>
                   {msg.additionalSources.map((src) => {
                     const safeUrl = toSafeExternalUrl(src.url);
                     return (
-                      <div key={src.id} className="text-xs text-slate-700 flex items-center gap-2">
-                        <span className="font-mono font-semibold">[{src.id}]</span>
+                      <div key={src.id} style={{ fontSize: 12.5, marginTop: 4 }}>
                         {safeUrl ? (
                           <a
                             href={safeUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="text-[#0D8A7E] hover:underline inline-flex items-center gap-1"
+                            className="veriq-from"
+                            style={{ textDecoration: 'underline' }}
                           >
-                            <span>{src.originalTitle}</span>
-                            <ExternalLink className="w-3 h-3" />
+                            [{src.id}] {src.originalTitle}
                           </a>
                         ) : (
-                          <span>{src.originalTitle}</span>
+                          <span>
+                            [{src.id}] {src.originalTitle}
+                          </span>
                         )}
                       </div>
                     );
@@ -171,20 +167,30 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
       )}
 
       {isLoading && (
-        <div className="mt-4 p-4 bg-white rounded-lg border border-slate-200 text-sm text-slate-600">
-          {t.assistant.thinking}
+        <div className="veriq-wave" aria-label={t.assistant.thinking} style={{ marginTop: 10 }}>
+          <i />
+          <i />
+          <i />
+          <i />
+          <i />
         </div>
       )}
 
       {errorMsg && (
-        <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+        <div className="veriq-err" style={{ marginTop: 10 }}>
           {errorMsg}
         </div>
       )}
 
-      {/* Input Form */}
-      <form onSubmit={handleSubmit} className="mt-4 flex flex-col sm:flex-row gap-2.5">
-        <label htmlFor="veriq-assistant-input" className="sr-only">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          askQuestion(input);
+        }}
+        className="veriq-bar"
+        style={{ marginTop: 12 }}
+      >
+        <label htmlFor="veriq-assistant-input" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden' }}>
           {t.assistant.placeholder}
         </label>
         <input
@@ -193,15 +199,32 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder={t.assistant.placeholder}
-          className="flex-1 px-4 py-2.5 text-sm bg-white border border-slate-300 rounded-md text-[#101B33] placeholder:text-slate-400 focus:outline-none focus:border-[#16C7B7] min-h-[44px]"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            background: 'none',
+            border: 0,
+            color: '#d9e0e4',
+            font: 'inherit',
+            fontSize: 15,
+            padding: '8px 12px',
+            outline: 0,
+          }}
         />
         <button
           type="submit"
+          className="veriq-ib"
           disabled={!input.trim() || isLoading}
-          className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#101B33] hover:bg-[#1B2B4B] disabled:opacity-45 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer min-h-[44px] whitespace-nowrap"
+          aria-label={t.assistant.send}
+          style={{
+            background: '#7cc4c2',
+            color: '#10201f',
+            opacity: !input.trim() || isLoading ? 0.5 : 1,
+          }}
         >
-          <Send className="w-4 h-4" />
-          <span>{t.assistant.send}</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 19V5M6 11l6-6 6 6" />
+          </svg>
         </button>
       </form>
     </section>

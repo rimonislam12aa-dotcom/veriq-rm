@@ -1,12 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { ChatFooter, type ChatAttachment } from './components/ChatFooter';
 import { Header, type AppView } from './components/Header';
+import { HistoryDrawer } from './components/HistoryDrawer';
 import { InvestigationReportView } from './components/InvestigationReportView';
 import { LoadingProgressView } from './components/LoadingProgressView';
 import { MethodologyView } from './components/MethodologyView';
+import { ProfileSheet, type VeriqUserPrefs } from './components/ProfileSheet';
 import { SearchResultsView } from './components/SearchResultsView';
 import { SearchWorkspace } from './components/SearchWorkspace';
 import { TRANSLATIONS } from './i18n/translations';
 import { apiUrl, parseJsonResponse } from './utils/api';
+import { detectQueryLanguage } from './utils/language';
 import {
   buildInvestigationHistoryEntry,
   buildSearchHistoryEntry,
@@ -47,6 +51,56 @@ import type {
   WebSearchResponse,
 } from './types/veriq';
 
+const PREFS_KEY = 'veriq.settings';
+const AVATAR_KEY = 'veriq.avatar';
+const DRAFT_KEY = 'veriq.chats.v1.draft';
+
+const DEFAULT_PREFS: VeriqUserPrefs = {
+  name: '',
+  defaultMode: 'investigate',
+  followups: true,
+  size: '1',
+  calm: false,
+};
+
+function loadUserPrefs(): VeriqUserPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    const parsed = JSON.parse(raw) as Partial<VeriqUserPrefs>;
+    return {
+      name: typeof parsed.name === 'string' ? parsed.name.slice(0, 40) : '',
+      defaultMode: parsed.defaultMode === 'search' ? 'search' : 'investigate',
+      followups: typeof parsed.followups === 'boolean' ? parsed.followups : true,
+      size:
+        parsed.size === '0.92' ||
+        parsed.size === '1' ||
+        parsed.size === '1.12' ||
+        parsed.size === '1.25'
+          ? parsed.size
+          : '1',
+      calm: Boolean(parsed.calm),
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+function loadAvatar(): string {
+  try {
+    return localStorage.getItem(AVATAR_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function loadDraft(): string {
+  try {
+    return localStorage.getItem(DRAFT_KEY) || '';
+  } catch {
+    return '';
+  }
+}
 
 function mergeHistoryLists(
   primary: HistoryEntry[],
@@ -79,10 +133,31 @@ export function resolvePostExecutionHistoryAction(
   return 'retry_upload';
 }
 
+function buildQueryWithAttachment(baseText: string, attachment: ChatAttachment | null): string {
+  if (!attachment) return baseText.trim().slice(0, 1000);
+  if (attachment.link) {
+    return `${baseText.trim()}\n${attachment.link}`.slice(0, 1000);
+  }
+  if (attachment.text) {
+    return `${baseText.trim()}\n[${attachment.name}]: ${attachment.text}`.slice(0, 1000);
+  }
+  return baseText.trim().slice(0, 1000);
+}
+
 export default function App() {
   const [uiLanguage, setUiLanguage] = useState<Language>(() => loadSavedLanguage());
+  const [prefs, setPrefs] = useState<VeriqUserPrefs>(() => loadUserPrefs());
+  const [avatarSrc, setAvatarSrc] = useState<string>(() => loadAvatar());
   const [activeView, setActiveView] = useState<AppView>('home');
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState<string>(() => loadDraft());
+  const [mode, setMode] = useState<'investigate' | 'search'>(() => loadUserPrefs().defaultMode);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const chatRef = useRef<HTMLElement | null>(null);
+
   const [isLoading, setIsLoading] = useState<'investigate' | 'search' | null>(null);
   const [loadingQuery, setLoadingQuery] = useState('');
   const [activeReport, setActiveReport] = useState<InvestigationReport | null>(null);
@@ -97,10 +172,39 @@ export default function App() {
 
   const t = TRANSLATIONS[uiLanguage];
 
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 3500);
+  };
+
   useEffect(() => {
-    // Sync HTML lang attribute
     document.documentElement.lang = uiLanguage;
   }, [uiLanguage]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAFT_KEY, query);
+    } catch {
+      // ignore storage errors
+    }
+  }, [query]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDrawerOpen(false);
+        setProfileOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     // Load backend search configuration health
@@ -202,7 +306,7 @@ export default function App() {
     const shared = decodeShareableReportFromHash();
     if (shared) {
       setActiveReport(shared);
-      setQuery(shared.query);
+      setQuery('');
       setActiveView('report');
     }
 
@@ -211,41 +315,88 @@ export default function App() {
     };
   }, []);
 
-  const handleLanguageChange = (lang: Language) => {
+  const applyDetectedLanguage = (lang: Language) => {
     setUiLanguage(lang);
     saveUiLanguage(lang);
   };
 
+  const handleUpdatePrefs = (patch: Partial<VeriqUserPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+      } catch {
+        showToast(uiLanguage === 'bn' ? 'সেটিংটি সেভ করা যায়নি।' : 'This setting could not be saved.');
+      }
+      if (patch.defaultMode) {
+        setMode(patch.defaultMode);
+      }
+      return next;
+    });
+  };
+
+  const handleChangeAvatar = (dataUrl: string) => {
+    setAvatarSrc(dataUrl);
+    try {
+      if (dataUrl) localStorage.setItem(AVATAR_KEY, dataUrl);
+      else localStorage.removeItem(AVATAR_KEY);
+    } catch {
+      showToast(
+        uiLanguage === 'bn'
+          ? 'ছবি বসেছে, কিন্তু এই ডিভাইসে সেভ করা যায়নি।'
+          : 'Photo set, but it could not be saved on this device.'
+      );
+    }
+  };
+
+  const scrollChatTop = () => {
+    chatRef.current?.scrollTo({ top: 0, behavior: prefs.calm ? 'auto' : 'smooth' });
+  };
+
+  const handleStopRequest = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsLoading(null);
+    showToast(uiLanguage === 'bn' ? 'বন্ধ করা হয়েছে।' : 'Stopped.');
+  };
+
   const handleRunInvestigate = async (customQuery?: string) => {
-    const targetQuery = (customQuery ?? query).trim();
+    const targetQuery = (customQuery ?? query).trim().slice(0, 1000);
     if (!targetQuery || isLoading) return;
+
+    const resolvedLang = detectQueryLanguage(targetQuery, uiLanguage);
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     setErrorState(null);
     setLoadingQuery(targetQuery);
     setIsLoading('investigate');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setQuery('');
+    scrollChatTop();
 
     try {
       const res = await fetch(apiUrl('/api/investigate'), {
         method: 'POST',
         credentials: 'include',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'VERIQ-Client',
         },
-        body: JSON.stringify({ query: targetQuery, uiLanguage }),
+        body: JSON.stringify({ query: targetQuery, uiLanguage: resolvedLang }),
       });
 
       const persistedHeader = res.headers.get('X-VERIQ-History-Persisted');
       const statusHeader = res.headers.get('X-VERIQ-History-Status');
       const backendHeader = res.headers.get('X-VERIQ-History-Backend');
 
-      const report = await parseJsonResponse<InvestigationReport>(res, uiLanguage);
+      const report = await parseJsonResponse<InvestigationReport>(res, resolvedLang);
       const entry = buildInvestigationHistoryEntry(report);
       setActiveReport(report);
       const localUpdated = saveInvestigationToHistory(report);
       setHistory((prev) => mergeHistoryLists(localUpdated, prev));
       setActiveView('report');
+      scrollChatTop();
 
       const historyAction = resolvePostExecutionHistoryAction(persistedHeader, statusHeader);
       const parsedHeaders = parseHistoryResponseHeaders(
@@ -282,7 +433,7 @@ export default function App() {
       } else {
         addPendingHistoryId(entry.id);
         setHistorySyncState('syncing');
-        void saveHistoryEntryToServer(entry, uiLanguage)
+        void saveHistoryEntryToServer(entry, resolvedLang)
           .then((saved) => {
             setHistoryBackend(saved.backend);
             removePendingHistoryId(entry.id);
@@ -310,51 +461,62 @@ export default function App() {
           });
       }
     } catch (err: unknown) {
+      if (controller.signal.aborted) return;
       const e = err as { code?: string; message?: string };
       setErrorState({
         code: e?.code || 'INVESTIGATION_ERROR',
         message:
           e?.message ||
-          (uiLanguage === 'bn'
+          (resolvedLang === 'bn'
             ? 'অনুসন্ধান সম্পন্ন করা যায়নি। দয়া করে আবার চেষ্টা করুন।'
             : 'Unable to complete the investigation. Please try again.'),
       });
       setActiveView('home');
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setIsLoading(null);
     }
   };
 
   const handleRunSearch = async (customQuery?: string) => {
-    const targetQuery = (customQuery ?? query).trim();
+    const targetQuery = (customQuery ?? query).trim().slice(0, 1000);
     if (!targetQuery || isLoading) return;
+
+    const resolvedLang = detectQueryLanguage(targetQuery, uiLanguage);
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     setErrorState(null);
     setLoadingQuery(targetQuery);
     setIsLoading('search');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setQuery('');
+    scrollChatTop();
 
     try {
       const res = await fetch(apiUrl('/api/search'), {
         method: 'POST',
         credentials: 'include',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'VERIQ-Client',
         },
-        body: JSON.stringify({ query: targetQuery, uiLanguage }),
+        body: JSON.stringify({ query: targetQuery, uiLanguage: resolvedLang }),
       });
 
       const persistedHeader = res.headers.get('X-VERIQ-History-Persisted');
       const statusHeader = res.headers.get('X-VERIQ-History-Status');
       const backendHeader = res.headers.get('X-VERIQ-History-Backend');
 
-      const result = await parseJsonResponse<WebSearchResponse>(res, uiLanguage);
+      const result = await parseJsonResponse<WebSearchResponse>(res, resolvedLang);
       const entry = buildSearchHistoryEntry(result);
       setActiveSearchResult(result);
       const localUpdated = saveSearchToHistory(result);
       setHistory((prev) => mergeHistoryLists(localUpdated, prev));
       setActiveView('search');
+      scrollChatTop();
 
       const historyAction = resolvePostExecutionHistoryAction(persistedHeader, statusHeader);
       const parsedHeaders = parseHistoryResponseHeaders(
@@ -391,7 +553,7 @@ export default function App() {
       } else {
         addPendingHistoryId(entry.id);
         setHistorySyncState('syncing');
-        void saveHistoryEntryToServer(entry, uiLanguage)
+        void saveHistoryEntryToServer(entry, resolvedLang)
           .then((saved) => {
             setHistoryBackend(saved.backend);
             removePendingHistoryId(entry.id);
@@ -419,32 +581,44 @@ export default function App() {
           });
       }
     } catch (err: unknown) {
+      if (controller.signal.aborted) return;
       const e = err as { code?: string; message?: string };
       setErrorState({
         code: e?.code || 'SEARCH_ERROR',
         message:
           e?.message ||
-          (uiLanguage === 'bn'
+          (resolvedLang === 'bn'
             ? 'ওয়েব সার্চ সম্পন্ন করা যায়নি। দয়া করে আবার চেষ্টা করুন।'
             : 'Unable to complete the web search. Please try again.'),
       });
       setActiveView('home');
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setIsLoading(null);
     }
   };
 
+  const handleFooterSend = (text: string, attachment: ChatAttachment | null) => {
+    const finalQuery = buildQueryWithAttachment(text, attachment);
+    if (mode === 'search') {
+      void handleRunSearch(finalQuery);
+    } else {
+      void handleRunInvestigate(finalQuery);
+    }
+  };
+
   const handleOpenHistoryItem = (entry: HistoryEntry) => {
-    setQuery(entry.query);
     setErrorState(null);
     if (entry.type === 'investigation' && entry.report) {
       setActiveReport(entry.report);
       setActiveView('report');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      scrollChatTop();
     } else if (entry.type === 'search' && entry.searchResult) {
       setActiveSearchResult(entry.searchResult);
       setActiveView('search');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      scrollChatTop();
     }
   };
 
@@ -458,6 +632,9 @@ export default function App() {
         setCanSyncLocalHistory(false);
         setHistoryBackend(res.backend);
         setHistorySyncState('server_synced');
+        setActiveView('home');
+        setActiveReport(null);
+        setActiveSearchResult(null);
       })
       .catch(() => {
         if (historySyncState === 'local_only' || historySyncState === 'not_configured') {
@@ -467,6 +644,9 @@ export default function App() {
           setHistory([]);
           setCanSyncLocalHistory(false);
           setHistorySyncState(historySyncState);
+          setActiveView('home');
+          setActiveReport(null);
+          setActiveSearchResult(null);
         } else {
           // Do not claim server history was cleared when the server call fails
           setHistorySyncState('sync_error');
@@ -498,6 +678,14 @@ export default function App() {
           const remainingPending = loadPendingHistoryIds();
           setCanSyncLocalHistory(remainingPending.length > 0);
           setHistorySyncState(remainingPending.length > 0 ? 'sync_pending' : 'server_synced');
+        }
+        if (activeReport?.id === entryId) {
+          setActiveReport(null);
+          setActiveView('home');
+        }
+        if (activeSearchResult?.id === entryId) {
+          setActiveSearchResult(null);
+          setActiveView('home');
         }
       })
       .catch(() => {
@@ -608,22 +796,47 @@ export default function App() {
     tone: statusDisplay.tone,
   };
 
+  const activeId =
+    activeView === 'report' && activeReport
+      ? activeReport.id
+      : activeView === 'search' && activeSearchResult
+        ? activeSearchResult.id
+        : null;
+
+  const showBack = activeView !== 'home' || Boolean(isLoading);
+
   return (
-    <div className="min-h-screen flex flex-col bg-white text-[#101B33]">
+    <div id="veriq-app" className={prefs.calm ? 'calm' : undefined}>
       <Header
         uiLanguage={uiLanguage}
-        onChangeLanguage={handleLanguageChange}
-        activeView={activeView}
-        onNavigate={(view) => {
-          setErrorState(null);
-          setActiveView(view);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+        showBack={showBack}
+        avatarSrc={avatarSrc}
+        onOpenDrawer={() => {
+          setProfileOpen(false);
+          setDrawerOpen(true);
         }}
-        hasActiveReport={Boolean(activeReport)}
-        hasActiveSearch={Boolean(activeSearchResult)}
+        onBack={() => {
+          setDrawerOpen(false);
+          setProfileOpen(false);
+          setErrorState(null);
+          if (isLoading) {
+            handleStopRequest();
+          }
+          setActiveView('home');
+          scrollChatTop();
+        }}
+        onOpenProfile={() => {
+          setDrawerOpen(false);
+          setProfileOpen(true);
+        }}
       />
 
-      <main className="flex-1">
+      <main
+        id="veriq-chat"
+        ref={chatRef}
+        aria-live="polite"
+        style={{ zoom: prefs.size }}
+      >
         {isLoading ? (
           <LoadingProgressView
             uiLanguage={uiLanguage}
@@ -634,8 +847,10 @@ export default function App() {
           <InvestigationReportView
             uiLanguage={uiLanguage}
             report={activeReport}
+            showFollowups={prefs.followups}
             onBack={() => setActiveView('home')}
             onReportUpdated={handleReportUpdated}
+            onFollowupQuery={(q) => void handleRunInvestigate(q)}
           />
         ) : activeView === 'search' && activeSearchResult ? (
           <SearchResultsView
@@ -643,35 +858,13 @@ export default function App() {
             result={activeSearchResult}
             onBack={() => setActiveView('home')}
             onUpgradeToInvestigation={(q) => {
-              setQuery(q);
-              handleRunInvestigate(q);
+              void handleRunInvestigate(q);
             }}
           />
         ) : activeView === 'methodology' ? (
           <MethodologyView
             uiLanguage={uiLanguage}
             onStartInvestigation={() => setActiveView('home')}
-          />
-        ) : activeView === 'history' ? (
-          <SearchWorkspace
-            uiLanguage={uiLanguage}
-            query={query}
-            onQueryChange={setQuery}
-            onRunInvestigate={handleRunInvestigate}
-            onRunSearch={handleRunSearch}
-            history={history}
-            onOpenHistoryItem={handleOpenHistoryItem}
-            onClearHistory={handleClearHistory}
-            onDeleteHistoryItem={handleDeleteHistoryItem}
-            canSyncLocalHistory={canSyncLocalHistory}
-            onSyncLocalHistory={handleSyncLocalHistory}
-            isSyncingHistory={isSyncingHistory}
-            historyStatusText={historyStatusMeta.text}
-            historyStatusTone={historyStatusMeta.tone}
-            health={health}
-            errorState={errorState}
-            onDismissError={() => setErrorState(null)}
-            showHistoryOnly
           />
         ) : (
           <SearchWorkspace
@@ -692,18 +885,76 @@ export default function App() {
             health={health}
             errorState={errorState}
             onDismissError={() => setErrorState(null)}
+            defaultMode={mode}
           />
         )}
       </main>
 
-      <footer className="border-t border-slate-200 bg-[#F2F5F9]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
-          <p>{t.footer.text}</p>
-          <p className="font-mono tracking-wider text-[#101B33] font-semibold">
-            VERIQ · SEARCH. INVESTIGATE. VERIFY.
-          </p>
+      <ChatFooter
+        uiLanguage={uiLanguage}
+        value={query}
+        mode={mode}
+        busy={Boolean(isLoading)}
+        onChangeValue={setQuery}
+        onChangeMode={setMode}
+        onSend={handleFooterSend}
+        onStop={handleStopRequest}
+        onToast={showToast}
+      />
+
+      <HistoryDrawer
+        open={drawerOpen}
+        uiLanguage={uiLanguage}
+        history={history}
+        activeId={activeId}
+        historyStatusText={historyStatusMeta.text}
+        historyStatusTone={historyStatusMeta.tone}
+        canSyncLocalHistory={canSyncLocalHistory}
+        isSyncingHistory={isSyncingHistory}
+        onClose={() => setDrawerOpen(false)}
+        onNewChat={() => {
+          if (isLoading) handleStopRequest();
+          setErrorState(null);
+          setActiveReport(null);
+          setActiveSearchResult(null);
+          setActiveView('home');
+          setDrawerOpen(false);
+          scrollChatTop();
+        }}
+        onOpenHistoryItem={handleOpenHistoryItem}
+        onDeleteHistoryItem={handleDeleteHistoryItem}
+        onSyncLocalHistory={() => void handleSyncLocalHistory()}
+        onOpenMethodology={() => {
+          setErrorState(null);
+          setActiveView('methodology');
+          scrollChatTop();
+        }}
+      />
+
+      <ProfileSheet
+        open={profileOpen}
+        uiLanguage={uiLanguage}
+        prefs={prefs}
+        avatarSrc={avatarSrc}
+        history={history}
+        onClose={() => setProfileOpen(false)}
+        onChangeLanguage={applyDetectedLanguage}
+        onUpdatePrefs={handleUpdatePrefs}
+        onChangeAvatar={handleChangeAvatar}
+        onClearHistory={handleClearHistory}
+        onOpenMethodology={() => {
+          setErrorState(null);
+          setActiveView('methodology');
+          scrollChatTop();
+        }}
+        onToast={showToast}
+      />
+
+      {toastMsg && (
+        <div id="veriq-toast" role="status">
+          {toastMsg}
         </div>
-      </footer>
+      )}
     </div>
   );
 }
