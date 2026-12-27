@@ -167,12 +167,17 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
       )}
 
       {isLoading && (
-        <div className="veriq-wave" aria-label={t.assistant.thinking} style={{ marginTop: 10 }}>
-          <i />
-          <i />
-          <i />
-          <i />
-          <i />
+        <div
+          className="veriq-orbit"
+          role="status"
+          aria-label={t.assistant.thinking}
+          style={{ marginTop: 10 }}
+        >
+          <div className="veriq-orbit-ring" aria-hidden="true">
+            <span className="veriq-orbit-dot" />
+            <span className="veriq-orbit-dot" />
+            <span className="veriq-orbit-dot" />
+          </div>
         </div>
       )}
 

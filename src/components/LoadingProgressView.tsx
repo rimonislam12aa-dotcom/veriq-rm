@@ -26,12 +26,12 @@ export const LoadingProgressView: React.FC<LoadingProgressViewProps> = ({
     <section className="veriq-turn" aria-busy="true">
       <div className="veriq-q">{query}</div>
       <p className="veriq-label">{label}</p>
-      <div className="veriq-wave" aria-hidden="true">
-        <i />
-        <i />
-        <i />
-        <i />
-        <i />
+      <div className="veriq-orbit" role="status" aria-label={label}>
+        <div className="veriq-orbit-ring" aria-hidden="true">
+          <span className="veriq-orbit-dot" />
+          <span className="veriq-orbit-dot" />
+          <span className="veriq-orbit-dot" />
+        </div>
       </div>
     </section>
   );
