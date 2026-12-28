@@ -54,6 +54,7 @@ import {
   ApiError,
   AuthenticationError,
   BadRequestError,
+  ConflictError,
   ForbiddenError,
   InternalServerError,
   NotFoundError,
@@ -62,6 +63,14 @@ import {
   ValidationError,
   classifyError,
 } from './apiError.js';
+import {
+  computeHttpIdempotencyHash,
+  extractAndValidateIdempotencyKey,
+  IDEMPOTENCY_REPLAY_HEADER,
+  normalizeIdempotencyEndpoint,
+  type ApiIdempotencyStore,
+  type IdempotencyBeginResult,
+} from './apiIdempotency.js';
 import {
   centralApiErrorHandler,
   sendError,
@@ -111,6 +120,7 @@ export interface ApiOrchestratorDependencies {
   eventDispatcher?: EventDispatcher;
   evidenceEngine?: EvidenceIntelligenceService;
   unifiedWorkflow?: UnifiedVerificationWorkflow;
+  idempotencyStore?: ApiIdempotencyStore | null;
   runSearch?: typeof runIntelligentWebSearchWithMeta;
   runInvestigate?: typeof runEvidenceInvestigationWithMeta;
   getEnv?: () => NodeJS.ProcessEnv;
@@ -147,6 +157,7 @@ export class ApiOrchestrator {
   public readonly eventDispatcher?: EventDispatcher;
   public readonly evidenceEngine: EvidenceIntelligenceService;
   public readonly unifiedWorkflow: UnifiedVerificationWorkflow;
+  public readonly idempotencyStore: ApiIdempotencyStore | null;
   private readonly runSearchFn: typeof runIntelligentWebSearchWithMeta;
   private readonly runInvestigateFn: typeof runEvidenceInvestigationWithMeta;
   private readonly getEnv: () => NodeJS.ProcessEnv;
@@ -179,6 +190,7 @@ export class ApiOrchestrator {
         eventService: deps.eventService,
         runInvestigate: this.runInvestigateFn,
       });
+    this.idempotencyStore = deps.idempotencyStore ?? null;
     this.getEnv = deps.getEnv ?? (() => process.env);
   }
 
@@ -701,33 +713,273 @@ export class ApiOrchestrator {
     const correlationId = ctx?.correlationId ?? buildSafeCorrelationId(req, res);
     const uiLanguage: Language = input.uiLanguage ?? input.language ?? 'bn';
     try {
-      const report = await this.evidenceEngine.verifyClaim(input.claim, {
-        language: input.language,
-        uiLanguage,
-        providers: input.providers,
-        includeCorpus: input.includeCorpus,
-        verifyDois: input.verifyDois,
-        maxResultsPerProvider: input.maxResultsPerProvider,
-        maxTotalCandidates: input.maxTotalCandidates,
-        persistHistory: input.persistHistory,
-        enableSemanticReasoning: input.enableSemanticReasoning,
-        correlationId,
-        actor: {
-          actorKind: ctx?.actorKind ?? 'anonymous_session',
-          identityId: ctx?.identity?.identityId ?? null,
-          sessionId: ctx?.session?.id ?? null,
-          verified: Boolean(ctx?.identity?.verified),
-        },
-        req,
-        res,
+      const keyCheck = extractAndValidateIdempotencyKey(req.headers);
+
+      if (!keyCheck.present || !keyCheck.key) {
+        const report = await this.evidenceEngine.verifyClaim(input.claim, {
+          language: input.language,
+          uiLanguage,
+          providers: input.providers,
+          includeCorpus: input.includeCorpus,
+          verifyDois: input.verifyDois,
+          maxResultsPerProvider: input.maxResultsPerProvider,
+          maxTotalCandidates: input.maxTotalCandidates,
+          persistHistory: input.persistHistory,
+          enableSemanticReasoning: input.enableSemanticReasoning,
+          correlationId,
+          actor: {
+            actorKind: ctx?.actorKind ?? 'anonymous_session',
+            identityId: ctx?.identity?.identityId ?? null,
+            sessionId: ctx?.session?.id ?? null,
+            verified: Boolean(ctx?.identity?.verified),
+          },
+          req,
+          res,
+        });
+        return sendSuccess(res, report, {
+          ctx,
+          headers: {
+            'X-VERIQ-Evidence-Status': report.verificationStatus,
+            'X-VERIQ-Independent-Clusters': String(report.independenceClusters.length),
+          },
+        });
+      }
+
+      // Idempotent path: authenticate caller strictly from verified server-side session cookie
+      let ownerSessionId: string;
+      let verifiedActor: {
+        actorKind: 'anonymous_session' | 'registered_user';
+        identityId: string;
+        sessionId: string;
+        verified: boolean;
+      };
+      try {
+        if (
+          !this.sessionLifecycle ||
+          typeof this.sessionLifecycle.validateRequestSession !== 'function' ||
+          !this.identityService ||
+          typeof this.identityService.getHistoryOwnerSessionId !== 'function'
+        ) {
+          throw new ServiceUnavailableError(
+            'Session authentication service is unavailable for idempotent verification.',
+            { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+          );
+        }
+
+        const validated = await this.sessionLifecycle.validateRequestSession(req, res, {
+          touch: false,
+          clearInvalidCookie: true,
+        });
+        if (!validated.valid || !validated.session || !validated.identity) {
+          throw new AuthenticationError(
+            'Authentication required for idempotent evidence verification.',
+            { code: 'UNAUTHENTICATED' }
+          );
+        }
+
+        ownerSessionId = this.identityService.getHistoryOwnerSessionId(validated.identity);
+        verifiedActor = {
+          actorKind: validated.identity.kind,
+          identityId: validated.identity.identityId,
+          sessionId: validated.session.id,
+          verified: true,
+        };
+      } catch (authErr) {
+        if (authErr instanceof DatabaseNotConfiguredError) {
+          throw new ServiceUnavailableError(
+            'Session verification storage is unavailable for idempotent verification.',
+            { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+          );
+        }
+        if (authErr instanceof IdentityResolutionError) {
+          throw new AuthenticationError(
+            'Authentication required for idempotent evidence verification.',
+            { code: 'UNAUTHENTICATED' }
+          );
+        }
+        throw authErr;
+      }
+
+      // Fail closed when durable idempotency ledger is unavailable
+      if (!this.idempotencyStore || !this.idempotencyStore.isConfigured()) {
+        throw new ServiceUnavailableError(
+          'Durable idempotency ledger is temporarily unavailable.',
+          { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+        );
+      }
+
+      const endpoint = normalizeIdempotencyEndpoint(req);
+      const requestHash = computeHttpIdempotencyHash({
+        method: 'POST',
+        endpoint,
+        body: input,
       });
-      return sendSuccess(res, report, {
-        ctx,
-        headers: {
+
+      let beginOutcome: IdempotencyBeginResult;
+      try {
+        beginOutcome = await this.idempotencyStore.beginOrReplay({
+          ownerSessionId,
+          httpMethod: 'POST',
+          endpoint,
+          idempotencyKey: keyCheck.key,
+          requestHash,
+        });
+      } catch (storeErr) {
+        if (storeErr instanceof ApiError) {
+          throw storeErr;
+        }
+        throw new ServiceUnavailableError(
+          'Durable idempotency ledger is temporarily unavailable.',
+          { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+        );
+      }
+
+      if (beginOutcome.outcome === 'conflict') {
+        throw new ConflictError(
+          'Idempotency-Key was already used with a different request payload.',
+          { code: 'IDEMPOTENCY_KEY_CONFLICT' }
+        );
+      }
+
+      if (beginOutcome.outcome === 'in_progress') {
+        throw new ConflictError(
+          'An identical idempotent verification request is currently in progress.',
+          {
+            code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS',
+            retryAfterSec: 2,
+          }
+        );
+      }
+
+      if (beginOutcome.outcome === 'replay') {
+        if (beginOutcome.record.responseTooLarge) {
+          throw new ConflictError(
+            'Stored idempotent response exceeded maximum size and cannot be replayed.',
+            { code: 'IDEMPOTENCY_RESPONSE_UNAVAILABLE' }
+          );
+        }
+
+        if (beginOutcome.record.status === 'failed') {
+          const storedErr = beginOutcome.record.responseBodyJson;
+          const statusCode = beginOutcome.record.responseStatusCode ?? 400;
+          const code =
+            storedErr?.code ??
+            beginOutcome.record.failureCode ??
+            'IDEMPOTENT_REQUEST_FAILED';
+          const message = storedErr?.message ?? 'Evidence verification failed.';
+          res.setHeader(IDEMPOTENCY_REPLAY_HEADER, 'true');
+          return sendError(res, new ApiError(message, { code, statusCode }), {
+            ctx,
+            uiLanguage,
+          });
+        }
+
+        const storedBody = beginOutcome.record.responseBodyJson;
+        if (
+          !storedBody ||
+          storedBody.format !== 'evidence_report' ||
+          storedBody.data === undefined
+        ) {
+          throw new ConflictError(
+            'Stored idempotent response is unavailable for replay.',
+            { code: 'IDEMPOTENCY_RESPONSE_UNAVAILABLE' }
+          );
+        }
+
+        const replayHeaders: Record<string, string> = {
+          ...(beginOutcome.record.responseHeadersJson ?? {}),
+          [IDEMPOTENCY_REPLAY_HEADER]: 'true',
+        };
+        return sendSuccess(res, storedBody.data, {
+          ctx,
+          statusCode: beginOutcome.record.responseStatusCode ?? 200,
+          headers: replayHeaders,
+        });
+      }
+
+      // Fresh claim acquired: execute Evidence Intelligence Engine once
+      try {
+        const report = await this.evidenceEngine.verifyClaim(input.claim, {
+          language: input.language,
+          uiLanguage,
+          providers: input.providers,
+          includeCorpus: input.includeCorpus,
+          verifyDois: input.verifyDois,
+          maxResultsPerProvider: input.maxResultsPerProvider,
+          maxTotalCandidates: input.maxTotalCandidates,
+          persistHistory: input.persistHistory,
+          enableSemanticReasoning: input.enableSemanticReasoning,
+          correlationId,
+          actor: verifiedActor,
+          req,
+          res,
+        });
+
+        const responseHeaders: Record<string, string> = {
           'X-VERIQ-Evidence-Status': report.verificationStatus,
           'X-VERIQ-Independent-Clusters': String(report.independenceClusters.length),
-        },
-      });
+        };
+
+        try {
+          await this.idempotencyStore.complete({
+            recordId: beginOutcome.record.id,
+            ownerSessionId,
+            requestHash,
+            statusCode: 200,
+            body: {
+              format: 'evidence_report',
+              data: report,
+            },
+            headers: responseHeaders,
+          });
+        } catch {
+          throw new ServiceUnavailableError(
+            'Durable idempotency ledger failed to persist the verification result.',
+            { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+          );
+        }
+
+        return sendSuccess(res, report, {
+          ctx,
+          headers: {
+            ...responseHeaders,
+            [IDEMPOTENCY_REPLAY_HEADER]: 'false',
+          },
+        });
+      } catch (execErr) {
+        if (
+          execErr instanceof ApiError &&
+          execErr.code === 'IDEMPOTENCY_STORE_UNAVAILABLE'
+        ) {
+          throw execErr;
+        }
+        const classified = classifyError(execErr, uiLanguage);
+        const retryable =
+          classified.statusCode >= 500 ||
+          classified.statusCode === 429 ||
+          classified.statusCode === 408;
+
+        try {
+          await this.idempotencyStore.fail({
+            recordId: beginOutcome.record.id,
+            ownerSessionId,
+            requestHash,
+            statusCode: classified.statusCode,
+            failureCode: classified.code,
+            retryable,
+            body: retryable
+              ? null
+              : {
+                  format: 'error',
+                  code: classified.code,
+                  message: classified.safeMessage,
+                },
+          });
+        } catch {
+          // Preserve original verification error if failure recording fails
+        }
+        throw classified;
+      }
     } catch (err) {
       return sendError(res, err, { ctx, uiLanguage });
     } finally {

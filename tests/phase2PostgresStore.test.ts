@@ -232,18 +232,18 @@ describe('Phase2Store factory & Phase2PostgresStore unit tests', () => {
   });
 });
 
-describe('PostgreSQL migration runner (001..009)', () => {
-  it('discovers 001..009 in order, supports dry-run, and fails closed without DB env vars', async () => {
+describe('PostgreSQL migration runner (001..010)', () => {
+  it('discovers 001..010 in order, supports dry-run, and fails closed without DB env vars', async () => {
     const { discoverMigrations, runMigrations } = await import('../scripts/run-migrations.js');
     const migrations = discoverMigrations();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      ['001', '002', '003', '004', '005', '006', '007', '008', '009']
+      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010']
     );
 
     const dry = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(dry.dryRun, true);
-    assert.equal(dry.total, 9);
+    assert.equal(dry.total, 10);
     assert.deepEqual(dry.applied, []);
 
     await assert.rejects(
@@ -252,7 +252,7 @@ describe('PostgreSQL migration runner (001..009)', () => {
     );
   });
 
-  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..009', async () => {
+  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..010', async () => {
     const { runMigrations } = await import('../scripts/run-migrations.js');
     const adapter = new PostgresNodeAdapter({
       connectionString: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid',
@@ -309,6 +309,7 @@ describe('PostgreSQL migration runner (001..009)', () => {
         if (sql.includes("'007'")) appliedVersions.add('007');
         if (sql.includes("'008'")) appliedVersions.add('008');
         if (sql.includes("'009'")) appliedVersions.add('009');
+        if (sql.includes("'010'")) appliedVersions.add('010');
         return { rows: [], rowCount: 0 };
       },
       release: () => {},
@@ -330,15 +331,15 @@ describe('PostgreSQL migration runner (001..009)', () => {
       });
       assert.equal(res.dryRun, false);
       assert.equal(res.skipped.length, 2);
-      assert.equal(res.applied.length, 7);
-      assert.equal(sqlExecutedCount, 7);
+      assert.equal(res.applied.length, 8);
+      assert.equal(sqlExecutedCount, 8);
       assert.deepEqual(
         res.skipped.map((f) => f.slice(0, 3)),
         ['001', '002']
       );
       assert.deepEqual(
         res.applied.map((f) => f.slice(0, 3)),
-        ['003', '004', '005', '006', '007', '008', '009']
+        ['003', '004', '005', '006', '007', '008', '009', '010']
       );
     } finally {
       pool.connect = origConnect;

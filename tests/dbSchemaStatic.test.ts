@@ -468,5 +468,37 @@ test('Phase 5 migration 008 defines domain_events outbox without assuming 007', 
   assert.match(mig008, /'008',\s*'008_durable_event_outbox\.sql'/i);
 });
 
+test('Phase 2 Batch 3 migration 010 defines api_idempotency_keys, least-privilege grants, and verify-pg16 wiring', () => {
+  const mig010 = readRepoFile('db/migrations/010_api_idempotency_keys.sql');
+  assertBalancedSqlTokens(mig010, '010_api_idempotency_keys.sql');
+
+  const lockIdx = mig010.search(/SELECT\s+pg_advisory_xact_lock\(hashtextextended\('veriq_schema_migrations',\s*0\)\);/i);
+  const versionCheckIdx = mig010.search(/IF EXISTS\s*\(\s*SELECT 1 FROM public\.schema_migrations WHERE version = '010'\s*\)/i);
+  assert.ok(lockIdx > 0, '010 must acquire advisory lock');
+  assert.ok(lockIdx < versionCheckIdx, 'advisory lock must precede version 010 check');
+  assert.doesNotMatch(mig010, /SECURITY\s+DEFINER/i);
+
+  assert.match(mig010, /CREATE TABLE IF NOT EXISTS public\.api_idempotency_keys/i);
+  assert.match(mig010, /owner_session_id\s+UUID\s+NOT NULL\s+REFERENCES\s+public\.client_sessions\(id\)\s+ON DELETE CASCADE/i);
+  assert.match(mig010, /idx_api_idempotency_keys_scope_unique/i);
+  assert.match(mig010, /idx_api_idempotency_keys_expires_at/i);
+  assert.match(mig010, /idx_api_idempotency_keys_status_updated/i);
+  assert.match(mig010, /trg_api_idempotency_keys_updated_at/i);
+  assert.match(mig010, /ROLLBACK DOCUMENTATION:/i);
+  assert.match(mig010, /REVOKE ALL ON TABLE public\.api_idempotency_keys FROM PUBLIC;/i);
+  assert.match(mig010, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.api_idempotency_keys TO veriq_api_history/i);
+  assert.match(mig010, /'010',\s*'010_api_idempotency_keys\.sql'/i);
+
+  const historyGrants = readRepoFile('db/roles/005_history_role_grants.sql');
+  assert.match(historyGrants, /to_regclass\('public\.api_idempotency_keys'\)\s+IS NOT NULL/i);
+  assert.match(historyGrants, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.api_idempotency_keys TO veriq_api_history/i);
+
+  const verifyScript = readRepoFile('scripts/verify-pg16.sh');
+  assert.match(verifyScript, /010_api_idempotency_keys\.sql/);
+  assert.match(verifyScript, /001,002,003,004,005,006,007,008,009,010/);
+  assert.match(verifyScript, /TABLE public api_idempotency_keys/);
+});
+
+
 
 

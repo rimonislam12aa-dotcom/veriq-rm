@@ -64,10 +64,12 @@ import {
   type EvidenceIntelligenceService,
 } from './server/services/evidence/index.js';
 import {
+  createApiIdempotencyStore,
   createApiOrchestrator,
   createOrchestratedApiRouter,
   requestContextMiddleware,
   centralApiErrorHandler,
+  type ApiIdempotencyStore,
   type ApiOrchestrator,
 } from './server/services/api/index.js';
 import {
@@ -130,6 +132,7 @@ export interface CreateVeriqAppOptions {
   eventService?: EventService;
   evidenceEngine?: EvidenceIntelligenceService;
   unifiedWorkflow?: UnifiedVerificationWorkflow;
+  idempotencyStore?: ApiIdempotencyStore;
   apiOrchestrator?: ApiOrchestrator;
   autoStartJobWorker?: boolean;
   skipFrontendMiddleware?: boolean;
@@ -180,6 +183,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   eventService: EventService;
   evidenceEngine: EvidenceIntelligenceService;
   unifiedWorkflow: UnifiedVerificationWorkflow;
+  idempotencyStore: ApiIdempotencyStore;
   apiOrchestrator: ApiOrchestrator;
 }> {
   const getEnv = options?.getEnv ?? (() => process.env);
@@ -309,6 +313,18 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       runInvestigate: runInvestigateFn,
     });
 
+  const idempotencyStore =
+    options?.idempotencyStore ??
+    createApiIdempotencyStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      postgresAdapter: options?.postgresAdapter,
+      getEnv,
+    });
+
   const apiOrchestrator =
     options?.apiOrchestrator ??
     createApiOrchestrator({
@@ -320,6 +336,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       auditService,
       evidenceEngine,
       unifiedWorkflow,
+      idempotencyStore,
       runSearch: runSearchFn,
       runInvestigate: runInvestigateFn,
       getEnv,
@@ -880,6 +897,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     eventService,
     evidenceEngine,
     unifiedWorkflow,
+    idempotencyStore,
     apiOrchestrator,
   };
 }

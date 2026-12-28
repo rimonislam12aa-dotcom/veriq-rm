@@ -155,6 +155,22 @@ function parseJsonObject(val: unknown): Record<string, unknown> | null {
   return null;
 }
 
+function isSqliteUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code ?? '').toUpperCase();
+  const message = String((err as { message?: unknown }).message ?? '');
+  return (
+    code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+    (code === 'SQLITE_CONSTRAINT' && /UNIQUE/i.test(message))
+  );
+}
+
+function isPostgresUniqueViolationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return String((err as { code?: unknown }).code ?? '') === '23505';
+}
+
 function mapJobRow(row: Record<string, unknown>): BackgroundJobRecord {
   return {
     id: String(row.id),
@@ -317,6 +333,13 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
           | undefined;
         if (byKey) {
           this.db.exec('COMMIT;');
+          if (String(byKey.request_hash) !== requestHash) {
+            throw new JobLifecycleError(
+              'IDEMPOTENCY_KEY_CONFLICT',
+              'Idempotency key was already used with a different job payload.',
+              409
+            );
+          }
           return { job: mapJobRow(byKey), deduplicated: true };
         }
       }
@@ -386,6 +409,46 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         this.db.exec('ROLLBACK;');
       } catch {
         // Ignore rollback failure
+      }
+      if (isSqliteUniqueConstraintError(err)) {
+        if (idempotencyKey) {
+          const byKeyAfterRace = this.db
+            .prepare(
+              `
+              SELECT * FROM background_jobs
+              WHERE owner_session_id = ? AND job_type = ? AND idempotency_key = ?
+              LIMIT 1;
+              `
+            )
+            .get(input.ownerSessionId, input.jobType, idempotencyKey) as
+            | Record<string, unknown>
+            | undefined;
+          if (byKeyAfterRace) {
+            if (String(byKeyAfterRace.request_hash) !== requestHash) {
+              throw new JobLifecycleError(
+                'IDEMPOTENCY_KEY_CONFLICT',
+                'Idempotency key was already used with a different job payload.',
+                409
+              );
+            }
+            return { job: mapJobRow(byKeyAfterRace), deduplicated: true };
+          }
+        }
+        const activeDupAfterRace = this.db
+          .prepare(
+            `
+            SELECT * FROM background_jobs
+            WHERE owner_session_id = ? AND job_type = ? AND request_hash = ?
+              AND status IN ('queued', 'running')
+            LIMIT 1;
+            `
+          )
+          .get(input.ownerSessionId, input.jobType, requestHash) as
+          | Record<string, unknown>
+          | undefined;
+        if (activeDupAfterRace) {
+          return { job: mapJobRow(activeDupAfterRace), deduplicated: true };
+        }
       }
       throw err;
     }
@@ -987,63 +1050,110 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
     const jobId = generateUuidV7();
     const payloadJson = JSON.stringify(input.payload);
 
-    return adapter.transaction(async (client) => {
-      if (idempotencyKey) {
-        const byKey = await client.query(
+    try {
+      return await adapter.transaction(async (client) => {
+        if (idempotencyKey) {
+          const byKey = await client.query(
+            `
+            SELECT * FROM public.background_jobs
+            WHERE owner_session_id = $1 AND job_type = $2 AND idempotency_key = $3
+            LIMIT 1;
+            `,
+            [input.ownerSessionId, input.jobType, idempotencyKey]
+          );
+          if (byKey.rows[0]) {
+            if (String(byKey.rows[0].request_hash) !== requestHash) {
+              throw new JobLifecycleError(
+                'IDEMPOTENCY_KEY_CONFLICT',
+                'Idempotency key was already used with a different job payload.',
+                409
+              );
+            }
+            return { job: mapJobRow(byKey.rows[0]), deduplicated: true };
+          }
+        }
+
+        const activeDup = await client.query(
           `
           SELECT * FROM public.background_jobs
-          WHERE owner_session_id = $1 AND job_type = $2 AND idempotency_key = $3
+          WHERE owner_session_id = $1 AND job_type = $2 AND request_hash = $3
+            AND status IN ('queued', 'running')
           LIMIT 1;
           `,
-          [input.ownerSessionId, input.jobType, idempotencyKey]
+          [input.ownerSessionId, input.jobType, requestHash]
         );
-        if (byKey.rows[0]) {
-          return { job: mapJobRow(byKey.rows[0]), deduplicated: true };
+        if (activeDup.rows[0]) {
+          return { job: mapJobRow(activeDup.rows[0]), deduplicated: true };
+        }
+
+        const inserted = await client.query(
+          `
+          INSERT INTO public.background_jobs (
+            id, job_type, status, owner_session_id, identity_id, identity_kind,
+            idempotency_key, request_hash, payload_json, attempt_count, max_attempts,
+            next_run_at, expires_at, created_at, updated_at
+          ) VALUES (
+            $1, $2, 'queued', $3, $4, $5,
+            $6, $7, $8::jsonb, 0, $9,
+            $10::timestamptz, $11::timestamptz, $10::timestamptz, $10::timestamptz
+          )
+          RETURNING *;
+          `,
+          [
+            jobId,
+            input.jobType,
+            input.ownerSessionId,
+            input.identityId,
+            input.identityKind,
+            idempotencyKey,
+            requestHash,
+            payloadJson,
+            maxAttempts,
+            nowIso,
+            expiresIso,
+          ]
+        );
+        return { job: mapJobRow(inserted.rows[0]), deduplicated: false };
+      });
+    } catch (err) {
+      if (isPostgresUniqueViolationError(err)) {
+        // Concurrent writer committed between our SELECT and INSERT: resolve outside rolled-back tx
+        if (idempotencyKey) {
+          const byKeyAfterRace = await adapter.query(
+            `
+            SELECT * FROM public.background_jobs
+            WHERE owner_session_id = $1 AND job_type = $2 AND idempotency_key = $3
+            LIMIT 1;
+            `,
+            [input.ownerSessionId, input.jobType, idempotencyKey]
+          );
+          if (byKeyAfterRace.rows[0]) {
+            if (String(byKeyAfterRace.rows[0].request_hash) !== requestHash) {
+              throw new JobLifecycleError(
+                'IDEMPOTENCY_KEY_CONFLICT',
+                'Idempotency key was already used with a different job payload.',
+                409
+              );
+            }
+            return { job: mapJobRow(byKeyAfterRace.rows[0]), deduplicated: true };
+          }
+        }
+
+        const activeDupAfterRace = await adapter.query(
+          `
+          SELECT * FROM public.background_jobs
+          WHERE owner_session_id = $1 AND job_type = $2 AND request_hash = $3
+            AND status IN ('queued', 'running')
+          LIMIT 1;
+          `,
+          [input.ownerSessionId, input.jobType, requestHash]
+        );
+        if (activeDupAfterRace.rows[0]) {
+          return { job: mapJobRow(activeDupAfterRace.rows[0]), deduplicated: true };
         }
       }
-
-      const activeDup = await client.query(
-        `
-        SELECT * FROM public.background_jobs
-        WHERE owner_session_id = $1 AND job_type = $2 AND request_hash = $3
-          AND status IN ('queued', 'running')
-        LIMIT 1;
-        `,
-        [input.ownerSessionId, input.jobType, requestHash]
-      );
-      if (activeDup.rows[0]) {
-        return { job: mapJobRow(activeDup.rows[0]), deduplicated: true };
-      }
-
-      const inserted = await client.query(
-        `
-        INSERT INTO public.background_jobs (
-          id, job_type, status, owner_session_id, identity_id, identity_kind,
-          idempotency_key, request_hash, payload_json, attempt_count, max_attempts,
-          next_run_at, expires_at, created_at, updated_at
-        ) VALUES (
-          $1, $2, 'queued', $3, $4, $5,
-          $6, $7, $8::jsonb, 0, $9,
-          $10::timestamptz, $11::timestamptz, $10::timestamptz, $10::timestamptz
-        )
-        RETURNING *;
-        `,
-        [
-          jobId,
-          input.jobType,
-          input.ownerSessionId,
-          input.identityId,
-          input.identityKind,
-          idempotencyKey,
-          requestHash,
-          payloadJson,
-          maxAttempts,
-          nowIso,
-          expiresIso,
-        ]
-      );
-      return { job: mapJobRow(inserted.rows[0]), deduplicated: false };
-    });
+      throw err;
+    }
   }
 
   public async getJobById(jobId: string): Promise<BackgroundJobRecord | null> {

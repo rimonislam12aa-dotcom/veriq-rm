@@ -226,8 +226,8 @@ echo "PASS: Disposable credentials & SCRAM-SHA-256 verifiers generated safely"
 
 echo "=== 3. Migration Discovery, Fresh Execution, Schema & Idempotency ==="
 mapfile -t MIGRATION_FILES < <(find db/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort)
-if [ "${#MIGRATION_FILES[@]}" -lt 9 ]; then
-  echo "FAIL: Expected at least 9 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
+if [ "${#MIGRATION_FILES[@]}" -lt 10 ]; then
+  echo "FAIL: Expected at least 10 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
   exit 1
 fi
 EXPECTED_MIGRATIONS=(
@@ -240,6 +240,7 @@ EXPECTED_MIGRATIONS=(
   "db/migrations/007_background_jobs.sql"
   "db/migrations/008_durable_event_outbox.sql"
   "db/migrations/009_conversational_chat_threads.sql"
+  "db/migrations/010_api_idempotency_keys.sql"
 )
 for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   if [ ! -f "$expected_mig" ]; then
@@ -256,7 +257,7 @@ for mig in "${MIGRATION_FILES[@]}"; do
   pg_super -d veriq_verify_fresh -f "$mig"
 done
 
-EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009"
+EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010"
 MIG_VERSIONS="$(pg_super -d veriq_verify_fresh -tAc "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations;")"
 if [ "$MIG_VERSIONS" != "$EXPECTED_MIG_VERSIONS" ]; then
   echo "FAIL: Expected schema_migrations versions '${EXPECTED_MIG_VERSIONS}', got '${MIG_VERSIONS}'" >&2
@@ -294,6 +295,17 @@ CHAT_TBL_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
 ")"
 if [ "$CHAT_TBL_COUNT" != "2" ]; then
   echo "FAIL: Expected 2 conversational chat tables (chat_threads, chat_messages), got '${CHAT_TBL_COUNT}'" >&2
+  exit 1
+fi
+
+IDEMP_TBL_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
+  SELECT count(*)
+  FROM pg_tables
+  WHERE schemaname = 'public'
+    AND tablename = 'api_idempotency_keys';
+")"
+if [ "$IDEMP_TBL_COUNT" != "1" ]; then
+  echo "FAIL: Expected api_idempotency_keys table from migration 010, got '${IDEMP_TBL_COUNT}'" >&2
   exit 1
 fi
 
@@ -371,7 +383,7 @@ WORKER_TRIG_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
 for mig in "${MIGRATION_FILES[@]}"; do
   base_mig="$(basename "$mig")"
   pg_super -d veriq_verify_fresh -f "$mig" >"$WORK_DIR/rerun_${base_mig}.out" 2>&1
-  if printf '%s' "$base_mig" | grep -qE '^00[34569]_'; then
+  if printf '%s' "$base_mig" | grep -qE '^(00[34569]|010)_'; then
     grep -q "skipping duplicate execution" "$WORK_DIR/rerun_${base_mig}.out"
   fi
 done
@@ -827,7 +839,7 @@ SRC_DOCS="$(pg_super -d veriq_verify_fresh -tAc "SELECT count(*) FROM public.doc
 DUMP_FILE="$WORK_DIR/veriq_fresh.dump"
 pg_dump -Fc -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d veriq_verify_fresh -f "$DUMP_FILE"
 pg_restore --list "$DUMP_FILE" >"$WORK_DIR/dump_toc.txt"
-for required in "TABLE public documents" "TABLE public crawl_jobs" "TABLE public crawler_workers" "TABLE public audit_logs" "TABLE public schema_migrations" "TABLE public client_sessions" "TABLE public investigation_history" "TABLE public background_jobs" "TABLE public domain_events" "TABLE public chat_threads" "TABLE public chat_messages" "idx_documents_search_en" "veriq_set_updated_at"; do
+for required in "TABLE public documents" "TABLE public crawl_jobs" "TABLE public crawler_workers" "TABLE public audit_logs" "TABLE public schema_migrations" "TABLE public client_sessions" "TABLE public investigation_history" "TABLE public background_jobs" "TABLE public domain_events" "TABLE public chat_threads" "TABLE public chat_messages" "TABLE public api_idempotency_keys" "idx_documents_search_en" "veriq_set_updated_at"; do
   if ! grep -q "$required" "$WORK_DIR/dump_toc.txt"; then
     echo "FAIL: Backup TOC missing $required" >&2
     exit 1

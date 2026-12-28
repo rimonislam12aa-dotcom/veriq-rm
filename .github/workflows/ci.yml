@@ -45,7 +45,7 @@ jobs:
       - name: Run connection-free static migration dry-run check
         run: node --import tsx scripts/run-migrations.ts --dry-run
 
-      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (28 files)
+      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (29 files)
         run: |
           npx tsx --test \
             tests/searchQuality.test.ts \
@@ -75,7 +75,8 @@ jobs:
             tests/evidenceVerificationCore.test.ts \
             tests/evidenceAuditIntegration.test.ts \
             tests/evidenceApiContract.test.ts \
-            tests/evidenceApiEndpoints.test.ts
+            tests/evidenceApiEndpoints.test.ts \
+            tests/evidenceIdempotency.test.ts
 
       - name: Run offline Python crawler, worker, metadata, robots & adapter tests (5 files)
         run: |
