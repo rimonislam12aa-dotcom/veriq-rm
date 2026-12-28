@@ -1,5 +1,10 @@
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
+import { redactSensitiveText } from '../../redaction.js';
+import type {
+  EvidenceVerificationErrorIssue,
+  NormalizedEvidenceVerificationRequest,
+} from './apiContracts.js';
 import {
   PayloadTooLargeError,
   UnsupportedMediaTypeError,
@@ -268,3 +273,198 @@ export const InvestigationIdParamSchema = z.object({
     .trim()
     .regex(/^[A-Za-z0-9._:-]{1,128}$/, 'Invalid investigationId parameter'),
 });
+
+// ── Phase 2 Dedicated Evidence Verification API Contract & Validation ─────────
+
+export const EVIDENCE_API_CLAIM_MAX_LENGTH = 2000;
+export const EVIDENCE_API_MAX_RESULTS_PER_PROVIDER_LIMIT = 10;
+export const EVIDENCE_API_MAX_TOTAL_CANDIDATES_LIMIT = 40;
+export const EVIDENCE_API_DEFAULT_EXECUTION_MODE = 'sync' as const;
+export const EVIDENCE_API_DEFAULT_INCLUDE_CORPUS = false;
+export const EVIDENCE_API_DEFAULT_VERIFY_DOIS = true;
+export const EVIDENCE_API_DEFAULT_ENABLE_SEMANTIC_REASONING = false;
+export const EVIDENCE_API_DEFAULT_MAX_RESULTS_PER_PROVIDER = 5;
+export const EVIDENCE_API_DEFAULT_MAX_TOTAL_CANDIDATES = 24;
+export const EVIDENCE_API_DEFAULT_PERSIST_HISTORY = true;
+
+export const EvidenceExecutionModeEnum = z.enum(['sync', 'async', 'auto']);
+
+const EVIDENCE_API_ALLOWED_FIELDS = new Set([
+  'claim',
+  'language',
+  'uiLanguage',
+  'executionMode',
+  'providers',
+  'includeCorpus',
+  'verifyDois',
+  'enableSemanticReasoning',
+  'maxResultsPerProvider',
+  'maxTotalCandidates',
+  'persistHistory',
+]);
+
+export const EvidenceProviderAllowlistSchema = z
+  .array(EvidenceProviderIdEnum)
+  .min(1, 'At least one provider is required when providers is specified.')
+  .max(9, 'At most 9 providers may be specified.')
+  .superRefine((providers, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < providers.length; i += 1) {
+      const provider = providers[i];
+      if (seen.has(provider)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [i],
+          message: 'Duplicate provider values are not allowed.',
+        });
+      } else {
+        seen.add(provider);
+      }
+    }
+  });
+
+/**
+ * Strict, non-coercing request schema for the Dedicated Evidence Verification API.
+ * Preserves Bengali and English claim text verbatim (no destructive normalization).
+ * Does not include callbackUrl or external API-key fields.
+ */
+export const EvidenceVerificationRequestSchema = z
+  .object({
+    claim: z
+      .string({ error: 'Claim must be a string.' })
+      .max(EVIDENCE_API_CLAIM_MAX_LENGTH, `Claim exceeds ${EVIDENCE_API_CLAIM_MAX_LENGTH} characters.`)
+      .refine((value) => value.trim().length >= 1, {
+        message: 'Claim cannot be empty.',
+      }),
+    language: LanguageEnum.optional(),
+    uiLanguage: LanguageEnum.optional(),
+    executionMode: EvidenceExecutionModeEnum.default(EVIDENCE_API_DEFAULT_EXECUTION_MODE),
+    providers: EvidenceProviderAllowlistSchema.optional(),
+    includeCorpus: z
+      .boolean({ error: 'includeCorpus must be a boolean.' })
+      .default(EVIDENCE_API_DEFAULT_INCLUDE_CORPUS),
+    verifyDois: z
+      .boolean({ error: 'verifyDois must be a boolean.' })
+      .default(EVIDENCE_API_DEFAULT_VERIFY_DOIS),
+    enableSemanticReasoning: z
+      .boolean({ error: 'enableSemanticReasoning must be a boolean.' })
+      .default(EVIDENCE_API_DEFAULT_ENABLE_SEMANTIC_REASONING),
+    maxResultsPerProvider: z
+      .number({ error: 'maxResultsPerProvider must be an integer.' })
+      .int('maxResultsPerProvider must be an integer.')
+      .min(1, 'maxResultsPerProvider must be at least 1.')
+      .max(
+        EVIDENCE_API_MAX_RESULTS_PER_PROVIDER_LIMIT,
+        `maxResultsPerProvider cannot exceed ${EVIDENCE_API_MAX_RESULTS_PER_PROVIDER_LIMIT}.`
+      )
+      .default(EVIDENCE_API_DEFAULT_MAX_RESULTS_PER_PROVIDER),
+    maxTotalCandidates: z
+      .number({ error: 'maxTotalCandidates must be an integer.' })
+      .int('maxTotalCandidates must be an integer.')
+      .min(1, 'maxTotalCandidates must be at least 1.')
+      .max(
+        EVIDENCE_API_MAX_TOTAL_CANDIDATES_LIMIT,
+        `maxTotalCandidates cannot exceed ${EVIDENCE_API_MAX_TOTAL_CANDIDATES_LIMIT}.`
+      )
+      .default(EVIDENCE_API_DEFAULT_MAX_TOTAL_CANDIDATES),
+    persistHistory: z
+      .boolean({ error: 'persistHistory must be a boolean.' })
+      .default(EVIDENCE_API_DEFAULT_PERSIST_HISTORY),
+  })
+  .strict();
+
+export type ValidatedEvidenceVerificationRequest = z.infer<
+  typeof EvidenceVerificationRequestSchema
+>;
+
+function formatSafeIssueField(path: ReadonlyArray<PropertyKey>): string {
+  if (path.length === 0) return 'root';
+  const safeSegments: string[] = [];
+  for (let i = 0; i < path.length; i += 1) {
+    const seg = path[i];
+    if (i === 0 && typeof seg === 'string' && EVIDENCE_API_ALLOWED_FIELDS.has(seg)) {
+      safeSegments.push(seg);
+      continue;
+    }
+    if (i > 0 && typeof seg === 'number' && Number.isInteger(seg) && seg >= 0 && seg <= 100) {
+      safeSegments.push(String(seg));
+      continue;
+    }
+    return 'root';
+  }
+  return safeSegments.join('.') || 'root';
+}
+
+/**
+ * Formats Zod validation issues without echoing raw user input, unknown property names,
+ * credentials, tokens, DSNs, or raw claim text.
+ */
+export function formatSafeEvidenceValidationIssues(
+  error: z.ZodError
+): EvidenceVerificationErrorIssue[] {
+  return error.issues.slice(0, 20).map((issue) => {
+    if (issue.code === 'unrecognized_keys') {
+      return {
+        field: 'root',
+        message: 'Request contains unsupported fields.',
+        code: 'unrecognized_keys',
+      };
+    }
+
+    const field = formatSafeIssueField(issue.path);
+    let safeMessage: string;
+    if (issue.code === 'invalid_value') {
+      if (field === 'language' || field === 'uiLanguage') {
+        safeMessage = `${field} must be "bn" or "en".`;
+      } else if (field === 'executionMode') {
+        safeMessage = 'executionMode must be "sync", "async", or "auto".';
+      } else if (field === 'providers' || field.startsWith('providers.')) {
+        safeMessage = 'Unsupported provider identifier.';
+      } else {
+        safeMessage = 'Invalid field value.';
+      }
+    } else if (issue.code === 'invalid_type') {
+      safeMessage = field === 'root' ? 'Request body must be a JSON object.' : `Invalid type for ${field}.`;
+    } else {
+      safeMessage = redactSensitiveText(issue.message, { maxLength: 140 }) || 'Invalid field value.';
+    }
+
+    return {
+      field,
+      message: safeMessage,
+      code: issue.code,
+    };
+  });
+}
+
+export type ParseEvidenceVerificationRequestResult =
+  | { success: true; data: NormalizedEvidenceVerificationRequest }
+  | {
+      success: false;
+      error: {
+        code: 'VALIDATION_FAILED';
+        message: string;
+        details: EvidenceVerificationErrorIssue[];
+      };
+    };
+
+/**
+ * Strictly validates an untrusted Dedicated Evidence Verification API request payload
+ * without unsafe coercion or sensitive data echoing.
+ */
+export function parseEvidenceVerificationRequest(
+  rawInput: unknown
+): ParseEvidenceVerificationRequestResult {
+  const parsed = EvidenceVerificationRequestSchema.safeParse(rawInput);
+  if (parsed.success) {
+    return { success: true, data: parsed.data };
+  }
+  return {
+    success: false,
+    error: {
+      code: 'VALIDATION_FAILED',
+      message: 'Evidence verification request validation failed.',
+      details: formatSafeEvidenceValidationIssues(parsed.error),
+    },
+  };
+}
