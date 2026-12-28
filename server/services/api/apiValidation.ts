@@ -5,6 +5,7 @@ import type {
   EvidenceVerificationErrorIssue,
   NormalizedEvidenceVerificationRequest,
 } from './apiContracts.js';
+import { isValidEntryIdentifier, isValidUuid } from '../idGenerator.js';
 import {
   PayloadTooLargeError,
   UnsupportedMediaTypeError,
@@ -468,3 +469,40 @@ export function parseEvidenceVerificationRequest(
     },
   };
 }
+
+const UUID_SHAPED_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Checks whether an identifier is a valid canonical non-sentinel UUID or legacy
+ * VERIQ investigation entry ID (1-128 chars, `[A-Za-z0-9._:-]`).
+ */
+export function isValidEvidenceId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (UUID_SHAPED_RE.test(trimmed)) {
+    return isValidUuid(trimmed);
+  }
+  return isValidEntryIdentifier(trimmed);
+}
+
+/**
+ * Strict path parameter schema for `GET /api/v1/evidence/verify/:id`.
+ * Uses a static error message so malformed values are never echoed back.
+ */
+export const EvidenceIdParamSchema = z
+  .object({
+    id: z
+      .string({ error: 'Invalid evidence ID format.' })
+      .trim()
+      .min(1, 'Invalid evidence ID format.')
+      .max(128, 'Invalid evidence ID format.')
+      .refine((value) => isValidEvidenceId(value), {
+        message: 'Invalid evidence ID format.',
+      }),
+  })
+  .strict();
+
+export type ValidatedEvidenceIdParam = z.infer<typeof EvidenceIdParamSchema>;
+

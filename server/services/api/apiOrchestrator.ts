@@ -40,10 +40,26 @@ import {
   createUnifiedVerificationWorkflow,
   type UnifiedVerificationWorkflow,
 } from '../unifiedWorkflow.js';
+import { HistoryValidationError } from '../../historyStore.js';
+import { DatabaseNotConfiguredError } from '../../phase2Db.js';
+import { IdentityResolutionError } from '../identityService.js';
 import {
+  EVIDENCE_API_SCHEMA_VERSION,
+  EVIDENCE_VERIFICATION_ENGINE_VERSION,
+  type EvidenceHealthDependencyStatus,
+  type EvidenceHealthResponse,
+  type EvidenceVerificationRecord,
+} from './apiContracts.js';
+import {
+  ApiError,
+  AuthenticationError,
   BadRequestError,
+  ForbiddenError,
+  InternalServerError,
   NotFoundError,
   RateLimitError,
+  ServiceUnavailableError,
+  ValidationError,
   classifyError,
 } from './apiError.js';
 import {
@@ -57,6 +73,7 @@ import {
   buildUuidParamSchema,
   DomainResolveInputSchema,
   EvidenceExtractClaimRequestSchema,
+  EvidenceIdParamSchema,
   EvidenceVerifyRequestSchema,
   InvestigationIdParamSchema,
   InvestigationRequestSchema,
@@ -75,6 +92,8 @@ import {
   type ValidatedUnifiedWorkflowRequest,
 } from './apiValidation.js';
 import {
+  API_DURATION_HEADER,
+  API_VERSION_HEADER,
   buildSafeCorrelationId,
   getRequestContext,
   requestContextMiddleware,
@@ -717,6 +736,270 @@ export class ApiOrchestrator {
   }
 
   /**
+   * Retrieves a persisted, caller-owned evidence verification record in read-only mode.
+   * Enforces verified session authentication, ownership/tenant isolation, strict ID
+   * validation, allowlisted response shaping, and sanitized error responses.
+   */
+  public async getEvidenceVerification(
+    req: Request,
+    res: Response,
+    evidenceId: string
+  ): Promise<Response> {
+    this.incrementInFlight();
+    const ctx = getRequestContext(req);
+    try {
+      if (
+        !this.historyService ||
+        typeof this.historyService.getInvestigationEntryForRequest !== 'function'
+      ) {
+        throw new ServiceUnavailableError(
+          'Evidence verification store is currently unavailable.',
+          { code: 'EVIDENCE_STORE_UNAVAILABLE' }
+        );
+      }
+
+      const lookup = await this.historyService.getInvestigationEntryForRequest(
+        req,
+        res,
+        evidenceId
+      );
+
+      if (lookup.status === 'unauthenticated') {
+        throw new AuthenticationError(
+          'Authentication required to retrieve evidence verification records.',
+          { code: 'UNAUTHENTICATED' }
+        );
+      }
+
+      if (lookup.status === 'forbidden') {
+        throw new ForbiddenError(
+          'You do not have permission to access this evidence verification record.',
+          { code: 'EVIDENCE_ACCESS_DENIED' }
+        );
+      }
+
+      if (lookup.status === 'not_found' || !lookup.entry) {
+        throw new NotFoundError(
+          'Evidence verification record was not found.',
+          { code: 'EVIDENCE_NOT_FOUND' }
+        );
+      }
+
+      if (!lookup.entry.report) {
+        throw new InternalServerError(
+          'Evidence verification record could not be loaded.',
+          { code: 'EVIDENCE_RECORD_INVALID' }
+        );
+      }
+
+      const record: EvidenceVerificationRecord = {
+        id: lookup.entry.id,
+        query: lookup.entry.query,
+        language: lookup.entry.language,
+        createdAt: lookup.entry.createdAt,
+        ...(lookup.entry.assessment ? { assessment: lookup.entry.assessment } : {}),
+        sourceCount: lookup.entry.sourceCount,
+        report: lookup.entry.report,
+        engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+        isStatisticallyCalibratedProbability: false,
+      };
+
+      return sendSuccess(res, record, {
+        ctx,
+        meta: {
+          engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+          isStatisticallyCalibratedProbability: false,
+        },
+      });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        return sendError(res, err, { ctx });
+      }
+      if (err instanceof HistoryValidationError) {
+        return sendError(
+          res,
+          new ValidationError('Invalid evidence ID format.', {
+            code: 'INVALID_EVIDENCE_ID',
+          }),
+          { ctx }
+        );
+      }
+      if (err instanceof IdentityResolutionError) {
+        const mapped =
+          err.status === 403
+            ? new ForbiddenError(
+                'You do not have permission to access this evidence verification record.',
+                { code: 'EVIDENCE_ACCESS_DENIED' }
+              )
+            : new AuthenticationError(
+                'Authentication required to retrieve evidence verification records.',
+                { code: 'UNAUTHENTICATED' }
+              );
+        return sendError(res, mapped, { ctx });
+      }
+      if (err instanceof DatabaseNotConfiguredError) {
+        return sendError(
+          res,
+          new ServiceUnavailableError(
+            'Evidence verification store is not configured or currently unavailable.',
+            { code: 'EVIDENCE_STORE_UNAVAILABLE' }
+          ),
+          { ctx }
+        );
+      }
+      // Never leak raw database error details, DSNs, hostnames, or stack traces
+      return sendError(
+        res,
+        new InternalServerError(
+          'Evidence verification record could not be retrieved.',
+          { code: 'EVIDENCE_RETRIEVAL_FAILED' }
+        ),
+        { ctx }
+      );
+    } finally {
+      this.decrementInFlight();
+    }
+  }
+
+  /**
+   * Reports lightweight, non-secret operational health for the Dedicated Evidence Verification API.
+   * Performs zero database writes and never exposes DSNs, credentials, or internal hostnames.
+   */
+  public async getEvidenceHealth(
+    req: Request,
+    res: Response
+  ): Promise<Response> {
+    this.incrementInFlight();
+    const ctx = getRequestContext(req);
+    const correlationId = ctx?.correlationId ?? buildSafeCorrelationId(req, res);
+    const apiVersion = ctx?.apiVersion ?? (res.locals?.veriqApiVersion as string | undefined) ?? 'v1';
+    const timestamp = new Date().toISOString();
+
+    try {
+      const evidenceEngineStatus: EvidenceHealthDependencyStatus = {
+        status:
+          this.evidenceEngine && typeof this.evidenceEngine.verifyClaim === 'function'
+            ? 'ok'
+            : 'unavailable',
+        required: true,
+      };
+
+      const sessionLifecycleStatus: EvidenceHealthDependencyStatus = {
+        status:
+          this.sessionLifecycle &&
+          typeof this.sessionLifecycle.validateRequestSession === 'function'
+            ? 'ok'
+            : 'unavailable',
+        required: true,
+      };
+
+      let storeStatus: EvidenceHealthDependencyStatus['status'] = 'unavailable';
+      if (this.historyService && typeof this.historyService.isConfigured === 'function') {
+        let configured = false;
+        try {
+          configured = this.historyService.isConfigured();
+        } catch {
+          configured = false;
+        }
+        if (!configured) {
+          storeStatus = 'unconfigured';
+        } else if (typeof this.historyService.healthCheck === 'function') {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const healthy = await Promise.race<boolean>([
+              this.historyService.healthCheck(),
+              new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => resolve(false), 2500);
+              }),
+            ]);
+            storeStatus = healthy ? 'ok' : 'degraded';
+          } catch {
+            storeStatus = 'degraded';
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        } else {
+          storeStatus = 'ok';
+        }
+      }
+
+      const evidenceStoreStatus: EvidenceHealthDependencyStatus = {
+        status: storeStatus,
+        required: true,
+      };
+
+      const auditServiceStatus: EvidenceHealthDependencyStatus = {
+        status:
+          this.auditService && typeof this.auditService.recordAuditEvent === 'function'
+            ? 'ok'
+            : 'unavailable',
+        required: false,
+      };
+
+      const eventServiceStatus: EvidenceHealthDependencyStatus = {
+        status:
+          this.eventService && typeof this.eventService.emitSafe === 'function'
+            ? 'ok'
+            : 'unavailable',
+        required: false,
+      };
+
+      const criticalHealthy =
+        evidenceEngineStatus.status === 'ok' &&
+        evidenceStoreStatus.status === 'ok' &&
+        sessionLifecycleStatus.status === 'ok';
+
+      const health: EvidenceHealthResponse = {
+        status: criticalHealthy ? 'ok' : 'degraded',
+        apiVersion: EVIDENCE_API_SCHEMA_VERSION,
+        engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+        timestamp,
+        dependencies: {
+          evidenceEngine: evidenceEngineStatus,
+          evidenceStore: evidenceStoreStatus,
+          sessionLifecycle: sessionLifecycleStatus,
+          auditService: auditServiceStatus,
+          eventService: eventServiceStatus,
+        },
+      };
+
+      const durationMs = ctx ? ctx.getDurationMs() : 0;
+      if (criticalHealthy) {
+        return sendSuccess(res, health, {
+          req,
+          ctx,
+          statusCode: 200,
+          envelope: true,
+          meta: {
+            engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+            isStatisticallyCalibratedProbability: false,
+          },
+        });
+      }
+
+      if (!res.headersSent) {
+        res.setHeader('X-VERIQ-Correlation-Id', correlationId);
+        res.setHeader(API_VERSION_HEADER, apiVersion === 'v1' ? EVIDENCE_API_SCHEMA_VERSION : 'legacy');
+        res.setHeader(API_DURATION_HEADER, String(durationMs));
+      }
+      return res.status(503).json({
+        ok: false,
+        data: health,
+        meta: {
+          correlationId,
+          timestamp,
+          apiVersion: EVIDENCE_API_SCHEMA_VERSION,
+          durationMs,
+          engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+          isStatisticallyCalibratedProbability: false,
+        },
+      });
+    } finally {
+      this.decrementInFlight();
+    }
+  }
+
+  /**
    * Executes the Phase 4 Unified End-to-End Workflow:
    * Search / Evidence Collection -> Deduplication & Provenance -> Credibility &
    * Independence Clustering -> Semantic/Context/NLI Reasoning -> Verification
@@ -1005,6 +1288,23 @@ export function createOrchestratedApiRouter(
         req,
         res,
         req.body as ValidatedEvidenceVerifyRequest
+      );
+    }
+  );
+  router.get(
+    '/evidence/health',
+    async (req: Request, res: Response) => {
+      await orchestrator.getEvidenceHealth(req, res);
+    }
+  );
+  router.get(
+    '/evidence/verify/:id',
+    validateRequest({ params: EvidenceIdParamSchema }),
+    async (req: Request, res: Response) => {
+      await orchestrator.getEvidenceVerification(
+        req,
+        res,
+        String(req.params.id ?? '')
       );
     }
   );

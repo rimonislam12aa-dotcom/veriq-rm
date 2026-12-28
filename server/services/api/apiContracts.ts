@@ -1,4 +1,4 @@
-import type { Language } from '../../../src/types/veriq.js';
+import type { InvestigationReport, Language } from '../../../src/types/veriq.js';
 import {
   EVIDENCE_VERIFICATION_ENGINE_VERSION,
   type VerificationCoreInput,
@@ -144,3 +144,62 @@ export function toVerificationCoreInput(
     },
   };
 }
+
+/**
+ * Sanitized persisted verification record returned by `GET /api/v1/evidence/verify/:id`.
+ * Reuses VERIQ's existing `investigation_history` storage model without exposing internal
+ * database identifiers, session tokens, or ownership keys.
+ */
+export interface EvidenceVerificationRecord {
+  id: string;
+  query: string;
+  language: Language;
+  createdAt: string;
+  assessment?: InvestigationReport['assessment'];
+  sourceCount: number;
+  report: InvestigationReport;
+  engineVersion: EvidenceVerificationEngineVersion;
+  isStatisticallyCalibratedProbability: false;
+}
+
+/**
+ * Standardized envelope response for `GET /api/v1/evidence/verify/:id`.
+ */
+export interface EvidenceVerificationRetrievalResponse {
+  ok: true;
+  data: EvidenceVerificationRecord;
+  meta: {
+    correlationId: string;
+    timestamp: string;
+    apiVersion: typeof EVIDENCE_API_SCHEMA_VERSION;
+    durationMs: number;
+    engineVersion: EvidenceVerificationEngineVersion;
+    isStatisticallyCalibratedProbability: false;
+  };
+}
+
+export type EvidenceHealthStatus = 'ok' | 'degraded';
+
+export interface EvidenceHealthDependencyStatus {
+  status: 'ok' | 'degraded' | 'unconfigured' | 'unavailable';
+  required: boolean;
+}
+
+/**
+ * Non-secret, predictable health payload returned by `GET /api/v1/evidence/health`.
+ * Never exposes DSNs, credentials, hostnames, secrets, or stack traces.
+ */
+export interface EvidenceHealthResponse {
+  status: EvidenceHealthStatus;
+  apiVersion: typeof EVIDENCE_API_SCHEMA_VERSION;
+  engineVersion: EvidenceVerificationEngineVersion;
+  timestamp: string;
+  dependencies: {
+    evidenceEngine: EvidenceHealthDependencyStatus;
+    evidenceStore: EvidenceHealthDependencyStatus;
+    sessionLifecycle: EvidenceHealthDependencyStatus;
+    auditService: EvidenceHealthDependencyStatus;
+    eventService: EvidenceHealthDependencyStatus;
+  };
+}
+
