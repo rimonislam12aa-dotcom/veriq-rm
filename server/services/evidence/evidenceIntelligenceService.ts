@@ -1,8 +1,21 @@
 import type { Request, Response } from 'express';
 import type { Language } from '../../../src/types/veriq.js';
+import { sanitizeAuditActor } from '../../phase2Db.js';
+import { redactSensitiveText } from '../../redaction.js';
 import type { RawRetrievedCandidate } from '../../searchQuality.js';
-import type { AuditService } from '../auditService.js';
-import { hashForTelemetry, type EventActorContext } from '../eventRegistry.js';
+import {
+  sanitizeAuditDetail,
+  toAuditLogEventType,
+  type AuditService,
+  type AuditStatus,
+} from '../auditService.js';
+import {
+  hashForTelemetry,
+  sanitizeCorrelationId,
+  type EmitEventInput,
+  type EventActorContext,
+  type VeriqEventType,
+} from '../eventRegistry.js';
 import type { EventService } from '../eventService.js';
 import {
   applyHistoryResponseHeaders,
@@ -10,6 +23,7 @@ import {
   type HistoryPersistenceService,
 } from '../historyPersistence.js';
 import { generateUuidV7 } from '../idGenerator.js';
+import { isValidSessionTokenFormat } from '../sessionToken.js';
 import type { BackgroundJobService } from '../jobService.js';
 import type { CollectEvidenceOptions, EvidenceCollectorService } from './evidenceCollector.js';
 import {
@@ -67,11 +81,138 @@ export interface VerifyClaimOptions extends CollectEvidenceOptions {
   enableSemanticReasoning?: boolean;
 }
 
+type VerificationAuditEventType =
+  | 'investigation.requested'
+  | 'investigation.completed'
+  | 'investigation.failed';
+
+type VerificationFailureCategory =
+  | 'aborted'
+  | 'timeout'
+  | 'validation_error'
+  | 'provider_error'
+  | 'rate_limited'
+  | 'auth_error'
+  | 'network_error'
+  | 'internal_error';
+
+const MAX_AUDITED_IDEMPOTENCY_KEYS = 512;
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const HEX_64_DIGEST_RE = /^[0-9a-f]{64}$/i;
+const NETWORK_FAILURE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+]);
+
 function mapActorToCallerKind(actorKind?: EventActorContext['actorKind']): VerificationCallerKind {
   if (actorKind === 'anonymous_session' || actorKind === 'registered_user') {
     return 'web_session';
   }
   return 'system';
+}
+
+function sanitizeAuditRequestId(raw: string | undefined): string {
+  if (typeof raw !== 'string') return generateUuidV7();
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !SAFE_REQUEST_ID_RE.test(trimmed) ||
+    isValidSessionTokenFormat(trimmed) ||
+    HEX_64_DIGEST_RE.test(trimmed)
+  ) {
+    return generateUuidV7();
+  }
+  const redacted = redactSensitiveText(trimmed, { maxLength: 64 });
+  if (redacted !== trimmed) {
+    return generateUuidV7();
+  }
+  return trimmed;
+}
+
+function sanitizeAuditCallerId(raw: string | undefined, callerKind: VerificationCallerKind): string {
+  const fallback = callerKind === 'system' ? 'system' : 'anonymous';
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    isValidSessionTokenFormat(trimmed) ||
+    HEX_64_DIGEST_RE.test(trimmed)
+  ) {
+    return fallback;
+  }
+  const safe = sanitizeAuditActor(trimmed);
+  if (!safe || safe.startsWith('[REDACTED') || safe.includes('[INTERNAL_PATH]')) {
+    return fallback;
+  }
+  return safe;
+}
+
+function sanitizeAuditIdempotencyKey(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 128 ||
+    isValidSessionTokenFormat(trimmed) ||
+    HEX_64_DIGEST_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return /^[A-Za-z0-9._:-]+$/.test(trimmed) ? trimmed : null;
+}
+
+function classifyVerificationFailure(
+  err: unknown,
+  signalAborted = false
+): VerificationFailureCategory {
+  if (signalAborted) {
+    return 'aborted';
+  }
+  if (!err || typeof err !== 'object') {
+    return 'internal_error';
+  }
+  const record = err as { name?: unknown; code?: unknown; status?: unknown; statusCode?: unknown };
+  const name = typeof record.name === 'string' ? record.name : '';
+  const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+  const status =
+    typeof record.status === 'number'
+      ? record.status
+      : typeof record.statusCode === 'number'
+        ? record.statusCode
+        : null;
+
+  if (name === 'AbortError' || code === 'VERIFICATION_ABORTED' || code === 'ABORT_ERR') {
+    return 'aborted';
+  }
+  if (name === 'TimeoutError' || code === 'ETIMEDOUT' || status === 408 || status === 504) {
+    return 'timeout';
+  }
+  if (status === 429 || code.includes('RATE_LIMIT')) {
+    return 'rate_limited';
+  }
+  if (status === 401 || status === 403 || code.includes('UNAUTH') || code.includes('FORBIDDEN')) {
+    return 'auth_error';
+  }
+  if (
+    name === 'ValidationError' ||
+    name === 'EventValidationError' ||
+    status === 400 ||
+    status === 422 ||
+    code.includes('INVALID_') ||
+    code.includes('VALIDATION')
+  ) {
+    return 'validation_error';
+  }
+  if (NETWORK_FAILURE_CODES.has(code)) {
+    return 'network_error';
+  }
+  if (status === 502 || status === 503 || code.includes('PROVIDER') || code.includes('UPSTREAM')) {
+    return 'provider_error';
+  }
+  return 'internal_error';
 }
 
 /**
@@ -90,6 +231,7 @@ export class EvidenceIntelligenceService {
   private readonly auditService?: AuditService;
   private readonly historyService?: HistoryPersistenceService;
   private readonly jobService?: BackgroundJobService;
+  private readonly completedAuditIdempotencyKeys = new Set<string>();
 
   constructor(deps?: EvidenceIntelligenceServiceDependencies) {
     this.core =
@@ -141,14 +283,16 @@ export class EvidenceIntelligenceService {
 
   /**
    * End-to-end Evidence Intelligence Verification with fault-isolated event,
-   * and session history integration for HTTP callers.
+   * audit, and session history integration for HTTP callers.
    */
   public async verifyClaim(
     claimText: string,
     options?: VerifyClaimOptions
   ): Promise<EvidenceIntelligenceReport> {
     const startedMs = Date.now();
-    const correlationId = options?.correlationId ?? generateUuidV7();
+    const requestId = sanitizeAuditRequestId(options?.requestId);
+    const correlationId = sanitizeCorrelationId(options?.correlationId) ?? generateUuidV7();
+    const idempotencyAuditKey = sanitizeAuditIdempotencyKey(options?.idempotencyKey);
     const claim = this.core.extractClaim(claimText, {
       language: options?.language,
     });
@@ -157,22 +301,93 @@ export class EvidenceIntelligenceService {
       actorKind: 'system' as const,
       verified: false,
     };
+    const callerKind = mapActorToCallerKind(actor.actorKind);
+    const callerId = sanitizeAuditCallerId(
+      actor.identityId ?? actor.sessionId ?? actor.actorId,
+      callerKind
+    );
+    const recordedAuditStages = new Set<VerificationAuditEventType>();
+    const isDuplicateCompletedReplay =
+      idempotencyAuditKey !== null &&
+      this.completedAuditIdempotencyKeys.has(idempotencyAuditKey);
 
-    if (this.eventService) {
-      await this.eventService.emitSafe({
-        eventType: 'investigation.requested',
+    const emitEventSafe = async <T extends VeriqEventType>(
+      input: EmitEventInput<T>
+    ): Promise<void> => {
+      if (!this.eventService) return;
+      if (this.auditService) {
+        // Suppress eventService auto-audit when dedicated auditService writes sanitized lifecycle records.
+        await this.eventService.emitSafe(input, { audit: false });
+      } else {
+        await this.eventService.emitSafe(input);
+      }
+    };
+
+    const recordAuditOnce = async (params: {
+      eventType: VerificationAuditEventType;
+      status: AuditStatus;
+      verificationId: string;
+      durationMs?: number;
+      sourceCount?: number;
+      failureCategory?: VerificationFailureCategory;
+    }): Promise<void> => {
+      if (!this.auditService || isDuplicateCompletedReplay) return;
+      if (recordedAuditStages.has(params.eventType)) return;
+      if (
+        params.eventType === 'investigation.failed' &&
+        recordedAuditStages.has('investigation.completed')
+      ) {
+        return;
+      }
+      if (
+        params.eventType === 'investigation.completed' &&
+        recordedAuditStages.has('investigation.failed')
+      ) {
+        return;
+      }
+      recordedAuditStages.add(params.eventType);
+
+      const persisted = await this.recordVerificationAudit({
+        ...params,
+        requestId,
         correlationId,
-        actor,
-        resource: { type: 'investigation', id: claim.id },
-        metadata: {
-          queryLength: claim.originalText.length,
-          querySha256: hashForTelemetry(claim.originalText),
-          language: claim.language,
-          uiLanguage: reportLanguage,
-          modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
-        },
+        callerKind,
+        callerId,
       });
-    }
+
+      if (
+        persisted &&
+        params.eventType === 'investigation.completed' &&
+        idempotencyAuditKey !== null
+      ) {
+        if (this.completedAuditIdempotencyKeys.size >= MAX_AUDITED_IDEMPOTENCY_KEYS) {
+          const oldest = this.completedAuditIdempotencyKeys.values().next().value;
+          if (oldest !== undefined) {
+            this.completedAuditIdempotencyKeys.delete(oldest);
+          }
+        }
+        this.completedAuditIdempotencyKeys.add(idempotencyAuditKey);
+      }
+    };
+
+    await emitEventSafe({
+      eventType: 'investigation.requested',
+      correlationId,
+      actor,
+      resource: { type: 'investigation', id: claim.id },
+      metadata: {
+        queryLength: claim.originalText.length,
+        querySha256: hashForTelemetry(claim.originalText),
+        language: claim.language,
+        uiLanguage: reportLanguage,
+        modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+      },
+    });
+    await recordAuditOnce({
+      eventType: 'investigation.requested',
+      status: 'success',
+      verificationId: claim.id,
+    });
 
     try {
       const { report } = await this.core.verify(
@@ -194,10 +409,10 @@ export class EvidenceIntelligenceService {
           },
         },
         {
-          requestId: options?.requestId,
+          requestId,
           correlationId,
-          callerKind: mapActorToCallerKind(actor.actorKind),
-          callerId: actor.identityId ?? actor.sessionId ?? 'system',
+          callerKind,
+          callerId,
           idempotencyKey: options?.idempotencyKey,
           abortSignal: options?.abortSignal,
         }
@@ -233,44 +448,110 @@ export class EvidenceIntelligenceService {
         }
       }
 
-      if (this.eventService) {
-        await this.eventService.emitSafe({
-          eventType: 'investigation.completed',
-          correlationId,
-          actor,
-          resource: { type: 'investigation', id: report.id },
-          metadata: {
-            queryLength: claim.originalText.length,
-            querySha256: hashForTelemetry(claim.originalText),
-            language: report.reportLanguage,
-            modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
-            sourceCount: report.citations.length,
-            assessment: report.legacyReport.assessment,
-            durationMs: Date.now() - startedMs,
-          },
-        });
-      }
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      await emitEventSafe({
+        eventType: 'investigation.completed',
+        correlationId,
+        actor,
+        resource: { type: 'investigation', id: report.id },
+        metadata: {
+          queryLength: claim.originalText.length,
+          querySha256: hashForTelemetry(claim.originalText),
+          language: report.reportLanguage,
+          modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+          sourceCount: report.citations.length,
+          assessment: report.legacyReport.assessment,
+          durationMs,
+        },
+      });
+      await recordAuditOnce({
+        eventType: 'investigation.completed',
+        status: 'success',
+        verificationId: report.id,
+        durationMs,
+        sourceCount: report.citations.length,
+      });
 
-      void this.auditService;
       return report;
     } catch (err) {
-      if (this.eventService) {
-        await this.eventService.emitSafe({
-          eventType: 'investigation.failed',
-          correlationId,
-          actor,
-          resource: { type: 'investigation', id: claim.id },
-          metadata: {
-            queryLength: claim.originalText.length,
-            querySha256: hashForTelemetry(claim.originalText),
-            uiLanguage: reportLanguage,
-            modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
-            durationMs: Date.now() - startedMs,
-            errorCode: 'EVIDENCE_VERIFICATION_FAILED',
-          },
-        });
-      }
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      await emitEventSafe({
+        eventType: 'investigation.failed',
+        correlationId,
+        actor,
+        resource: { type: 'investigation', id: claim.id },
+        metadata: {
+          queryLength: claim.originalText.length,
+          querySha256: hashForTelemetry(claim.originalText),
+          uiLanguage: reportLanguage,
+          modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+          durationMs,
+          errorCode: 'EVIDENCE_VERIFICATION_FAILED',
+        },
+      });
+      await recordAuditOnce({
+        eventType: 'investigation.failed',
+        status: 'failure',
+        verificationId: claim.id,
+        durationMs,
+        failureCategory: classifyVerificationFailure(err, options?.abortSignal?.aborted),
+      });
       throw err;
+    }
+  }
+
+  private async recordVerificationAudit(params: {
+    eventType: VerificationAuditEventType;
+    status: AuditStatus;
+    requestId: string;
+    correlationId: string;
+    callerKind: VerificationCallerKind;
+    callerId: string;
+    verificationId: string;
+    durationMs?: number;
+    sourceCount?: number;
+    failureCategory?: VerificationFailureCategory;
+  }): Promise<boolean> {
+    if (!this.auditService) return false;
+    try {
+      const outcomeLabel =
+        params.eventType === 'investigation.requested'
+          ? 'requested'
+          : params.eventType === 'investigation.completed'
+            ? 'completed'
+            : 'failed';
+      const detailParts = [
+        `status=${outcomeLabel}`,
+        `eng=${EVIDENCE_VERIFICATION_ENGINE_VERSION}`,
+      ];
+      if (params.durationMs !== undefined) {
+        detailParts.push(`dur=${Math.max(0, Math.round(params.durationMs))}ms`);
+      }
+      if (params.failureCategory) {
+        detailParts.push(`err=${params.failureCategory}`);
+      }
+      if (params.sourceCount !== undefined) {
+        detailParts.push(`srcs=${params.sourceCount}`);
+      }
+      detailParts.push(`req=${params.requestId}`);
+      detailParts.push(`caller=${params.callerKind}`);
+      detailParts.push(`vid=${params.verificationId}`);
+
+      const safeDetail = sanitizeAuditDetail(detailParts.join(' '), 250);
+      await this.auditService.recordAuditEvent({
+        eventType: toAuditLogEventType(params.eventType),
+        actor: params.callerId,
+        role: params.callerKind,
+        targetType: 'investigation',
+        targetId: params.verificationId,
+        status: params.status,
+        detail: safeDetail,
+        correlationId: params.correlationId,
+      });
+      return true;
+    } catch {
+      // Audit failures must never replace or discard verification results or original errors
+      return false;
     }
   }
 
