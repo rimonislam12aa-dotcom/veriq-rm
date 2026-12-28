@@ -85,6 +85,8 @@ const EVENT_TYPE_TO_AUDIT_LEGACY_MAP: Partial<Record<VeriqEventType, string>> = 
 const URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s"'<>)]+/gi;
 const SESSION_TOKEN_SEGMENT_RE =
   /\b(?=[A-Za-z0-9_-]{43,64}\b)(?=.*[A-Z])(?=.*[a-z])(?=.*\d)[A-Za-z0-9_-]{43,64}\b/g;
+const VERIQ_API_KEY_RE =
+  /\bveriq_(?:live|test)_(?:[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,})(?:\.[A-Za-z0-9_-]{4,})?\b/g;
 const HEX_64_DIGEST_RE = /\b[0-9a-f]{64}\b/gi;
 
 /**
@@ -102,6 +104,7 @@ export function sanitizeAuditDetail(rawDetail: string | null | undefined, maxLen
     return safeUrl ?? redactUrlForLog(matchedUrl);
   });
 
+  out = out.replace(VERIQ_API_KEY_RE, '[REDACTED_KEY]');
   out = out.replace(SESSION_TOKEN_SEGMENT_RE, '[REDACTED_TOKEN]');
   out = out.replace(HEX_64_DIGEST_RE, '[REDACTED_DIGEST]');
   out = redactSensitiveText(out, { maxLength });

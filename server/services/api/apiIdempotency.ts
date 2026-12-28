@@ -29,7 +29,7 @@ export const SAFE_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SECRET_LEDGER_KEY_RE =
-  /^(?:authorization|cookie|set-cookie|token|access_token|refresh_token|id_token|session_token|secret|password|passwd|pwd|api_key|apikey|x-api-key|dsn|connectionstring|connection_string|private_key|client_secret|jwt_secret)$/i;
+  /^(?:authorization|cookie|set-cookie|token|access_token|refresh_token|id_token|session_token|secret|password|passwd|pwd|api_key|apikey|x-api-key|x_api_key|secret_hmac_sha256|consumer_secret|hmac_secret|signing_secret|pepper|dsn|connectionstring|connection_string|private_key|client_secret|jwt_secret)$/i;
 
 const ALLOWLISTED_REPLAY_HEADER_MAP = new Map<string, string>([
   ['x-veriq-evidence-status', 'X-VERIQ-Evidence-Status'],
@@ -229,7 +229,7 @@ export function sanitizeResponseHeadersForLedger(
 }
 
 const LONG_STRING_REDACTION_TRIGGER_RE =
-  /[@:=$\/%\\._-]|(?:Bearer|Basic|eyJ|AIza|sk-|gh[pousr]_|github_pat_|xox|SCRAM|scrypt)/i;
+  /[@:=$\/%\\._-]|(?:Bearer|Basic|eyJ|AIza|sk-|gh[pousr]_|github_pat_|xox|SCRAM|scrypt|veriq_(?:live|test)_)/i;
 
 function sanitizeStringForLedger(value: string): string {
   if (value.length <= 4096) {

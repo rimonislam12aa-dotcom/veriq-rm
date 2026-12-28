@@ -377,10 +377,16 @@ describe('server/redaction — existing protection regressions', () => {
   });
 
   it('redacts API keys, JWTs, SCRAM verifiers, scrypt hashes, and cloud/Neon hosts', () => {
+    const synVeriqLive = ['veriq_live_', 'SynConsumerToken0000012345'].join('');
+    const synVeriqTestDot = ['veriq_test_', 'pk000001', '.SynConsumerSecret998877'].join('');
     const combined = [
       `k1=${SYN_GOOGLE_KEY}`,
       `k2=${SYN_SK_KEY}`,
       `k3=${SYN_GH_KEY}`,
+      `k4=${synVeriqLive}`,
+      `k5=${synVeriqTestDot}`,
+      `Bearer ${synVeriqLive}`,
+      `{"x_api_key":"${synVeriqTestDot}","secret_hmac_sha256":"${'f'.repeat(64)}","ok":true}`,
       `jwt=${SYN_JWT}`,
       `scram=${SYN_SCRAM}`,
       `scrypt=${SYN_SCRYPT}`,
@@ -393,6 +399,11 @@ describe('server/redaction — existing protection regressions', () => {
       SYN_GOOGLE_KEY.slice(0, 20),
       SYN_SK_KEY.slice(0, 20),
       SYN_GH_KEY.slice(0, 20),
+      synVeriqLive,
+      'SynConsumerToken0000012345',
+      synVeriqTestDot,
+      'SynConsumerSecret998877',
+      'f'.repeat(64),
       SYN_JWT.split('.')[0] ?? '',
       'c3luX3NhbHQ=',
       '11223344',
@@ -401,6 +412,25 @@ describe('server/redaction — existing protection regressions', () => {
       'db.internal.example.invalid',
     ]) {
       assert.equal(cleaned.includes(secret), false, `leaked ${secret}`);
+    }
+
+    assert.equal(
+      redactSensitiveText(`Rejected ${synVeriqLive}.`),
+      'Rejected [REDACTED_KEY].'
+    );
+    assert.equal(
+      redactUrlForLog(`https://api.example.invalid/v1/evidence?x-api-key=${synVeriqLive}&page=2`),
+      'https://api.example.invalid/v1/evidence?x-api-key=[REDACTED]&page=2'
+    );
+    // Preserve short labels, env var names, cookie name, and 8-char non-secret key_prefix
+    for (const safeText of [
+      'veriq_live',
+      'veriq_test',
+      'veriq_history_sid',
+      'VERIQ_LIVE_MODE=true',
+      'key_prefix=veriq_live_pk000001',
+    ]) {
+      assert.equal(redactSensitiveText(safeText), safeText, `unexpectedly redacted: ${safeText}`);
     }
   });
 

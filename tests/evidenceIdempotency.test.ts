@@ -1046,4 +1046,29 @@ describe('VERIQ Phase 2 Batch 3 — Durable HTTP Idempotency & Replay Protection
       await srv.close();
     }
   });
+
+  it('scrubs VERIQ B2B API credentials and HMAC secret keys from stored idempotency ledger bodies', () => {
+    const synLiveKey = ['veriq_live_', 'LedgerLeakToken12345678'].join('');
+    const synTestKey = ['veriq_test_', 'LedgerLeakToken87654321'].join('');
+    const longTextWithKey = `${'Narrative context without special delimiters '.repeat(110)} ${synTestKey}`;
+    assert.ok(longTextWithKey.length > 4096);
+
+    const sanitized = sanitizeResponseBodyForLedger({
+      format: 'evidence_report',
+      data: {
+        secret_hmac_sha256: 'a'.repeat(64),
+        consumer_secret: synLiveKey,
+        note: `Authorization: Bearer ${synLiveKey}`,
+        longNote: longTextWithKey,
+      },
+    });
+
+    assert.equal(sanitized.responseTooLarge, false);
+    assert.ok(sanitized.bodyJson);
+    assert.equal(sanitized.bodyJson.includes('secret_hmac_sha256'), false);
+    assert.equal(sanitized.bodyJson.includes('consumer_secret'), false);
+    assert.equal(sanitized.bodyJson.includes(synLiveKey), false);
+    assert.equal(sanitized.bodyJson.includes(synTestKey), false);
+  });
 });
+

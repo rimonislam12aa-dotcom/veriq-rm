@@ -45,12 +45,13 @@ jobs:
       - name: Run connection-free static migration dry-run check
         run: node --import tsx scripts/run-migrations.ts --dry-run
 
-      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (29 files)
+      - name: Run offline Node.js unit, security, schema, redaction, adapter & API tests (30 files)
         run: |
           npx tsx --test \
             tests/searchQuality.test.ts \
             tests/phase2bSecurity.test.ts \
             tests/dbSchemaStatic.test.ts \
+            tests/apiTenantSchema.test.ts \
             tests/crawlerPhase2Api.test.ts \
             tests/phase0DbDiagnostic.test.ts \
             tests/redaction.test.ts \
