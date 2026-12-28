@@ -15,7 +15,7 @@ export const MethodologyView: React.FC<MethodologyViewProps> = ({
 
   return (
     <section className="veriq-turn">
-      <div className="veriq-verdict" style={{ borderLeftColor: '#7cc4c2' }}>
+      <div className="veriq-verdict" style={{ borderColor: '#fff' }}>
         <h3>{t.methodology.heading}</h3>
         <p>{t.methodology.subtitle}</p>
       </div>
@@ -23,8 +23,8 @@ export const MethodologyView: React.FC<MethodologyViewProps> = ({
       <div style={{ display: 'grid', gap: 10 }}>
         {t.methodology.steps.map((step, idx) => (
           <article key={idx} className="veriq-more" style={{ margin: 0 }}>
-            <h4 style={{ color: '#a9d6d2', fontSize: 14.5 }}>{step.title}</h4>
-            <p style={{ marginTop: 6, fontSize: 14, color: '#bcc7cd', lineHeight: 1.65 }}>
+            <h4 style={{ color: '#fff', fontSize: 14.5 }}>{step.title}</h4>
+            <p style={{ marginTop: 6, fontSize: 14, color: 'rgba(255,255,255,0.85)', lineHeight: 1.65 }}>
               {step.desc}
             </p>
           </article>
@@ -32,13 +32,13 @@ export const MethodologyView: React.FC<MethodologyViewProps> = ({
       </div>
 
       <div className="veriq-more" style={{ marginTop: 14 }}>
-        <h4 style={{ color: '#7cc4c2', fontSize: 14 }}>{t.methodology.transparencyTitle}</h4>
+        <h4 style={{ color: '#fff', fontSize: 14 }}>{t.methodology.transparencyTitle}</h4>
         <ul
           style={{
             marginTop: 8,
             paddingLeft: 18,
             fontSize: 13.5,
-            color: '#bcc7cd',
+            color: 'rgba(255,255,255,0.85)',
             lineHeight: 1.65,
             display: 'grid',
             gap: 6,
@@ -52,7 +52,7 @@ export const MethodologyView: React.FC<MethodologyViewProps> = ({
           <button
             type="button"
             className="veriq-action-btn"
-            style={{ background: '#7cc4c2', color: '#10201f', borderColor: '#7cc4c2' }}
+            style={{ background: '#fff', color: '#000', borderColor: '#fff' }}
             onClick={onStartInvestigation}
           >
             {uiLanguage === 'bn' ? 'নতুন যাচাই শুরু করুন' : 'Start New Investigation'}

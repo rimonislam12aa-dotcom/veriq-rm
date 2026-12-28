@@ -69,11 +69,11 @@ export const Header: React.FC<HeaderProps> = ({
           <img className="avatar" src={avatarSrc} alt="" />
         ) : (
           <svg className="avatar" viewBox="0 0 40 40" aria-hidden="true">
-            <circle cx="20" cy="20" r="20" fill="#223038" />
-            <circle cx="20" cy="15.5" r="7" fill="#a9d6d2" />
+            <circle cx="20" cy="20" r="20" fill="#000" />
+            <circle cx="20" cy="15.5" r="7" fill="#fff" />
             <path
               d="M6.5 34.8c2.3-7 7.4-10 13.5-10s11.2 3 13.5 10a20 20 0 01-27 0z"
-              fill="#7cc4c2"
+              fill="#fff"
             />
           </svg>
         )}

@@ -75,6 +75,9 @@ import {
   type UnifiedVerificationWorkflow,
 } from './server/services/unifiedWorkflow.js';
 import { createSessionRouter } from './server/sessionRoutes.js';
+import { createThreadRouter } from './server/threadRoutes.js';
+import { createThreadStore, type ThreadStore } from './server/threadStore.js';
+import { isValidUuid } from './server/services/idGenerator.js';
 import { createPhase2Store, type Phase2Store } from './server/phase2Db.js';
 import {
   type PostgresNodeAdapter,
@@ -87,7 +90,7 @@ import {
   createRateLimiter,
   validateSecurityEnvironment,
 } from './server/security.js';
-import type { InvestigationReport, Language } from './src/types/veriq.js';
+import type { ConversationTurnContext, InvestigationReport, Language } from './src/types/veriq.js';
 
 const PORT =
   process.env.NODE_ENV === 'production'
@@ -116,6 +119,7 @@ export interface CreateVeriqAppOptions {
   sqlitePath?: string;
   postgresAdapter?: PostgresNodeAdapter;
   historyStore?: HistoryStore;
+  threadStore?: ThreadStore;
   historyService?: HistoryPersistenceService;
   identityService?: IdentityService;
   sessionLifecycle?: SessionLifecycleService;
@@ -165,6 +169,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   app: express.Express;
   store: Phase2Store;
   historyStore: HistoryStore;
+  threadStore: ThreadStore;
   historyService: HistoryPersistenceService;
   identityService: IdentityService;
   sessionLifecycle: SessionLifecycleService;
@@ -239,6 +244,15 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       auditStore: store,
       auditService,
       eventService,
+    });
+
+  const threadStore =
+    options?.threadStore ??
+    createThreadStore({
+      historyStore,
+      sqlitePath: options?.sqlitePath,
+      postgresAdapter: options?.postgresAdapter,
+      getEnv,
     });
 
   const runSearchFn = options?.runSearch ?? runIntelligentWebSearchWithMeta;
@@ -506,6 +520,17 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     })
   );
 
+  // Persistent single-thread conversational chat API (session-isolated, additive alongside /api/history)
+  app.use(
+    '/api/threads',
+    createThreadRouter(threadStore, sessionLifecycle, {
+      getEnv,
+      heavyLimiter: heavyEndpointLimiter,
+      runSearch: runSearchFn,
+      runInvestigate: runInvestigateFn,
+    })
+  );
+
   // Central Identity & Session Lifecycle API (inspection, creation, renewal, rotation, revocation)
   app.use(
     '/api/sessions',
@@ -550,6 +575,24 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         return;
       }
       const forceRefresh = req.body?.forceRefresh === true;
+      const requestedThreadId =
+        typeof req.body?.threadId === 'string' && isValidUuid(req.body.threadId.trim())
+          ? req.body.threadId.trim().toLowerCase()
+          : null;
+      let conversationContext: ConversationTurnContext[] | undefined;
+      if (requestedThreadId && threadStore.isConfigured()) {
+        const validatedSession = await sessionLifecycle.validateRequestSession(req, res, {
+          touch: false,
+          clearInvalidCookie: false,
+        });
+        if (validatedSession.valid && validatedSession.session) {
+          conversationContext = await threadStore.listRecentContextTurns(
+            validatedSession.session.id,
+            requestedThreadId,
+            { limit: 20 }
+          );
+        }
+      }
       await eventService.emitSafe({
         eventType: 'search.requested',
         correlationId,
@@ -563,7 +606,10 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
           forceRefresh,
         },
       });
-      const result = await runSearchFn(query, language, { forceRefresh });
+      const result = await runSearchFn(query, language, {
+        forceRefresh,
+        ...(conversationContext?.length ? { conversationContext } : {}),
+      });
       await historyService.persistSearchOutcome(req, res, result.data);
       await eventService.emitSafe({
         eventType: 'search.completed',
@@ -624,6 +670,24 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         return;
       }
       const forceRefresh = req.body?.forceRefresh === true;
+      const requestedThreadId =
+        typeof req.body?.threadId === 'string' && isValidUuid(req.body.threadId.trim())
+          ? req.body.threadId.trim().toLowerCase()
+          : null;
+      let conversationContext: ConversationTurnContext[] | undefined;
+      if (requestedThreadId && threadStore.isConfigured()) {
+        const validatedSession = await sessionLifecycle.validateRequestSession(req, res, {
+          touch: false,
+          clearInvalidCookie: false,
+        });
+        if (validatedSession.valid && validatedSession.session) {
+          conversationContext = await threadStore.listRecentContextTurns(
+            validatedSession.session.id,
+            requestedThreadId,
+            { limit: 20 }
+          );
+        }
+      }
       await eventService.emitSafe({
         eventType: 'investigation.requested',
         correlationId,
@@ -637,7 +701,10 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
           forceRefresh,
         },
       });
-      const report = await runInvestigateFn(query, language, { forceRefresh });
+      const report = await runInvestigateFn(query, language, {
+        forceRefresh,
+        ...(conversationContext?.length ? { conversationContext } : {}),
+      });
       await historyService.persistInvestigationOutcome(req, res, report.data);
       await eventService.emitSafe({
         eventType: 'investigation.completed',
@@ -802,6 +869,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     app,
     store,
     historyStore,
+    threadStore,
     historyService,
     identityService,
     sessionLifecycle,

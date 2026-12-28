@@ -14,17 +14,15 @@ function getNodeColors(type: EvidenceMapNode['type']): {
 } {
   switch (type) {
     case 'main_claim':
-      return { border: '#7cc4c2', accent: '#a9d6d2' };
+      return { border: '#fff', accent: '#fff' };
     case 'supporting':
-      return { border: '#8fc99a', accent: '#8fc99a' };
     case 'contradicting':
-      return { border: '#e5a3a3', accent: '#e5a3a3' };
     case 'research':
-      return { border: '#7cc4c2', accent: '#7cc4c2' };
+      return { border: 'rgba(255,255,255,0.45)', accent: '#fff' };
     case 'unresolved':
-      return { border: '#e2c084', accent: '#e2c084' };
+      return { border: 'rgba(255,255,255,0.35)', accent: '#fff' };
     default:
-      return { border: '#2c383f', accent: '#9daab2' };
+      return { border: 'rgba(255,255,255,0.22)', accent: '#cfcfcf' };
   }
 }
 
@@ -67,18 +65,18 @@ export const EvidenceMapView: React.FC<EvidenceMapViewProps> = ({
                 textAlign: 'left',
                 padding: '10px 12px',
                 borderRadius: 10,
-                border: `1px solid ${isSelected ? colors.accent : colors.border}`,
-                background: isSelected ? 'rgba(124,196,194,0.1)' : '#141a1f',
+                border: `1px solid ${isSelected ? '#fff' : colors.border}`,
+                background: isSelected ? 'rgba(255,255,255,0.12)' : '#000',
               }}
             >
               <div style={{ fontSize: 13.5, fontWeight: 700, color: colors.accent }}>
                 {node.label}
               </div>
-              <div style={{ fontSize: 12.5, color: '#bcc7cd', marginTop: 3, lineHeight: 1.5 }}>
+              <div style={{ fontSize: 12.5, color: 'rgba(255,255,255,0.85)', marginTop: 3, lineHeight: 1.5 }}>
                 {node.summary}
               </div>
               {node.sourceIds.length > 0 && (
-                <div style={{ fontSize: 11.5, color: '#9daab2', marginTop: 4 }}>
+                <div style={{ fontSize: 11.5, color: '#9a9a9a', marginTop: 4 }}>
                   {node.sourceIds.join(', ')}
                 </div>
               )}
@@ -88,7 +86,7 @@ export const EvidenceMapView: React.FC<EvidenceMapViewProps> = ({
       </div>
 
       {edges.length > 0 && (
-        <div style={{ marginTop: 10, fontSize: 12, color: '#9daab2', display: 'grid', gap: 4 }}>
+        <div style={{ marginTop: 10, fontSize: 12, color: '#9a9a9a', display: 'grid', gap: 4 }}>
           {edges.map((edge, idx) => (
             <div key={idx}>
               {edge.from} → {edge.to}: {edge.label}
@@ -98,7 +96,7 @@ export const EvidenceMapView: React.FC<EvidenceMapViewProps> = ({
       )}
 
       {selectedNode && selectedNode.sourceIds.length > 0 && (
-        <p className="veriq-note" style={{ marginTop: 8, padding: 0, color: '#7cc4c2' }}>
+        <p className="veriq-note" style={{ marginTop: 8, padding: 0, color: '#fff' }}>
           {uiLanguage === 'bn'
             ? `নির্বাচিত সূত্র: ${selectedNode.sourceIds.join(', ')}`
             : `Selected sources: ${selectedNode.sourceIds.join(', ')}`}

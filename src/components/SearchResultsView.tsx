@@ -1,13 +1,24 @@
 import React, { useState } from 'react';
 import { TRANSLATIONS } from '../i18n/translations';
+import {
+  deduplicateTakeaways,
+  splitIntoParagraphs,
+} from '../utils/answerPresentation';
 import { toSafeExternalUrl } from '../utils/url';
+import {
+  mapSearchToPresentationModel,
+  type SourceSheetItem,
+} from '../utils/veriqAdapter';
 import type { Language, WebSearchResponse } from '../types/veriq';
 
 interface SearchResultsViewProps {
   uiLanguage: Language;
   result: WebSearchResponse;
+  hideQueryBubble?: boolean;
   onBack: () => void;
   onUpgradeToInvestigation: (query: string) => void;
+  onCheckAgain?: (query: string) => void;
+  onOpenSourcesSheet?: (cited: SourceSheetItem[], more: SourceSheetItem[]) => void;
 }
 
 function extractHost(url: string, fallback: string): string {
@@ -21,12 +32,37 @@ function extractHost(url: string, fallback: string): string {
 export const SearchResultsView: React.FC<SearchResultsViewProps> = ({
   uiLanguage,
   result,
+  hideQueryBubble = false,
   onUpgradeToInvestigation,
+  onCheckAgain,
+  onOpenSourcesSheet,
 }) => {
   const t = TRANSLATIONS[uiLanguage];
   const isBn = uiLanguage === 'bn';
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [showDetails, setShowDetails] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopySearch = async () => {
+    const links = result.sources
+      .map((s) => toSafeExternalUrl(s.url))
+      .filter((u): u is string => Boolean(u));
+    const text = [
+      result.query,
+      result.overview,
+      ...result.keyTakeaways.map((k) => `• ${k}`),
+      ...links,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const toggleCard = (id: string) => {
     setExpandedIds((prev) => {
@@ -37,36 +73,47 @@ export const SearchResultsView: React.FC<SearchResultsViewProps> = ({
     });
   };
 
+  const overviewParagraphs = splitIntoParagraphs(result.overview);
+  const uniqueTakeaways = deduplicateTakeaways(result.overview, result.keyTakeaways);
+  const presentation = mapSearchToPresentationModel(result);
+  const { sources, citedSources, moreSources, uniqueHosts } = presentation;
+  const loc = isBn ? 'bn-BD' : 'en-GB';
+
   return (
-    <section className="veriq-turn">
-      <div className="veriq-q">{result.query}</div>
+    <section className="veriq-turn veriq-answer">
+      {!hideQueryBubble && <div className="veriq-q">{result.query}</div>}
 
-      <p className="veriq-summary">{result.overview}</p>
+      {/* Open conversational search overview */}
+      {overviewParagraphs.length > 0 && (
+        <div className="veriq-prose">
+          {overviewParagraphs.map((para, idx) => (
+            <p key={idx}>{para}</p>
+          ))}
+        </div>
+      )}
 
-      {(result.keyTakeaways ?? []).length > 0 && (
-        <div className="veriq-more">
-          <h4>{t.searchView.takeawaysHeading}</h4>
-          <ul
-            style={{
-              marginTop: 8,
-              paddingLeft: 18,
-              color: '#bcc7cd',
-              fontSize: 14,
-              lineHeight: 1.65,
-              display: 'grid',
-              gap: 6,
-            }}
-          >
-            {result.keyTakeaways.map((point, idx) => (
-              <li key={idx}>{point}</li>
+      {/* Deduplicated key takeaways rendered cleanly without a redundant border box */}
+      {uniqueTakeaways.length > 0 && (
+        <div className="veriq-answer-section">
+          <h4 className="veriq-section-head">{t.searchView.takeawaysHeading}</h4>
+          <ul className="veriq-evidence-list">
+            {uniqueTakeaways.map((point, idx) => (
+              <li key={idx}>
+                <div className="veriq-evidence-detail">{point}</div>
+              </li>
             ))}
           </ul>
         </div>
       )}
 
-      {(result.sources ?? []).length > 0 ? (
-        <div style={{ marginTop: 14 }}>
-          {result.sources.map((src) => {
+      {/* Boxed glowing source-link cards preserved intact */}
+      {sources.length > 0 ? (
+        <div className="veriq-answer-section">
+          <h4 className="veriq-section-head sources">
+            {isBn ? 'সূত্রসমূহ' : 'Sources'} (
+            {sources.length.toLocaleString(isBn ? 'bn-BD' : 'en')})
+          </h4>
+          {sources.map((src) => {
             const safeUrl = toSafeExternalUrl(src.url);
             const host = safeUrl ? extractHost(safeUrl, src.domain) : src.domain;
             const isFull = expandedIds.has(src.id);
@@ -131,7 +178,29 @@ export const SearchResultsView: React.FC<SearchResultsViewProps> = ({
           })}
         </div>
       ) : (
-        <p className="veriq-none">{t.searchView.noSources}</p>
+        <p className="veriq-none" style={{ marginTop: 12 }}>
+          {t.searchView.noSources}
+        </p>
+      )}
+
+      {citedSources.length > 0 && onOpenSourcesSheet && (
+        <button
+          type="button"
+          className="veriq-srcbtn"
+          onClick={() => onOpenSourcesSheet(citedSources, moreSources)}
+        >
+          <span className="veriq-stack" aria-hidden="true">
+            {uniqueHosts.slice(0, 3).map((host) => (
+              <i key={host} className="veriq-fav">
+                {host.charAt(0).toUpperCase()}
+              </i>
+            ))}
+          </span>
+          <span>
+            {citedSources.length.toLocaleString(loc)}
+            {isBn ? 'টি সূত্র' : citedSources.length === 1 ? ' source' : ' sources'}
+          </span>
+        </button>
       )}
 
       <p className="veriq-note">
@@ -139,6 +208,20 @@ export const SearchResultsView: React.FC<SearchResultsViewProps> = ({
           ? 'প্রতিটি সূত্র খুলে মিলিয়ে দেখুন, কার্ডের কথাটি সেখানে আছে কি না।'
           : 'Open each source and confirm that it says what the card says.'}
       </p>
+
+      <button
+        type="button"
+        className="veriq-copyone"
+        onClick={handleCopySearch}
+      >
+        {copied
+          ? isBn
+            ? 'উত্তর কপি হয়েছে।'
+            : 'Answer copied.'
+          : isBn
+            ? 'উত্তর কপি করুন'
+            : 'Copy this answer'}
+      </button>
 
       <div className="veriq-action-row">
         <button
@@ -148,6 +231,15 @@ export const SearchResultsView: React.FC<SearchResultsViewProps> = ({
         >
           {isBn ? 'গভীরভাবে যাচাই করুন' : t.report.runInvestigation}
         </button>
+        {onCheckAgain && (
+          <button
+            type="button"
+            className="veriq-action-btn"
+            onClick={() => onCheckAgain(result.query)}
+          >
+            {isBn ? 'আবার সার্চ করুন' : 'Check again'}
+          </button>
+        )}
       </div>
 
       {result.searchQueriesExecuted.length > 0 && (
@@ -164,7 +256,7 @@ export const SearchResultsView: React.FC<SearchResultsViewProps> = ({
           {showDetails && (
             <div className="veriq-more">
               <h4>{t.report.queriesExecuted}</h4>
-              <div style={{ marginTop: 8, fontSize: 12.5, color: '#bcc7cd', display: 'grid', gap: 4 }}>
+              <div style={{ marginTop: 8, fontSize: 12.5, color: 'rgba(255,255,255,0.85)', display: 'grid', gap: 4 }}>
                 {result.searchQueriesExecuted.map((q, i) => (
                   <div key={i}>“{q}”</div>
                 ))}

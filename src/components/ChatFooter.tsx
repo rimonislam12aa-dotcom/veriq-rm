@@ -17,6 +17,7 @@ interface ChatFooterProps {
   onSend: (text: string, attachment: ChatAttachment | null) => void;
   onStop: () => void;
   onToast: (msg: string) => void;
+  focusCounter?: number;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -64,6 +65,7 @@ export const ChatFooter: React.FC<ChatFooterProps> = ({
   onSend,
   onStop,
   onToast,
+  focusCounter = 0,
 }) => {
   const isBn = uiLanguage === 'bn';
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -85,6 +87,13 @@ export const ChatFooter: React.FC<ChatFooterProps> = ({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [value]);
+
+  // Smoothly focus input when starting a new chat (matching VERIQ (4).html)
+  useEffect(() => {
+    if (focusCounter > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusCounter]);
 
   // Close attachment menu on outside pointerdown
   useEffect(() => {

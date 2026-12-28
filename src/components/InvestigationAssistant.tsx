@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { TRANSLATIONS } from '../i18n/translations';
-import { apiUrl, parseJsonResponse } from '../utils/api';
 import { detectQueryLanguage } from '../utils/language';
 import { toSafeExternalUrl } from '../utils/url';
+import { askVeriqAssistant } from '../utils/veriqAdapter';
 import type { AssistantMessage, InvestigationReport, Language } from '../types/veriq';
 
 interface InvestigationAssistantProps {
@@ -18,16 +18,25 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
 }) => {
   const t = TRANSLATIONS[uiLanguage];
   const isBn = uiLanguage === 'bn';
+  const abortRef = useRef<AbortController | null>(null);
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const askQuestion = async (questionText: string) => {
     const trimmed = questionText.trim();
     if (!trimmed || isLoading) return;
 
     const detectedLang = detectQueryLanguage(trimmed, uiLanguage);
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     const userMsg: AssistantMessage = {
       id: `usr_${Date.now()}`,
@@ -43,32 +52,31 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
     setErrorMsg(null);
 
     try {
-      const res = await fetch(apiUrl('/api/assistant'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          report,
-          question: trimmed,
-          history: updatedMessages.map((m) => ({ role: m.role, content: m.content })),
-          language: detectedLang,
-        }),
+      const assistantReply = await askVeriqAssistant({
+        report,
+        question: trimmed,
+        history: updatedMessages.map((m) => ({ role: m.role, content: m.content })),
+        language: detectedLang,
+        signal: controller.signal,
       });
 
-      const assistantReply = await parseJsonResponse<AssistantMessage>(res, detectedLang);
+      if (controller.signal.aborted) return;
       setMessages((prev) => [...prev, assistantReply]);
       if (assistantReply.sourceIdsCited && assistantReply.sourceIdsCited.length > 0) {
         onHighlightSources(assistantReply.sourceIdsCited);
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setErrorMsg(err instanceof Error ? err.message : 'Unable to answer right now.');
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setIsLoading(false);
     }
   };
 
   return (
     <section className="veriq-more" aria-labelledby="veriq-assistant-heading">
-      <h4 id="veriq-assistant-heading" style={{ color: '#a9d6d2' }}>
+      <h4 id="veriq-assistant-heading" style={{ color: '#fff' }}>
         {t.assistant.heading}
       </h4>
       <p className="veriq-note" style={{ marginTop: 4, padding: 0 }}>
@@ -97,15 +105,16 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
               style={{
                 padding: '10px 12px',
                 borderRadius: 12,
-                border: `1px solid ${msg.role === 'user' ? '#2c383f' : '#3f6462'}`,
-                background: msg.role === 'user' ? '#233039' : '#141a1f',
+                border: `1px solid ${msg.role === 'user' ? 'rgba(255,255,255,0.35)' : 'rgba(255,255,255,0.5)'}`,
+                background: '#000',
               }}
             >
               <div
                 style={{
                   fontSize: 12,
                   fontWeight: 700,
-                  color: msg.role === 'user' ? '#9daab2' : '#7cc4c2',
+                  color: '#fff',
+                  opacity: msg.role === 'user' ? 0.78 : 1,
                   marginBottom: 4,
                 }}
               >
@@ -115,7 +124,7 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
                     : 'Your Question'
                   : 'VERIQ'}
               </div>
-              <p style={{ fontSize: 14, color: '#d9e0e4', whiteSpace: 'pre-line', lineHeight: 1.6 }}>
+              <p style={{ fontSize: 14, color: '#fff', whiteSpace: 'pre-line', lineHeight: 1.6 }}>
                 {msg.content}
               </p>
 
@@ -209,7 +218,7 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
             minWidth: 0,
             background: 'none',
             border: 0,
-            color: '#d9e0e4',
+            color: '#fff',
             font: 'inherit',
             fontSize: 15,
             padding: '8px 12px',
@@ -222,8 +231,8 @@ export const InvestigationAssistant: React.FC<InvestigationAssistantProps> = ({
           disabled={!input.trim() || isLoading}
           aria-label={t.assistant.send}
           style={{
-            background: '#7cc4c2',
-            color: '#10201f',
+            background: '#fff',
+            color: '#000',
             opacity: !input.trim() || isLoading ? 0.5 : 1,
           }}
         >
