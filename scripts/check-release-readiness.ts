@@ -84,6 +84,7 @@ export function runReleaseReadinessChecks(options?: { rootDir?: string; requireD
     'db/migrations/006_anonymous_investigation_history.sql',
     'db/migrations/007_background_jobs.sql',
     'db/migrations/008_durable_event_outbox.sql',
+    'db/migrations/009_conversational_chat_threads.sql',
     'db/roles/002_provision_roles.sql',
     'db/roles/003_phase2_admin_roles.sql',
     'db/roles/005_history_role_grants.sql',

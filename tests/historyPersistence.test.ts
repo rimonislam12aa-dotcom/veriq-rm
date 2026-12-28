@@ -222,7 +222,7 @@ describe('VERIQ Persistent History Migration & Role Static Safety', () => {
     assert.doesNotMatch(sql, /\bALTER\s+TABLE\s+public\.documents\b/i);
   });
 
-  it('role script 005 grants minimal CRUD only on history tables, preserves 007/008 grants, and enforces SCRAM verifier', () => {
+  it('role script 005 grants minimal CRUD only on history tables, preserves 007/008/009 grants, and enforces SCRAM verifier', () => {
     const sqlPath = path.resolve(process.cwd(), 'db/roles/005_history_role_grants.sql');
     const sql = fs.readFileSync(sqlPath, 'utf8');
 
@@ -236,9 +236,13 @@ describe('VERIQ Persistent History Migration & Role Static Safety', () => {
     assert.match(sql, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE[\s\S]*public\.client_sessions[\s\S]*public\.investigation_history[\s\S]*TO veriq_api_history/i);
     assert.match(sql, /IF to_regclass\('public\.background_jobs'\) IS NOT NULL THEN\s+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.background_jobs TO veriq_api_history;/is);
     assert.match(sql, /IF to_regclass\('public\.domain_events'\) IS NOT NULL THEN\s+GRANT SELECT, INSERT, UPDATE ON TABLE public\.domain_events TO veriq_api_history;/is);
+    assert.match(sql, /IF to_regclass\('public\.chat_threads'\) IS NOT NULL THEN\s+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.chat_threads TO veriq_api_history;/is);
+    assert.match(sql, /IF to_regclass\('public\.chat_messages'\) IS NOT NULL THEN\s+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.chat_messages TO veriq_api_history;/is);
     assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.background_jobs',\s*'TRUNCATE'\)/i);
     assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.domain_events',\s*'DELETE'\)/i);
     assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.domain_events',\s*'TRUNCATE'\)/i);
+    assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.chat_threads',\s*'TRUNCATE'\)/i);
+    assert.match(sql, /has_table_privilege\('veriq_api_history',\s*'public\.chat_messages',\s*'TRUNCATE'\)/i);
     assert.doesNotMatch(sql, /GRANT .*public\.documents/i);
     assert.doesNotMatch(sql, /GRANT .*public\.audit_logs/i);
     assert.doesNotMatch(sql, /GRANT .*public\.revoked_tokens/i);
