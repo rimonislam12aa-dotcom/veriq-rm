@@ -11,34 +11,42 @@ import {
 } from '../historyPersistence.js';
 import { generateUuidV7 } from '../idGenerator.js';
 import type { BackgroundJobService } from '../jobService.js';
-import { extractStructuredClaim } from './claimExtractor.js';
-import { assessSourceCredibility } from './credibilityAssessor.js';
-import { detectContradictions, matchEvidenceToClaim } from './crossSourceAnalyzer.js';
+import type { CollectEvidenceOptions, EvidenceCollectorService } from './evidenceCollector.js';
 import {
-  createEvidenceCollectorService,
-  type CollectEvidenceOptions,
-  type EvidenceCollectorService,
-  type EvidenceProviderAdapters,
-} from './evidenceCollector.js';
-import { normalizeEvidenceBatch } from './evidenceNormalizer.js';
-import type { EntailmentProviderAdapter } from './entailmentEngine.js';
-import {
-  createReasoningOrchestrator,
-  type ReasoningOrchestrator,
-} from './reasoningOrchestrator.js';
-import { buildEvidenceIntelligenceReport } from './reportGenerator.js';
-import type {
-  EvidenceIntelligenceReport,
-  ExtractedClaim,
-  ProviderCollectionStatus,
-} from './types.js';
-import { evaluateVerificationOutcome } from './verificationEngine.js';
+  createEvidenceVerificationCore,
+  EVIDENCE_VERIFICATION_ENGINE_VERSION,
+  EvidenceVerificationCore,
+  type EvidenceVerificationCoreDependencies,
+  type VerificationCallerKind,
+  type VerificationCoreInput,
+  type VerificationCoreMetadata,
+  type VerificationCoreResult,
+  type VerificationExecutionOptions,
+  type VerificationRequestContext,
+  type VerifyFromCandidatesAsyncOptions,
+  type VerifyFromCandidatesOptions,
+} from './evidenceVerificationCore.js';
+import type { ReasoningOrchestrator } from './reasoningOrchestrator.js';
+import type { EvidenceIntelligenceReport, ExtractedClaim } from './types.js';
 
-export interface EvidenceIntelligenceServiceDependencies {
-  collector?: EvidenceCollectorService;
-  providerAdapters?: EvidenceProviderAdapters;
-  reasoningOrchestrator?: ReasoningOrchestrator;
-  entailmentAdapter?: EntailmentProviderAdapter;
+export {
+  createEvidenceVerificationCore,
+  EVIDENCE_VERIFICATION_ENGINE_VERSION,
+  EvidenceVerificationCore,
+  type EvidenceVerificationCoreDependencies,
+  type VerificationCallerKind,
+  type VerificationCoreInput,
+  type VerificationCoreMetadata,
+  type VerificationCoreResult,
+  type VerificationExecutionOptions,
+  type VerificationRequestContext,
+  type VerifyFromCandidatesAsyncOptions,
+  type VerifyFromCandidatesOptions,
+};
+
+export interface EvidenceIntelligenceServiceDependencies
+  extends EvidenceVerificationCoreDependencies {
+  core?: EvidenceVerificationCore;
   eventService?: EventService;
   auditService?: AuditService;
   historyService?: HistoryPersistenceService;
@@ -48,6 +56,9 @@ export interface EvidenceIntelligenceServiceDependencies {
 export interface VerifyClaimOptions extends CollectEvidenceOptions {
   uiLanguage?: Language;
   correlationId?: string;
+  requestId?: string;
+  abortSignal?: AbortSignal;
+  idempotencyKey?: string;
   actor?: Partial<EventActorContext>;
   req?: Request;
   res?: Response;
@@ -56,19 +67,23 @@ export interface VerifyClaimOptions extends CollectEvidenceOptions {
   enableSemanticReasoning?: boolean;
 }
 
+function mapActorToCallerKind(actorKind?: EventActorContext['actorKind']): VerificationCallerKind {
+  if (actorKind === 'anonymous_session' || actorKind === 'registered_user') {
+    return 'web_session';
+  }
+  return 'system';
+}
+
 /**
- * Centralized Evidence Intelligence Service.
+ * Backward-compatible Evidence Intelligence Service adapter.
  *
- * Orchestrates the complete traceable verification pipeline while keeping provider-specific
- * collection logic strictly separated from credibility, matching, contradiction, and verdict logic:
- *   Claim Extraction -> Evidence Collection -> Normalization -> Credibility Assessment
- *   -> Cross-Source Matching & Independence Clustering -> Contradiction Detection
- *   -> Verification Outcome & Confidence -> Report Generation (bn/en)
- *
- * Integrates safely with existing VERIQ EventService, AuditService, HistoryPersistenceService,
- * and BackgroundJobService without modifying database migrations 001–008.
+ * Delegates the transport-independent verification pipeline to `EvidenceVerificationCore`
+ * while handling HTTP-adjacent integrations (Express Request/Response header mutation,
+ * fault-isolated EventService telemetry, HistoryPersistenceService, and optional
+ * BackgroundJobService dispatch) outside the core.
  */
 export class EvidenceIntelligenceService {
+  public readonly core: EvidenceVerificationCore;
   public readonly collector: EvidenceCollectorService;
   public readonly reasoningOrchestrator: ReasoningOrchestrator;
   private readonly eventService?: EventService;
@@ -77,11 +92,16 @@ export class EvidenceIntelligenceService {
   private readonly jobService?: BackgroundJobService;
 
   constructor(deps?: EvidenceIntelligenceServiceDependencies) {
-    this.collector =
-      deps?.collector ?? createEvidenceCollectorService(deps?.providerAdapters);
-    this.reasoningOrchestrator =
-      deps?.reasoningOrchestrator ??
-      createReasoningOrchestrator({ entailmentAdapter: deps?.entailmentAdapter });
+    this.core =
+      deps?.core ??
+      createEvidenceVerificationCore({
+        collector: deps?.collector,
+        providerAdapters: deps?.providerAdapters,
+        reasoningOrchestrator: deps?.reasoningOrchestrator,
+        entailmentAdapter: deps?.entailmentAdapter,
+      });
+    this.collector = this.core.collector;
+    this.reasoningOrchestrator = this.core.reasoningOrchestrator;
     this.eventService = deps?.eventService;
     this.auditService = deps?.auditService;
     this.historyService = deps?.historyService;
@@ -92,7 +112,7 @@ export class EvidenceIntelligenceService {
     claimText: string,
     options?: { language?: Language; id?: string; nowIso?: string }
   ): ExtractedClaim {
-    return extractStructuredClaim(claimText, options);
+    return this.core.extractClaim(claimText, options);
   }
 
   /**
@@ -102,138 +122,26 @@ export class EvidenceIntelligenceService {
   public verifyFromCandidates(
     claimText: string,
     rawCandidates: RawRetrievedCandidate[],
-    options?: {
-      language?: Language;
-      uiLanguage?: Language;
-      queryExecuted?: string;
-      providerStatuses?: ProviderCollectionStatus[];
-      referenceYear?: number;
-      retrievedAt?: string;
-      reportId?: string;
-      createdAt?: string;
-    }
+    options?: VerifyFromCandidatesOptions
   ): EvidenceIntelligenceReport {
-    const claim = extractStructuredClaim(claimText, {
-      language: options?.language,
-    });
-    const reportLanguage: Language = options?.uiLanguage ?? claim.language;
-    const queryExecuted = options?.queryExecuted ?? claim.normalizedText;
-    const retrievedAt = options?.retrievedAt ?? new Date().toISOString();
-
-    const evidenceList = normalizeEvidenceBatch(rawCandidates, {
-      queryExecuted,
-      retrievedAt,
-    });
-
-    const credibilityAssessments = evidenceList.map((ev) =>
-      assessSourceCredibility(ev, claim, options?.referenceYear)
-    );
-
-    const { matches, clusters } = matchEvidenceToClaim(claim, evidenceList);
-    const contradictions = detectContradictions(claim, evidenceList, matches);
-    const evaluation = evaluateVerificationOutcome(
-      claim,
-      evidenceList,
-      credibilityAssessments,
-      matches,
-      clusters,
-      contradictions
-    );
-
-    return buildEvidenceIntelligenceReport({
-      id: options?.reportId ?? generateUuidV7(),
-      createdAt: options?.createdAt ?? new Date().toISOString(),
-      reportLanguage,
-      claim,
-      evidenceList,
-      credibilityAssessments,
-      matches,
-      clusters,
-      contradictions,
-      evaluation,
-      providerStatuses: options?.providerStatuses ?? [],
-      queryExecuted,
-    });
+    return this.core.verifyFromCandidates(claimText, rawCandidates, options);
   }
 
   /**
    * End-to-end Phase 1–3 verification pipeline over already-retrieved raw candidates
-   * (e.g. from `runDualGroundedSearch`). Avoids redundant live provider calls while
-   * connecting normalization, credibility, independence clustering, contradiction analysis,
-   * semantic/context/NLI reasoning, verdict synthesis, and bilingual report generation.
+   * (e.g. from `runDualGroundedSearch`).
    */
   public async verifyFromCandidatesAsync(
     claimText: string,
     rawCandidates: RawRetrievedCandidate[],
-    options?: {
-      language?: Language;
-      uiLanguage?: Language;
-      queryExecuted?: string;
-      providerStatuses?: ProviderCollectionStatus[];
-      referenceYear?: number;
-      retrievedAt?: string;
-      reportId?: string;
-      createdAt?: string;
-      enableSemanticReasoning?: boolean;
-    }
+    options?: VerifyFromCandidatesAsyncOptions
   ): Promise<EvidenceIntelligenceReport> {
-    const claim = extractStructuredClaim(claimText, {
-      language: options?.language,
-    });
-    const reportLanguage: Language = options?.uiLanguage ?? claim.language;
-    const queryExecuted = options?.queryExecuted ?? claim.normalizedText;
-    const retrievedAt = options?.retrievedAt ?? new Date().toISOString();
-
-    const evidenceList = normalizeEvidenceBatch(rawCandidates, {
-      queryExecuted,
-      retrievedAt,
-    });
-
-    const credibilityAssessments = evidenceList.map((ev) =>
-      assessSourceCredibility(ev, claim, options?.referenceYear)
-    );
-
-    const { matches, clusters } = matchEvidenceToClaim(claim, evidenceList);
-    const contradictions = detectContradictions(claim, evidenceList, matches);
-    const semanticReasoning = await this.reasoningOrchestrator.run(
-      claim,
-      evidenceList,
-      matches,
-      {
-        reportLanguage,
-        enableNliProvider: options?.enableSemanticReasoning,
-      }
-    );
-    const evaluation = evaluateVerificationOutcome(
-      claim,
-      evidenceList,
-      credibilityAssessments,
-      matches,
-      clusters,
-      contradictions,
-      semanticReasoning
-    );
-
-    return buildEvidenceIntelligenceReport({
-      id: options?.reportId ?? generateUuidV7(),
-      createdAt: options?.createdAt ?? new Date().toISOString(),
-      reportLanguage,
-      claim,
-      evidenceList,
-      credibilityAssessments,
-      matches,
-      clusters,
-      contradictions,
-      evaluation,
-      providerStatuses: options?.providerStatuses ?? [],
-      queryExecuted,
-      semanticReasoning,
-    });
+    return this.core.verifyFromCandidatesAsync(claimText, rawCandidates, options);
   }
 
   /**
-   * End-to-end Evidence Intelligence Verification with fault-isolated event, audit,
-   * and session history integration.
+   * End-to-end Evidence Intelligence Verification with fault-isolated event,
+   * and session history integration for HTTP callers.
    */
   public async verifyClaim(
     claimText: string,
@@ -241,7 +149,7 @@ export class EvidenceIntelligenceService {
   ): Promise<EvidenceIntelligenceReport> {
     const startedMs = Date.now();
     const correlationId = options?.correlationId ?? generateUuidV7();
-    const claim = extractStructuredClaim(claimText, {
+    const claim = this.core.extractClaim(claimText, {
       language: options?.language,
     });
     const reportLanguage: Language = options?.uiLanguage ?? claim.language;
@@ -261,61 +169,41 @@ export class EvidenceIntelligenceService {
           querySha256: hashForTelemetry(claim.originalText),
           language: claim.language,
           uiLanguage: reportLanguage,
-          modelUsed: 'evidence_intelligence_v1',
+          modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
         },
       });
     }
 
     try {
-      const collected = await this.collector.collect(claim, options);
-
-      const evidenceList = normalizeEvidenceBatch(collected.candidates, {
-        queryExecuted: collected.queryExecuted,
-        retrievedAt: collected.retrievedAt,
-      });
-
-      const credibilityAssessments = evidenceList.map((ev) =>
-        assessSourceCredibility(ev, claim, options?.referenceYear)
-      );
-
-      const { matches, clusters } = matchEvidenceToClaim(claim, evidenceList);
-      const contradictions = detectContradictions(claim, evidenceList, matches);
-      const semanticReasoning = await this.reasoningOrchestrator.run(
-        claim,
-        evidenceList,
-        matches,
+      const { report } = await this.core.verify(
         {
-          reportLanguage,
-          enableNliProvider: options?.enableSemanticReasoning,
+          claim: claimText,
+          language: options?.language,
+          uiLanguage: options?.uiLanguage,
+          options: {
+            providers: options?.providers,
+            englishKeywords: options?.englishKeywords,
+            banglaKeywords: options?.banglaKeywords,
+            includeCorpus: options?.includeCorpus,
+            corpusOptions: options?.corpusOptions,
+            verifyDois: options?.verifyDois,
+            maxResultsPerProvider: options?.maxResultsPerProvider,
+            maxTotalCandidates: options?.maxTotalCandidates,
+            referenceYear: options?.referenceYear,
+            enableSemanticReasoning: options?.enableSemanticReasoning,
+          },
+        },
+        {
+          requestId: options?.requestId,
+          correlationId,
+          callerKind: mapActorToCallerKind(actor.actorKind),
+          callerId: actor.identityId ?? actor.sessionId ?? 'system',
+          idempotencyKey: options?.idempotencyKey,
+          abortSignal: options?.abortSignal,
         }
       );
-      const evaluation = evaluateVerificationOutcome(
-        claim,
-        evidenceList,
-        credibilityAssessments,
-        matches,
-        clusters,
-        contradictions,
-        semanticReasoning
-      );
 
-      const report = buildEvidenceIntelligenceReport({
-        id: generateUuidV7(),
-        createdAt: new Date().toISOString(),
-        reportLanguage,
-        claim,
-        evidenceList,
-        credibilityAssessments,
-        matches,
-        clusters,
-        contradictions,
-        evaluation,
-        providerStatuses: collected.providerStatuses,
-        queryExecuted: collected.queryExecuted,
-        semanticReasoning,
-      });
-
-      // Fault-isolated persistence into existing investigation_history (migrations 001–008 unchanged)
+      // Fault-isolated persistence into existing investigation_history (migrations 001–009 unchanged)
       if (
         options?.persistHistory !== false &&
         this.historyService &&
@@ -355,7 +243,7 @@ export class EvidenceIntelligenceService {
             queryLength: claim.originalText.length,
             querySha256: hashForTelemetry(claim.originalText),
             language: report.reportLanguage,
-            modelUsed: 'evidence_intelligence_v1',
+            modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
             sourceCount: report.citations.length,
             assessment: report.legacyReport.assessment,
             durationMs: Date.now() - startedMs,
@@ -376,7 +264,7 @@ export class EvidenceIntelligenceService {
             queryLength: claim.originalText.length,
             querySha256: hashForTelemetry(claim.originalText),
             uiLanguage: reportLanguage,
-            modelUsed: 'evidence_intelligence_v1',
+            modelUsed: EVIDENCE_VERIFICATION_ENGINE_VERSION,
             durationMs: Date.now() - startedMs,
             errorCode: 'EVIDENCE_VERIFICATION_FAILED',
           },
@@ -410,7 +298,7 @@ export class EvidenceIntelligenceService {
         query: input.claim,
         ...(input.language ? { language: input.language } : {}),
         ...(input.uiLanguage ? { uiLanguage: input.uiLanguage } : {}),
-        mode: 'evidence_intelligence_v1',
+        mode: EVIDENCE_VERIFICATION_ENGINE_VERSION,
       },
     });
   }
