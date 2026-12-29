@@ -71,6 +71,8 @@ import {
   createApiOrchestrator,
   createApiUsageMeter,
   createOrchestratedApiRouter,
+  createPostgresApiUsageMeterBackend,
+  createPostgresTenantRateLimitBackend,
   createTenantEvidenceStore,
   createTenantRateLimiter,
   requestContextMiddleware,
@@ -333,10 +335,43 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       getEnv,
     });
 
-  const tenantRateLimiter =
-    options?.tenantRateLimiter ?? createTenantRateLimiter({ getEnv });
+  const usePostgresApiRuntime = Boolean(
+    options?.apiGatewayPostgresAdapter ||
+      (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim()
+  );
 
-  const usageMeter = options?.usageMeter ?? createApiUsageMeter();
+  const tenantRateLimiter =
+    options?.tenantRateLimiter ??
+    createTenantRateLimiter({
+      ...(usePostgresApiRuntime
+        ? {
+            backend: createPostgresTenantRateLimitBackend({
+              // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
+              // or options.apiControlPlanePostgresAdapter.
+              adapter: options?.apiGatewayPostgresAdapter,
+              enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
+              getEnv,
+            }),
+          }
+        : {}),
+      getEnv,
+    });
+
+  const usageMeter =
+    options?.usageMeter ??
+    createApiUsageMeter(
+      usePostgresApiRuntime
+        ? {
+            backend: createPostgresApiUsageMeterBackend({
+              // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
+              // or options.apiControlPlanePostgresAdapter.
+              adapter: options?.apiGatewayPostgresAdapter,
+              enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
+              getEnv,
+            }),
+          }
+        : undefined
+    );
 
   const apiAuthService =
     options?.apiAuthService ??
