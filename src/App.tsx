@@ -5,6 +5,7 @@ import { HistoryDrawer } from './components/HistoryDrawer';
 import { InvestigationReportView } from './components/InvestigationReportView';
 import { LoadingProgressView } from './components/LoadingProgressView';
 import { MethodologyView } from './components/MethodologyView';
+import { EvaluationDashboardView } from './components/EvaluationDashboardView';
 import { ProfileSheet, type VeriqUserPrefs } from './components/ProfileSheet';
 import { SearchResultsView } from './components/SearchResultsView';
 import { SearchWorkspace } from './components/SearchWorkspace';
@@ -1771,6 +1772,11 @@ export default function App() {
             uiLanguage={uiLanguage}
             onStartInvestigation={() => setActiveView('home')}
           />
+        ) : activeView === 'evaluation' ? (
+          <EvaluationDashboardView
+            uiLanguage={uiLanguage}
+            onBack={() => setActiveView('home')}
+          />
         ) : (
           <SearchWorkspace
             uiLanguage={uiLanguage}
@@ -1870,6 +1876,11 @@ export default function App() {
         onOpenMethodology={() => {
           setErrorState(null);
           setActiveView('methodology');
+          scrollChatTop();
+        }}
+        onOpenEvaluation={() => {
+          setErrorState(null);
+          setActiveView('evaluation');
           scrollChatTop();
         }}
         onToast={showToast}

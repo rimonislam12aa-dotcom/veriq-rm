@@ -74,13 +74,16 @@ BEGIN
     ),
     name TEXT NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 160),
     status TEXT NOT NULL DEFAULT 'active' CHECK (
-      status IN ('active', 'suspended', 'closed')
+      status IN ('active', 'suspended', 'offboarded')
     ),
     plan_tier TEXT NOT NULL DEFAULT 'pilot' CHECK (
       plan_tier IN ('pilot', 'newsroom', 'research', 'enterprise')
     ),
     rate_limit_rpm INTEGER NOT NULL DEFAULT 60 CHECK (rate_limit_rpm BETWEEN 1 AND 100000),
+    burst_limit INTEGER NOT NULL DEFAULT 15 CHECK (burst_limit BETWEEN 1 AND 100000),
+    concurrency_limit INTEGER NOT NULL DEFAULT 5 CHECK (concurrency_limit BETWEEN 1 AND 10000),
     daily_quota INTEGER NOT NULL DEFAULT 1000 CHECK (daily_quota BETWEEN 1 AND 10000000),
+    monthly_unit_quota INTEGER NOT NULL DEFAULT 30000 CHECK (monthly_unit_quota BETWEEN 1 AND 1000000000),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
@@ -99,23 +102,51 @@ BEGIN
       EXECUTE FUNCTION public.veriq_set_updated_at();
   END IF;
 
-  -- 2. Organization membership records (hashed email identifier; zero plaintext secrets)
+  -- 2. Organization membership records (internal user_id, external SSO subject, or hashed email; zero plaintext emails/secrets)
   CREATE TABLE IF NOT EXISTS public.organization_members (
     id UUID PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
     user_id UUID,
-    member_email_sha256 CHAR(64) NOT NULL CHECK (member_email_sha256 ~ '^[0-9a-f]{64}$'),
+    auth_provider TEXT CHECK (
+      auth_provider IS NULL OR auth_provider ~ '^[a-z0-9._-]{2,40}$'
+    ),
+    external_subject TEXT CHECK (
+      external_subject IS NULL OR length(btrim(external_subject)) BETWEEN 1 AND 255
+    ),
+    member_email_sha256 CHAR(64) CHECK (
+      member_email_sha256 IS NULL OR member_email_sha256 ~ '^[0-9a-f]{64}$'
+    ),
     display_name TEXT NOT NULL CHECK (length(btrim(display_name)) BETWEEN 1 AND 120),
     role TEXT NOT NULL DEFAULT 'member' CHECK (
-      role IN ('owner', 'admin', 'developer', 'member', 'viewer')
+      role IN ('owner', 'admin', 'developer', 'analyst', 'member', 'viewer')
     ),
     status TEXT NOT NULL DEFAULT 'active' CHECK (
       status IN ('invited', 'active', 'suspended', 'removed')
     ),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_organization_members_org_email_hash UNIQUE (organization_id, member_email_sha256)
+    CONSTRAINT chk_organization_members_external_identity_pair CHECK (
+      (auth_provider IS NULL AND external_subject IS NULL)
+      OR (auth_provider IS NOT NULL AND external_subject IS NOT NULL)
+    ),
+    CONSTRAINT chk_organization_members_identity_present CHECK (
+      user_id IS NOT NULL
+      OR external_subject IS NOT NULL
+      OR member_email_sha256 IS NOT NULL
+    )
   );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_organization_members_org_user
+    ON public.organization_members (organization_id, user_id)
+    WHERE user_id IS NOT NULL;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_organization_members_org_external_subject
+    ON public.organization_members (organization_id, auth_provider, external_subject)
+    WHERE auth_provider IS NOT NULL AND external_subject IS NOT NULL;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_organization_members_org_email_hash
+    ON public.organization_members (organization_id, member_email_sha256)
+    WHERE member_email_sha256 IS NOT NULL;
 
   CREATE INDEX IF NOT EXISTS idx_organization_members_org_status
     ON public.organization_members (organization_id, status, role);
@@ -138,7 +169,7 @@ BEGIN
     name TEXT NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 160),
     environment TEXT NOT NULL CHECK (environment IN ('live', 'test')),
     status TEXT NOT NULL DEFAULT 'active' CHECK (
-      status IN ('active', 'suspended', 'revoked')
+      status IN ('active', 'disabled')
     ),
     description TEXT CHECK (description IS NULL OR length(description) <= 500),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -189,6 +220,7 @@ BEGIN
     last_used_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_api_credentials_org_id UNIQUE (organization_id, id),
     CONSTRAINT fk_api_credentials_org_consumer
       FOREIGN KEY (organization_id, consumer_id)
       REFERENCES public.api_consumers(organization_id, id)
@@ -204,8 +236,8 @@ BEGIN
     CONSTRAINT chk_api_credentials_not_self_rotated CHECK (
       rotated_from_id IS NULL OR rotated_from_id <> id
     ),
-    CONSTRAINT chk_api_credentials_grace_only_when_rotated CHECK (
-      grace_expires_at IS NULL OR rotated_from_id IS NOT NULL
+    CONSTRAINT chk_api_credentials_grace_window CHECK (
+      grace_expires_at IS NULL OR grace_expires_at > created_at
     ),
     CONSTRAINT chk_api_credentials_expiry CHECK (
       expires_at IS NULL OR expires_at > created_at

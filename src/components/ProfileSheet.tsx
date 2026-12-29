@@ -34,6 +34,7 @@ interface ProfileSheetProps {
   onClearHistory: () => void;
   onCopyAllChats?: () => void;
   onOpenMethodology: () => void;
+  onOpenEvaluation: () => void;
   onToast: (message: string) => void;
 }
 
@@ -57,6 +58,7 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
   onClearHistory,
   onCopyAllChats,
   onOpenMethodology,
+  onOpenEvaluation,
   onToast,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -501,6 +503,16 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
                 }}
               >
                 <span>{isBn ? 'পদ্ধতি (Methodology)' : 'Methodology'}</span>
+              </button>
+              <button
+                type="button"
+                className="veriq-set text-emerald-400 font-semibold"
+                onClick={() => {
+                  onClose();
+                  onOpenEvaluation();
+                }}
+              >
+                <span>{isBn ? 'মূল্যায়ন ড্যাশবোর্ড (Evaluation)' : 'Live Evaluation Dashboard'}</span>
               </button>
               <button type="button" className="veriq-set" onClick={handleCopyAllChats}>
                 <span>{isBn ? 'সব চ্যাট কপি করুন' : 'Copy all chats'}</span>

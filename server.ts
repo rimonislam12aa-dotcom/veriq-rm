@@ -72,6 +72,7 @@ import {
   type ApiIdempotencyStore,
   type ApiOrchestrator,
 } from './server/services/api/index.js';
+import { createEvaluationApiRouter } from './server/evaluationApiRoutes.js';
 import {
   createUnifiedVerificationWorkflow,
   type UnifiedVerificationWorkflow,
@@ -572,6 +573,9 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       heavyLimiter: heavyEndpointLimiter,
     })
   );
+
+  // Live Evaluation Benchmark API (/api/v1/evaluation/*)
+  app.use('/api/v1/evaluation', createEvaluationApiRouter());
 
   // Intelligent Web Search mode (uses lighter search model + smart cache)
   app.post('/api/search', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
