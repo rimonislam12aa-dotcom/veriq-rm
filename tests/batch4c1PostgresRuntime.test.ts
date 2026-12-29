@@ -156,13 +156,17 @@ function createMockPostgresRuntimeAdapter(options?: {
       return { rows: [{ ok: 1 } as unknown as T], rowCount: 1 };
     }
 
+    if (/^SET LOCAL\s+(?:statement_timeout|lock_timeout)\s*=\s*\d+;$/i.test(sql.trim())) {
+      return { rows: [], rowCount: 0 };
+    }
+
     if (sql.includes('pg_advisory_xact_lock')) {
       return { rows: [], rowCount: 0 };
     }
 
     if (sql === SQL_CLEANUP_EXPIRED_LEASES) {
-      const [orgId, env, nowIso, limit] = params as [string, string, string, number];
-      const nowMs = Date.parse(nowIso);
+      const [orgId, env, limit] = params as [string, string, number];
+      const nowMs = Date.now();
       const expired = state.leases
         .filter(
           (l) =>
@@ -178,8 +182,8 @@ function createMockPostgresRuntimeAdapter(options?: {
     }
 
     if (sql === SQL_COUNT_ACTIVE_LEASES) {
-      const [orgId, env, nowIso] = params as [string, string, string];
-      const nowMs = Date.parse(nowIso);
+      const [orgId, env] = params as [string, string];
+      const nowMs = Date.now();
       const active = state.leases.filter(
         (l) =>
           l.organization_id === orgId &&
@@ -246,23 +250,23 @@ function createMockPostgresRuntimeAdapter(options?: {
     }
 
     if (sql === SQL_INSERT_CONCURRENCY_LEASE) {
-      const [id, orgId, env, credId, leaseOwner, expiresAt, createdAt] = params as [
+      const [id, orgId, env, credId, leaseOwner, leaseTtlMs] = params as [
         string,
         string,
         string,
         string,
         string | null,
-        string,
-        string,
+        number,
       ];
+      const nowMs = Date.now();
       state.leases.push({
         id,
         organization_id: orgId,
         environment: env,
         credential_id: credId,
         lease_owner: leaseOwner,
-        expires_at: expiresAt,
-        created_at: createdAt,
+        expires_at: new Date(nowMs + leaseTtlMs).toISOString(),
+        created_at: new Date(nowMs).toISOString(),
       });
       return { rows: [], rowCount: 1 };
     }
@@ -390,8 +394,17 @@ function createMockPostgresRuntimeAdapter(options?: {
     }
 
     if (sql.includes('DELETE FROM public.api_rate_limit_buckets')) {
-      const [orgId, env, nowIso, limit] = params as [string, string, string, number];
-      const nowMs = Date.parse(nowIso);
+      const nowMs = Date.now();
+      if (params.length === 1) {
+        const [limit] = params as [number];
+        const expired = state.buckets
+          .filter((b) => Date.parse(b.window_end) <= nowMs)
+          .slice(0, limit);
+        const dropSet = new Set(expired);
+        state.buckets = state.buckets.filter((b) => !dropSet.has(b));
+        return { rows: [], rowCount: expired.length };
+      }
+      const [orgId, env, limit] = params as [string, string, number];
       const expired = state.buckets
         .filter(
           (b) =>

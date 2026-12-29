@@ -454,19 +454,23 @@ export function createApiCredentialAdminRouter(
       req.query.environment === 'live' || req.query.environment === 'test'
         ? req.query.environment
         : undefined;
-    const summary = options.usageMeter
-      ? options.usageMeter.getSummary(req.params.organizationId, environment)
-      : {
-          organizationId: req.params.organizationId.toLowerCase(),
-          environment: environment ?? 'all',
-          totalRequests: 0,
-          totalUnits: 0,
-          errorCount: 0,
-          byEndpoint: {},
-          lastRequestAt: null,
-          billingStatus: 'PENDING' as const,
-        };
-    return sendSuccess(res, summary, { ctx });
+    try {
+      const summary = options.usageMeter
+        ? await options.usageMeter.getSummaryAsync(req.params.organizationId, environment)
+        : {
+            organizationId: req.params.organizationId.toLowerCase(),
+            environment: environment ?? 'all',
+            totalRequests: 0,
+            totalUnits: 0,
+            errorCount: 0,
+            byEndpoint: {},
+            lastRequestAt: null,
+            billingStatus: 'PENDING' as const,
+          };
+      return sendSuccess(res, summary, { ctx });
+    } catch (err) {
+      return sendError(res, err, { ctx });
+    }
   });
 
   return router;

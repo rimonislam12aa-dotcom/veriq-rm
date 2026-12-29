@@ -19,7 +19,7 @@ import {
 import { redactSensitiveText } from '../../redaction.js';
 import { assertValidUuid, generateUuidV7, isValidUuid } from '../idGenerator.js';
 import { isValidSessionTokenFormat } from '../sessionToken.js';
-import { ValidationError } from './apiError.js';
+import { ConflictError, ValidationError } from './apiError.js';
 
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key' as const;
 export const IDEMPOTENCY_REPLAY_HEADER = 'X-VERIQ-Idempotency-Replayed' as const;
@@ -90,6 +90,8 @@ export interface BeginIdempotencyInput {
   ownerSessionId?: string | null;
   ownerOrganizationId?: string | null;
   credentialId?: string | null;
+  /** Optional API environment ('live' | 'test') to isolate org-scoped idempotency namespaces on schema 012. */
+  environment?: 'live' | 'test' | null;
   httpMethod: HttpIdempotencyMethod;
   endpoint: string;
   idempotencyKey: string;
@@ -353,6 +355,57 @@ function parseJsonObject<T extends Record<string, unknown>>(val: unknown): T | n
   return null;
 }
 
+const ENV_SCOPED_ENDPOINT_PREFIX_RE = /^env:(?:live|test):/;
+
+export function scopeIdempotencyEndpointForStorage(
+  endpoint: string,
+  ownerOrganizationId: string | null,
+  environment: 'live' | 'test' | null
+): string {
+  if (!ownerOrganizationId || (environment !== 'live' && environment !== 'test')) {
+    return endpoint;
+  }
+  const clean = endpoint.replace(ENV_SCOPED_ENDPOINT_PREFIX_RE, '');
+  const prefix = `env:${environment}:`;
+  const maxEndpointLen = 200 - prefix.length;
+  if (clean.length <= maxEndpointLen) {
+    return `${prefix}${clean}`;
+  }
+  // Deterministically hash overly long endpoints so environment prefix + uniqueness both fit <= 200 chars
+  const digest = crypto.createHash('sha256').update(clean, 'utf8').digest('hex').slice(0, 16);
+  const keep = Math.max(1, maxEndpointLen - digest.length - 1);
+  return `${prefix}${clean.slice(0, keep)}#${digest}`;
+}
+
+export function unscopeIdempotencyEndpoint(storedEndpoint: string): string {
+  return String(storedEndpoint).replace(ENV_SCOPED_ENDPOINT_PREFIX_RE, '');
+}
+
+/**
+ * Note on Batch 4C.3.1 legacy compatibility under Schema 012 + Role 006:
+ * `public.api_idempotency_keys` (migration 012) has no `environment` column, and
+ * `veriq_api_history` (role 005/006) intentionally has ZERO SELECT privileges on
+ * `public.api_credentials` / `public.api_consumers` / `public.organizations`.
+ * However, under schema 011 (`fk_api_credentials_org_consumer_env`), each non-null
+ * `credential_id` belongs immutably to a single `(organization_id, environment)`.
+ * Matching `credential_id` therefore proves same-environment provenance without
+ * privileged table joins, whereas null or mismatched `credential_id` must fail
+ * closed until Migration 014 backfills `environment`.
+ */
+function isSameIdempotencyCredential(
+  incomingCredentialId: string | null,
+  existingCredentialId: unknown
+): boolean {
+  if (!incomingCredentialId) return false;
+  if (typeof existingCredentialId !== 'string' || !existingCredentialId.trim()) {
+    return false;
+  }
+  return (
+    incomingCredentialId.trim().toLowerCase() ===
+    existingCredentialId.trim().toLowerCase()
+  );
+}
+
 function mapIdempotencyRow(row: Record<string, unknown>): ApiIdempotencyRecord {
   const parsedBody = parseJsonObject<Record<string, unknown>>(row.response_body_json);
   const parsedHeaders = parseJsonObject<Record<string, string>>(row.response_headers_json);
@@ -362,7 +415,7 @@ function mapIdempotencyRow(row: Record<string, unknown>): ApiIdempotencyRecord {
     ownerOrganizationId: row.owner_organization_id ? String(row.owner_organization_id) : null,
     credentialId: row.credential_id ? String(row.credential_id) : null,
     httpMethod: String(row.http_method).toUpperCase() as HttpIdempotencyMethod,
-    endpoint: String(row.endpoint),
+    endpoint: unscopeIdempotencyEndpoint(String(row.endpoint)),
     idempotencyKey: String(row.idempotency_key),
     requestHash: String(row.request_hash),
     status: String(row.status) as ApiIdempotencyStatus,
@@ -437,13 +490,30 @@ function validateBeginInput(input: BeginIdempotencyInput): {
   ownerSessionId: string | null;
   ownerOrganizationId: string | null;
   credentialId: string | null;
+  environment: 'live' | 'test' | null;
   httpMethod: HttpIdempotencyMethod;
   endpoint: string;
+  legacyEndpoint: string | null;
   idempotencyKey: string;
   requestHash: string;
   ttlMs: number;
 } {
   const owner = resolveIdempotencyOwnerXor(input);
+  let environment: 'live' | 'test' | null = null;
+  if (input.environment !== undefined && input.environment !== null) {
+    if (input.environment !== 'live' && input.environment !== 'test') {
+      throw new ValidationError('Invalid environment for idempotency.', {
+        code: 'INVALID_IDEMPOTENCY_ENVIRONMENT',
+      });
+    }
+    if (!owner.ownerOrganizationId) {
+      throw new ValidationError(
+        'environment cannot be set on session-owned idempotency records.',
+        { code: 'INVALID_IDEMPOTENCY_OWNER' }
+      );
+    }
+    environment = input.environment;
+  }
   const httpMethod = String(input.httpMethod).toUpperCase() as HttpIdempotencyMethod;
   if (
     httpMethod !== 'POST' &&
@@ -455,12 +525,24 @@ function validateBeginInput(input: BeginIdempotencyInput): {
       code: 'INVALID_IDEMPOTENCY_METHOD',
     });
   }
-  const endpoint = String(input.endpoint ?? '').trim();
-  if (!endpoint || endpoint.length > 200) {
+  const rawEndpoint = String(input.endpoint ?? '').trim();
+  if (!rawEndpoint || rawEndpoint.length > 200) {
     throw new ValidationError('Invalid endpoint for idempotency.', {
       code: 'INVALID_IDEMPOTENCY_ENDPOINT',
     });
   }
+  const cleanEndpoint = rawEndpoint.replace(ENV_SCOPED_ENDPOINT_PREFIX_RE, '');
+  const endpoint = scopeIdempotencyEndpointForStorage(
+    rawEndpoint,
+    owner.ownerOrganizationId,
+    environment
+  );
+  const legacyEndpoint =
+    owner.ownerOrganizationId &&
+    (environment === 'live' || environment === 'test') &&
+    endpoint !== cleanEndpoint
+      ? cleanEndpoint
+      : null;
   const idempotencyKey = String(input.idempotencyKey ?? '').trim();
   if (!SAFE_IDEMPOTENCY_KEY_RE.test(idempotencyKey) || isValidSessionTokenFormat(idempotencyKey)) {
     throw new ValidationError('Invalid Idempotency-Key header format.', {
@@ -476,8 +558,10 @@ function validateBeginInput(input: BeginIdempotencyInput): {
   const ttlMs = Math.max(1_000, Math.floor(input.ttlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS));
   return {
     ...owner,
+    environment,
     httpMethod,
     endpoint,
+    legacyEndpoint,
     idempotencyKey,
     requestHash,
     ttlMs,
@@ -723,6 +807,88 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
           .get(newId) as Record<string, unknown>;
         this.db.exec('COMMIT;');
         return { outcome: 'acquired', record: mapIdempotencyRow(reclaimed) };
+      }
+
+      if (isOrg && valid.legacyEndpoint) {
+        const legacyExisting = this.db
+          .prepare(
+            `
+            SELECT * FROM api_idempotency_keys
+            WHERE owner_organization_id = ? AND owner_session_id IS NULL
+              AND http_method = ? AND endpoint = ? AND idempotency_key = ?
+            LIMIT 1;
+            `
+          )
+          .get(
+            valid.ownerOrganizationId!,
+            valid.httpMethod,
+            valid.legacyEndpoint,
+            valid.idempotencyKey
+          ) as Record<string, unknown> | undefined;
+
+        if (legacyExisting) {
+          const legacyExpiresMs = Date.parse(String(legacyExisting.expires_at ?? ''));
+          const legacyExpired = !Number.isFinite(legacyExpiresMs) || legacyExpiresMs <= nowMs;
+          if (!legacyExpired) {
+            if (!isSameIdempotencyCredential(valid.credentialId, legacyExisting.credential_id)) {
+              throw new ConflictError(
+                'Legacy unprefixed idempotency record cannot be safely verified across environments without schema migration 014.',
+                { code: 'IDEMPOTENCY_LEGACY_SCOPE_AMBIGUOUS' }
+              );
+            }
+            const legacyHash = String(legacyExisting.request_hash);
+            if (legacyHash !== valid.requestHash) {
+              this.db.exec('COMMIT;');
+              return { outcome: 'conflict', existingHash: legacyHash };
+            }
+            const legacyStatus = String(legacyExisting.status);
+            const legacyRetryable = Number(legacyExisting.retryable ?? 0) === 1;
+            if (legacyStatus === 'in_progress') {
+              this.db.exec('COMMIT;');
+              return { outcome: 'in_progress', record: mapIdempotencyRow(legacyExisting) };
+            }
+            if (legacyStatus === 'completed' || (legacyStatus === 'failed' && !legacyRetryable)) {
+              this.db.exec('COMMIT;');
+              return { outcome: 'replay', record: mapIdempotencyRow(legacyExisting) };
+            }
+
+            // Retryable legacy record owned by the same credential -> reclaim atomically
+            this.db
+              .prepare(
+                `
+                UPDATE api_idempotency_keys
+                SET id = ?,
+                    credential_id = ?,
+                    status = 'in_progress',
+                    response_status_code = NULL,
+                    response_body_json = NULL,
+                    response_headers_json = NULL,
+                    failure_code = NULL,
+                    retryable = 0,
+                    response_too_large = 0,
+                    expires_at = ?,
+                    created_at = ?,
+                    updated_at = ?,
+                    completed_at = NULL
+                WHERE id = ? AND owner_organization_id = ? AND owner_session_id IS NULL;
+                `
+              )
+              .run(
+                newId,
+                valid.credentialId,
+                expiresIso,
+                nowIso,
+                nowIso,
+                String(legacyExisting.id),
+                valid.ownerOrganizationId!
+              );
+            const reclaimedLegacy = this.db
+              .prepare('SELECT * FROM api_idempotency_keys WHERE id = ? LIMIT 1;')
+              .get(newId) as Record<string, unknown>;
+            this.db.exec('COMMIT;');
+            return { outcome: 'acquired', record: mapIdempotencyRow(reclaimedLegacy) };
+          }
+        }
       }
 
       this.db
@@ -978,6 +1144,100 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
       const nowIso = new Date(nowMs).toISOString();
       const expiresIso = new Date(nowMs + valid.ttlMs).toISOString();
       const recordId = generateUuidV7();
+
+      if (isOrg && valid.legacyEndpoint) {
+        const legacyProbe = await adapter.query(
+          `
+          SELECT * FROM public.api_idempotency_keys
+          WHERE owner_organization_id = $1::uuid
+            AND owner_session_id IS NULL
+            AND http_method = $2
+            AND endpoint IN ($3, $4)
+            AND idempotency_key = $5
+          LIMIT 2;
+          `,
+          [
+            valid.ownerOrganizationId,
+            valid.httpMethod,
+            valid.endpoint,
+            valid.legacyEndpoint,
+            valid.idempotencyKey,
+          ]
+        );
+        const prefixedRow = legacyProbe.rows.find(
+          (row) => String(row.endpoint) === valid.endpoint
+        );
+        if (!prefixedRow) {
+          const legacyRow = legacyProbe.rows.find(
+            (row) => String(row.endpoint) === valid.legacyEndpoint
+          );
+          if (legacyRow) {
+            const legacyExpiresMs = Date.parse(String(legacyRow.expires_at ?? ''));
+            const legacyExpired = !Number.isFinite(legacyExpiresMs) || legacyExpiresMs <= nowMs;
+            if (!legacyExpired) {
+              if (!isSameIdempotencyCredential(valid.credentialId, legacyRow.credential_id)) {
+                throw new ConflictError(
+                  'Legacy unprefixed idempotency record cannot be safely verified across environments without schema migration 014.',
+                  { code: 'IDEMPOTENCY_LEGACY_SCOPE_AMBIGUOUS' }
+                );
+              }
+              const legacyHash = String(legacyRow.request_hash);
+              if (legacyHash !== valid.requestHash) {
+                return { outcome: 'conflict', existingHash: legacyHash };
+              }
+              const legacyStatus = String(legacyRow.status);
+              const legacyRetryable = Boolean(legacyRow.retryable);
+              if (legacyStatus === 'in_progress') {
+                return { outcome: 'in_progress', record: mapIdempotencyRow(legacyRow) };
+              }
+              if (legacyStatus === 'completed' || (legacyStatus === 'failed' && !legacyRetryable)) {
+                return { outcome: 'replay', record: mapIdempotencyRow(legacyRow) };
+              }
+              const reclaimedLegacy = await adapter.query(
+                `
+                UPDATE public.api_idempotency_keys
+                SET id = $1::uuid,
+                    credential_id = $2::uuid,
+                    status = 'in_progress',
+                    response_status_code = NULL,
+                    response_body_json = NULL,
+                    response_headers_json = NULL,
+                    failure_code = NULL,
+                    retryable = FALSE,
+                    response_too_large = FALSE,
+                    expires_at = $3::timestamptz,
+                    created_at = $4::timestamptz,
+                    updated_at = $4::timestamptz,
+                    completed_at = NULL
+                WHERE id = $5::uuid
+                  AND owner_organization_id = $6::uuid
+                  AND owner_session_id IS NULL
+                  AND request_hash = $7
+                  AND status = 'failed'
+                  AND retryable = TRUE
+                RETURNING *;
+                `,
+                [
+                  recordId,
+                  valid.credentialId,
+                  expiresIso,
+                  nowIso,
+                  String(legacyRow.id),
+                  valid.ownerOrganizationId,
+                  valid.requestHash,
+                ]
+              );
+              if (reclaimedLegacy.rows[0]) {
+                return {
+                  outcome: 'acquired',
+                  record: mapIdempotencyRow(reclaimedLegacy.rows[0]),
+                };
+              }
+              continue;
+            }
+          }
+        }
+      }
 
       const claimed = isOrg
         ? await adapter.query(

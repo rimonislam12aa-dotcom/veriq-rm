@@ -110,7 +110,11 @@ import {
   ALLOWED_TENANT_EVIDENCE_ASSESSMENTS,
   type TenantEvidenceStore,
 } from './apiTenantStore.js';
-import type { ApiUsageMeter, TenantRateLimiter } from './apiRateLimit.js';
+import {
+  normalizeUsageEventIdempotencyKey,
+  type ApiUsageMeter,
+  type TenantRateLimiter,
+} from './apiRateLimit.js';
 import {
   API_DURATION_HEADER,
   API_VERSION_HEADER,
@@ -138,6 +142,7 @@ export interface ApiOrchestratorDependencies {
   usageMeter?: ApiUsageMeter | null;
   runSearch?: typeof runIntelligentWebSearchWithMeta;
   runInvestigate?: typeof runEvidenceInvestigationWithMeta;
+  onShutdownCleanup?: () => void | Promise<void>;
   getEnv?: () => NodeJS.ProcessEnv;
 }
 
@@ -179,9 +184,11 @@ export class ApiOrchestrator {
   public readonly usageMeter: ApiUsageMeter | null;
   private readonly runSearchFn: typeof runIntelligentWebSearchWithMeta;
   private readonly runInvestigateFn: typeof runEvidenceInvestigationWithMeta;
+  private readonly onShutdownCleanup?: () => void | Promise<void>;
   private readonly getEnv: () => NodeJS.ProcessEnv;
   private inFlightRequests = 0;
   private isShuttingDown = false;
+  private shutdownPromise: Promise<void> | null = null;
 
   constructor(deps: ApiOrchestratorDependencies) {
     this.identityService = deps.identityService;
@@ -214,6 +221,7 @@ export class ApiOrchestrator {
     this.tenantEvidenceStore = deps.tenantEvidenceStore ?? null;
     this.tenantRateLimiter = deps.tenantRateLimiter ?? null;
     this.usageMeter = deps.usageMeter ?? null;
+    this.onShutdownCleanup = deps.onShutdownCleanup;
     this.getEnv = deps.getEnv ?? (() => process.env);
   }
 
@@ -930,7 +938,13 @@ export class ApiOrchestrator {
       });
 
       const ownerArgs = ownerOrganizationId
-        ? { ownerOrganizationId, credentialId }
+        ? {
+            ownerOrganizationId,
+            credentialId,
+            ...(ctx?.apiPrincipal?.environment
+              ? { environment: ctx.apiPrincipal.environment }
+              : {}),
+          }
         : { ownerSessionId };
 
       let beginOutcome: IdempotencyBeginResult;
@@ -1587,33 +1601,48 @@ export class ApiOrchestrator {
   ): () => Promise<void> {
     const timeoutMs = options?.timeoutMs ?? 10_000;
 
-    return async (): Promise<void> => {
-      if (this.isShuttingDown) return;
+    return (): Promise<void> => {
+      if (this.shutdownPromise) {
+        return this.shutdownPromise;
+      }
       this.isShuttingDown = true;
 
-      try {
-        await this.jobService.stopWorker();
-      } catch {
-        // Ignore job worker stop failures
-      }
-
-      // Allow in-flight requests to complete up to timeoutMs
-      const deadline = Date.now() + timeoutMs;
-      while (this.inFlightRequests > 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-
-      if (options?.onShutdown) {
+      this.shutdownPromise = (async () => {
         try {
-          await options.onShutdown();
+          await this.jobService.stopWorker();
         } catch {
-          // Suppress onShutdown errors
+          // Ignore job worker stop failures
         }
-      }
 
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
+        // Allow in-flight requests to complete up to timeoutMs
+        const deadline = Date.now() + timeoutMs;
+        while (this.inFlightRequests > 0 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+
+        // Release owned distributed runtime loops and DB pools after requests drain
+        if (this.onShutdownCleanup) {
+          try {
+            await this.onShutdownCleanup();
+          } catch {
+            // Suppress runtime cleanup errors
+          }
+        }
+
+        if (options?.onShutdown) {
+          try {
+            await options.onShutdown();
+          } catch {
+            // Suppress onShutdown errors
+          }
+        }
+
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      })();
+
+      return this.shutdownPromise;
     };
   }
 }
@@ -1672,12 +1701,15 @@ export function createOrchestratedApiRouter(
         const normalizedPath = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl || '/';
         const rawIdemHeader = req.headers['idempotency-key'];
         const idemKey = Array.isArray(rawIdemHeader) ? rawIdemHeader[0] : rawIdemHeader;
-        const eventIdempotencyKey =
+        const rawEventIdempotencyKey =
           idemKey && typeof idemKey === 'string' && idemKey.trim()
             ? `${ctx.apiPrincipal.credentialId}:${req.method}:${normalizedPath}:${idemKey.trim()}`
             : ctx.correlationId
               ? `${ctx.apiPrincipal.credentialId}:${req.method}:${normalizedPath}:${ctx.correlationId}`
               : undefined;
+        const eventIdempotencyKey = rawEventIdempotencyKey
+          ? normalizeUsageEventIdempotencyKey(rawEventIdempotencyKey)
+          : undefined;
         meter.record({
           principal: ctx.apiPrincipal,
           endpoint: normalizedPath,

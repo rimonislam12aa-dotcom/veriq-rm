@@ -1,8 +1,26 @@
+import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { ApiCredentialPrincipal, ApiEnvironment } from './apiAuth.js';
 import { RateLimitError, ServiceUnavailableError } from './apiError.js';
 import { sendError } from './apiResponse.js';
 import { getRequestContext } from './requestContext.js';
+
+export const MAX_USAGE_EVENT_IDEMPOTENCY_KEY_LENGTH = 160;
+
+/**
+ * Normalizes a usage-event idempotency key to <= 160 characters without truncation
+ * collisions. Keys exceeding 160 characters are deterministically hashed with SHA-256.
+ */
+export function normalizeUsageEventIdempotencyKey(raw: string | undefined | null): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= MAX_USAGE_EVENT_IDEMPOTENCY_KEY_LENGTH) {
+    return trimmed;
+  }
+  const digest = crypto.createHash('sha256').update(trimmed, 'utf8').digest('hex');
+  return `sha256:${digest}`;
+}
 
 export interface TenantRateLimitDecision {
   allowed: boolean;
@@ -47,6 +65,8 @@ export interface TenantRateLimitAcquireContext {
   credentialId: string;
   /** Optional per-credential RPM ceiling enforced in addition to the tenant/environment bucket. */
   credentialRpmLimit?: number;
+  /** Optional cancellation signal fired if the caller times out before acquisition finishes. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -70,6 +90,7 @@ export interface TenantRateLimitBackend {
     nowMs: number,
     context?: TenantRateLimitAcquireContext
   ): TenantRateLimitDecision | Promise<TenantRateLimitDecision>;
+  close?(): void | Promise<void>;
 }
 
 export interface TenantRateLimiterOptions {
@@ -190,6 +211,10 @@ function nextUtcMidnightMs(nowMs: number): number {
  */
 export class TenantRateLimiter {
   private readonly buckets = new Map<string, TenantBucket>();
+  private readonly credentialMinuteBuckets = new Map<
+    string,
+    { windowStartMs: number; count: number }
+  >();
   private readonly backend: TenantRateLimitBackend | null;
   private readonly backendTimeoutMs: number;
   private readonly explicitRequireDistributed: boolean | undefined;
@@ -199,6 +224,7 @@ export class TenantRateLimiter {
   private readonly maxTrackedBuckets: number;
   private readonly liveOverrides?: TenantEnvironmentPolicyOverrides;
   private readonly testOverrides?: TenantEnvironmentPolicyOverrides;
+  private closePromise: Promise<void> | null = null;
 
   constructor(options?: TenantRateLimiterOptions) {
     this.backend = options?.backend ?? null;
@@ -213,6 +239,18 @@ export class TenantRateLimiter {
     this.maxTrackedBuckets = Math.max(100, options?.maxTrackedBuckets ?? 10_000);
     this.liveOverrides = options?.liveOverrides;
     this.testOverrides = options?.testOverrides;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    this.closePromise = Promise.resolve().then(async () => {
+      if (this.backend && typeof this.backend.close === 'function') {
+        await this.backend.close();
+      }
+    });
+    return this.closePromise;
   }
 
   private requiresDistributedBackend(): boolean {
@@ -231,6 +269,10 @@ export class TenantRateLimiter {
       distributed: false,
       distributedEnforcementStatus: 'PENDING_SHARED_BACKEND',
     };
+  }
+
+  public getBackend(): TenantRateLimitBackend | null {
+    return this.backend;
   }
 
   public async healthCheck(): Promise<TenantRateLimitBackendHealth> {
@@ -301,6 +343,7 @@ export class TenantRateLimiter {
     const overrides =
       principal.environment === 'test' ? this.testOverrides : this.liveOverrides;
     const limits = resolveEffectiveLimits(principal, overrides);
+    const abortController = new AbortController();
     const context: TenantRateLimitAcquireContext = {
       organizationId: principal.organizationId,
       environment: principal.environment,
@@ -308,13 +351,44 @@ export class TenantRateLimiter {
       ...(this.credentialRpmCap !== undefined
         ? { credentialRpmLimit: Math.min(limits.rpm, this.credentialRpmCap) }
         : {}),
+      signal: abortController.signal,
     };
 
+    const safeTimeout = Math.max(25, Math.min(Math.floor(this.backendTimeoutMs), 30_000));
+    let outerTimedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const backendPromise = Promise.resolve().then(() =>
+      this.backend!.checkAndAcquire(bucketKey, limits, nowMs, context)
+    );
+
+    // Guarantee any late-resolving decision after caller timeout immediately releases its lease.
+    void backendPromise.then(
+      (lateDecision) => {
+        if (outerTimedOut && lateDecision?.allowed) {
+          wrapSafeRelease(lateDecision.release)();
+        }
+      },
+      () => {
+        // Swallow rejected backend promise here; main race handles caller error propagation.
+      }
+    );
+
     try {
-      const decision = await withBackendTimeout(
-        () => this.backend!.checkAndAcquire(bucketKey, limits, nowMs, context),
-        this.backendTimeoutMs
-      );
+      const decision = await Promise.race([
+        backendPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            outerTimedOut = true;
+            const timeoutErr = new ServiceUnavailableError(
+              'Rate-limit backend timed out; request rejected to fail closed.',
+              { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+            );
+            abortController.abort(timeoutErr);
+            reject(timeoutErr);
+          }, safeTimeout);
+          timer.unref?.();
+        }),
+      ]);
       return {
         ...decision,
         release: wrapSafeRelease(decision.release),
@@ -328,6 +402,8 @@ export class TenantRateLimiter {
         'Rate-limit backend unavailable; request rejected to fail closed.',
         { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
       );
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -423,10 +499,53 @@ export class TenantRateLimiter {
       };
     }
 
+    const credCap =
+      this.credentialRpmCap !== undefined
+        ? Math.min(limits.rpm, this.credentialRpmCap)
+        : undefined;
+    let credBucket: { windowStartMs: number; count: number } | undefined;
+    if (credCap !== undefined) {
+      const credKey = `${principal.credentialId}:${principal.environment}`;
+      credBucket = this.credentialMinuteBuckets.get(credKey);
+      if (!credBucket) {
+        if (this.credentialMinuteBuckets.size >= this.maxTrackedBuckets) {
+          for (const [k, v] of this.credentialMinuteBuckets.entries()) {
+            if (nowMs - v.windowStartMs >= 60_000) {
+              this.credentialMinuteBuckets.delete(k);
+            }
+          }
+          if (this.credentialMinuteBuckets.size >= this.maxTrackedBuckets) {
+            const oldestKey = this.credentialMinuteBuckets.keys().next().value;
+            if (oldestKey !== undefined) this.credentialMinuteBuckets.delete(oldestKey);
+          }
+        }
+        credBucket = { windowStartMs: nowMs, count: 0 };
+        this.credentialMinuteBuckets.set(credKey, credBucket);
+      } else if (nowMs - credBucket.windowStartMs >= 60_000) {
+        credBucket.windowStartMs = nowMs;
+        credBucket.count = 0;
+      }
+      if (credBucket.count >= credCap) {
+        const resetMs = credBucket.windowStartMs + 60_000;
+        return {
+          allowed: false,
+          reason: 'rpm_exceeded',
+          limit: credCap,
+          remaining: 0,
+          resetAtIso: new Date(resetMs).toISOString(),
+          retryAfterSec: Math.max(1, Math.ceil((resetMs - nowMs) / 1000)),
+          release: noop,
+        };
+      }
+    }
+
     bucket.minuteCount += 1;
     bucket.burstCount += 1;
     bucket.dailyCount += 1;
     bucket.inFlight += 1;
+    if (credBucket) {
+      credBucket.count += 1;
+    }
 
     let released = false;
     const release = () => {
@@ -547,6 +666,7 @@ export interface ApiUsageMeterBackend {
     organizationId: string,
     environment?: ApiEnvironment
   ): ApiUsageSummary | Promise<ApiUsageSummary>;
+  close?(): void | Promise<void>;
 }
 
 export interface ApiUsageMeterOptions {
@@ -581,15 +701,29 @@ export class ApiUsageMeter {
     }
   >();
   private readonly seenIdempotencyKeys = new Set<string>();
+  private readonly inFlightIdempotencyKeys = new Set<string>();
   private readonly idempotencyRing: string[] = [];
   private readonly maxDedupeKeys: number;
   private readonly onUsageEvent?: (event: ApiUsageEvent) => void | Promise<void>;
   private readonly backend: ApiUsageMeterBackend | null;
+  private closePromise: Promise<void> | null = null;
 
   constructor(options?: ApiUsageMeterOptions) {
     this.maxDedupeKeys = Math.max(100, Math.min(options?.maxDedupeKeys ?? 10_000, 100_000));
     this.onUsageEvent = options?.onUsageEvent;
     this.backend = options?.backend ?? null;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    this.closePromise = Promise.resolve().then(async () => {
+      if (this.backend && typeof this.backend.close === 'function') {
+        await this.backend.close();
+      }
+    });
+    return this.closePromise;
   }
 
   public getBackendInfo(): TenantRateLimitBackendInfo {
@@ -648,14 +782,23 @@ export class ApiUsageMeter {
     timestamp?: string;
     eventIdempotencyKey?: string;
   }): boolean {
-    const rawIdemKey =
-      typeof input.eventIdempotencyKey === 'string'
-        ? input.eventIdempotencyKey.trim().slice(0, 160)
-        : '';
-    if (rawIdemKey) {
-      const scopedIdem = `${input.principal.organizationId}:${input.principal.environment}:${rawIdemKey}`;
-      if (!this.rememberIdempotencyKey(scopedIdem)) {
+    const rawIdemKey = normalizeUsageEventIdempotencyKey(input.eventIdempotencyKey);
+    const scopedIdem = rawIdemKey
+      ? `${input.principal.organizationId}:${input.principal.environment}:${rawIdemKey}`
+      : '';
+    if (scopedIdem) {
+      if (
+        this.seenIdempotencyKeys.has(scopedIdem) ||
+        this.inFlightIdempotencyKeys.has(scopedIdem)
+      ) {
         return false;
+      }
+      if (this.backend) {
+        // Reserve only while durable write is in flight; promote to seenIdempotencyKeys
+        // strictly after backend.record() resolves so transient DB failures remain retryable.
+        this.inFlightIdempotencyKeys.add(scopedIdem);
+      } else {
+        this.rememberIdempotencyKey(scopedIdem);
       }
     }
 
@@ -682,36 +825,38 @@ export class ApiUsageMeter {
       this.summaries.set(key, bucket);
     }
 
-    bucket.totalRequests += 1;
-    bucket.totalUnits += units;
-    if (input.statusCode >= 400) {
-      bucket.errorCount += 1;
-    }
-    bucket.lastRequestAt = timestamp;
+    if (!this.backend) {
+      bucket.totalRequests += 1;
+      bucket.totalUnits += units;
+      if (input.statusCode >= 400) {
+        bucket.errorCount += 1;
+      }
+      bucket.lastRequestAt = timestamp;
 
-    const epEntry = bucket.byEndpoint.get(cleanEndpoint) ?? {
-      requests: 0,
-      units: 0,
-      errors: 0,
-    };
-    epEntry.requests += 1;
-    epEntry.units += units;
-    if (input.statusCode >= 400) {
-      epEntry.errors += 1;
-    }
-    bucket.byEndpoint.set(cleanEndpoint, epEntry);
+      const epEntry = bucket.byEndpoint.get(cleanEndpoint) ?? {
+        requests: 0,
+        units: 0,
+        errors: 0,
+      };
+      epEntry.requests += 1;
+      epEntry.units += units;
+      if (input.statusCode >= 400) {
+        epEntry.errors += 1;
+      }
+      bucket.byEndpoint.set(cleanEndpoint, epEntry);
 
-    const credEntry = bucket.byCredential.get(input.principal.credentialId) ?? {
-      requests: 0,
-      units: 0,
-      errors: 0,
-    };
-    credEntry.requests += 1;
-    credEntry.units += units;
-    if (input.statusCode >= 400) {
-      credEntry.errors += 1;
+      const credEntry = bucket.byCredential.get(input.principal.credentialId) ?? {
+        requests: 0,
+        units: 0,
+        errors: 0,
+      };
+      credEntry.requests += 1;
+      credEntry.units += units;
+      if (input.statusCode >= 400) {
+        credEntry.errors += 1;
+      }
+      bucket.byCredential.set(input.principal.credentialId, credEntry);
     }
-    bucket.byCredential.set(input.principal.credentialId, credEntry);
 
     if (this.backend || this.onUsageEvent) {
       const event: ApiUsageEvent = {
@@ -728,12 +873,60 @@ export class ApiUsageMeter {
         timestamp,
       };
       if (this.backend) {
+        const recordLocalSuccess = () => {
+          if (scopedIdem) {
+            this.inFlightIdempotencyKeys.delete(scopedIdem);
+            this.rememberIdempotencyKey(scopedIdem);
+          }
+          bucket!.totalRequests += 1;
+          bucket!.totalUnits += units;
+          if (input.statusCode >= 400) {
+            bucket!.errorCount += 1;
+          }
+          bucket!.lastRequestAt = timestamp;
+
+          const epEntry = bucket!.byEndpoint.get(cleanEndpoint) ?? {
+            requests: 0,
+            units: 0,
+            errors: 0,
+          };
+          epEntry.requests += 1;
+          epEntry.units += units;
+          if (input.statusCode >= 400) {
+            epEntry.errors += 1;
+          }
+          bucket!.byEndpoint.set(cleanEndpoint, epEntry);
+
+          const credEntry = bucket!.byCredential.get(input.principal.credentialId) ?? {
+            requests: 0,
+            units: 0,
+            errors: 0,
+          };
+          credEntry.requests += 1;
+          credEntry.units += units;
+          if (input.statusCode >= 400) {
+            credEntry.errors += 1;
+          }
+          bucket!.byCredential.set(input.principal.credentialId, credEntry);
+        };
+
         try {
-          void Promise.resolve(this.backend.record(event)).catch(() => {
-            // Never break API responses on usage backend errors
-          });
+          void Promise.resolve(this.backend.record(event)).then(
+            () => {
+              recordLocalSuccess();
+            },
+            () => {
+              if (scopedIdem) {
+                this.inFlightIdempotencyKeys.delete(scopedIdem);
+              }
+              // Never break API responses on usage backend errors; key stays retryable.
+            }
+          );
         } catch {
-          // Never break API responses on synchronous usage backend errors
+          if (scopedIdem) {
+            this.inFlightIdempotencyKeys.delete(scopedIdem);
+          }
+          // Never break API responses on synchronous usage backend errors; key stays retryable.
         }
       }
       if (this.onUsageEvent) {

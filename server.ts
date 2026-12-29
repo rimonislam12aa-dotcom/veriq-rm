@@ -158,6 +158,8 @@ export interface CreateVeriqAppOptions {
   apiAuthService?: ApiKeyAuthService;
   tenantEvidenceStore?: TenantEvidenceStore;
   tenantRateLimiter?: TenantRateLimiter;
+  /** Optional per-credential RPM ceiling applied alongside org/environment buckets (falls back to VERIQ_API_CREDENTIAL_RPM_CAP). */
+  credentialRpmCap?: number;
   usageMeter?: ApiUsageMeter;
   apiEnvironment?: ApiEnvironment | null;
   apiOrchestrator?: ApiOrchestrator;
@@ -217,6 +219,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   tenantRateLimiter: TenantRateLimiter;
   usageMeter: ApiUsageMeter;
   apiOrchestrator: ApiOrchestrator;
+  close: () => Promise<void>;
 }> {
   const getEnv = options?.getEnv ?? (() => process.env);
   const env = getEnv();
@@ -340,38 +343,88 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim()
   );
 
+  const envCredentialRpmCapRaw = (env.VERIQ_API_CREDENTIAL_RPM_CAP ?? '').trim();
+  const envCredentialRpmCap = envCredentialRpmCapRaw
+    ? Number(envCredentialRpmCapRaw)
+    : undefined;
+  const resolvedCredentialRpmCap =
+    options?.credentialRpmCap !== undefined &&
+    Number.isFinite(options.credentialRpmCap) &&
+    options.credentialRpmCap > 0
+      ? Math.floor(options.credentialRpmCap)
+      : envCredentialRpmCap !== undefined &&
+          Number.isFinite(envCredentialRpmCap) &&
+          envCredentialRpmCap > 0
+        ? Math.floor(envCredentialRpmCap)
+        : undefined;
+
+  const pgRateLimitBackend =
+    usePostgresApiRuntime && !options?.tenantRateLimiter
+      ? createPostgresTenantRateLimitBackend({
+          // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
+          // or options.apiControlPlanePostgresAdapter.
+          adapter: options?.apiGatewayPostgresAdapter,
+          enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
+          getEnv,
+        })
+      : null;
+
+  if (options?.autoStartJobWorker === true && pgRateLimitBackend) {
+    pgRateLimitBackend.startBucketCleanupLoop();
+  }
+
   const tenantRateLimiter =
     options?.tenantRateLimiter ??
     createTenantRateLimiter({
-      ...(usePostgresApiRuntime
-        ? {
-            backend: createPostgresTenantRateLimitBackend({
-              // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
-              // or options.apiControlPlanePostgresAdapter.
-              adapter: options?.apiGatewayPostgresAdapter,
-              enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
-              getEnv,
-            }),
-          }
+      ...(pgRateLimitBackend ? { backend: pgRateLimitBackend } : {}),
+      ...(resolvedCredentialRpmCap !== undefined
+        ? { credentialRpmCap: resolvedCredentialRpmCap }
         : {}),
       getEnv,
     });
 
+  const pgUsageMeterBackend =
+    usePostgresApiRuntime && !options?.usageMeter
+      ? createPostgresApiUsageMeterBackend({
+          // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
+          // or options.apiControlPlanePostgresAdapter.
+          adapter: options?.apiGatewayPostgresAdapter,
+          enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
+          getEnv,
+        })
+      : null;
+
   const usageMeter =
     options?.usageMeter ??
     createApiUsageMeter(
-      usePostgresApiRuntime
+      pgUsageMeterBackend
         ? {
-            backend: createPostgresApiUsageMeterBackend({
-              // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
-              // or options.apiControlPlanePostgresAdapter.
-              adapter: options?.apiGatewayPostgresAdapter,
-              enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
-              getEnv,
-            }),
+            backend: pgUsageMeterBackend,
           }
         : undefined
     );
+
+  let runtimeClosePromise: Promise<void> | null = null;
+  const closeRuntimeResources = (): Promise<void> => {
+    if (runtimeClosePromise) {
+      return runtimeClosePromise;
+    }
+    runtimeClosePromise = (async () => {
+      const closers: Array<Promise<unknown>> = [];
+      if (!options?.tenantRateLimiter) {
+        closers.push(Promise.resolve(tenantRateLimiter.close()).catch(() => {}));
+      } else if (pgRateLimitBackend) {
+        closers.push(Promise.resolve(pgRateLimitBackend.close()).catch(() => {}));
+      }
+      if (!options?.usageMeter) {
+        closers.push(Promise.resolve(usageMeter.close()).catch(() => {}));
+      } else if (pgUsageMeterBackend) {
+        closers.push(Promise.resolve(pgUsageMeterBackend.close()).catch(() => {}));
+      }
+      await Promise.all(closers);
+    })();
+    return runtimeClosePromise;
+  };
 
   const apiAuthService =
     options?.apiAuthService ??
@@ -453,6 +506,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       usageMeter,
       runSearch: runSearchFn,
       runInvestigate: runInvestigateFn,
+      onShutdownCleanup: closeRuntimeResources,
       getEnv,
     });
 
@@ -1032,14 +1086,30 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     tenantRateLimiter,
     usageMeter,
     apiOrchestrator,
+    close: closeRuntimeResources,
   };
 }
 
+let signalShutdownRegistered = false;
+
 async function startServer() {
-  const { app } = await createVeriqApp({ autoStartJobWorker: true });
-  app.listen(PORT, '0.0.0.0', () => {
+  const { app, apiOrchestrator, close } = await createVeriqApp({ autoStartJobWorker: true });
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`VERIQ server running on http://0.0.0.0:${PORT}`);
   });
+  const shutdown = apiOrchestrator.registerGracefulShutdown(httpServer, {
+    onShutdown: close,
+  });
+  if (!signalShutdownRegistered) {
+    signalShutdownRegistered = true;
+    const onSignal = () => {
+      void shutdown().finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once('SIGTERM', onSignal);
+    process.once('SIGINT', onSignal);
+  }
 }
 
 const isEntryPoint =

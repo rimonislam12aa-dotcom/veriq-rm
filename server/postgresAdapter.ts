@@ -13,6 +13,21 @@ export function sanitizePostgresError(err: unknown): string {
   return sanitizeError(err, { maxLength: 600 });
 }
 
+/**
+ * Marker symbol allowing explicitly sanitized application domain errors (such as
+ * ApiError subclasses and RateLimitBucketRejectedError) to survive
+ * PostgresNodeAdapter.transaction() rollback without losing their type or code.
+ * Raw database errors and arbitrary throws never carry this symbol and remain sanitized.
+ */
+export const SAFE_DOMAIN_TRANSACTION_ERROR = Symbol.for('veriq.safeDomainTransactionError');
+
+function isSafeDomainTransactionError(err: unknown): err is Error {
+  return (
+    err instanceof Error &&
+    (err as unknown as Record<symbol, unknown>)[SAFE_DOMAIN_TRANSACTION_ERROR] === true
+  );
+}
+
 function extractSafeErrorCode(err: unknown): string | undefined {
   if (typeof err !== 'object' || err === null) {
     return undefined;
@@ -452,6 +467,9 @@ export class PostgresNodeAdapter {
         } catch (rbErr) {
           rollbackError = rbErr;
         }
+      }
+      if (isSafeDomainTransactionError(err)) {
+        throw err;
       }
       throw createSanitizedPostgresError(err);
     } finally {

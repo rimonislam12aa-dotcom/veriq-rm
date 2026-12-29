@@ -1,18 +1,19 @@
 import type { QueryResultRow } from 'pg';
 import { DatabaseNotConfiguredError } from '../../phase2Db.js';
-import { PostgresNodeAdapter } from '../../postgresAdapter.js';
+import { PostgresNodeAdapter, SAFE_DOMAIN_TRANSACTION_ERROR } from '../../postgresAdapter.js';
 import { assertValidUuid, generateUuidV7, isValidUuid } from '../idGenerator.js';
 import type { ApiEnvironment } from './apiAuth.js';
 import { ServiceUnavailableError } from './apiError.js';
-import type {
-  ApiUsageEvent,
-  ApiUsageMeterBackend,
-  ApiUsageSummary,
-  EffectiveTenantLimits,
-  TenantRateLimitAcquireContext,
-  TenantRateLimitBackend,
-  TenantRateLimitBackendInfo,
-  TenantRateLimitDecision,
+import {
+  normalizeUsageEventIdempotencyKey,
+  type ApiUsageEvent,
+  type ApiUsageMeterBackend,
+  type ApiUsageSummary,
+  type EffectiveTenantLimits,
+  type TenantRateLimitAcquireContext,
+  type TenantRateLimitBackend,
+  type TenantRateLimitBackendInfo,
+  type TenantRateLimitDecision,
 } from './apiRateLimit.js';
 import {
   ApiGatewayRoleError,
@@ -100,6 +101,7 @@ const SAFE_HTTP_METHOD_RE = /^[A-Z]{3,10}$/;
 const PG_SQLSTATE_RE = /^[0-9A-Z]{5}$/;
 
 class RateLimitBucketRejectedError extends Error {
+  public readonly [SAFE_DOMAIN_TRANSACTION_ERROR] = true as const;
   public readonly decision: Omit<TenantRateLimitDecision, 'release'>;
   constructor(decision: Omit<TenantRateLimitDecision, 'release'>) {
     super('rate_limit_bucket_rejected');
@@ -323,6 +325,8 @@ class GatewayAdapterResolver {
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
   private verifiedAdapterRef: PostgresQueryExecutor | null = null;
+  private isClosed = false;
+  private closePromise: Promise<void> | null = null;
   protected lastSuccessfulOperationAt: string | null = null;
   protected lastErrorCategory: PgRuntimeErrorCategory | null = null;
 
@@ -371,6 +375,12 @@ class GatewayAdapterResolver {
   }
 
   protected async resolveAdapter(): Promise<PostgresQueryExecutor> {
+    if (this.isClosed) {
+      throw new ServiceUnavailableError(
+        'PostgreSQL API runtime backend has been shut down.',
+        { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
+      );
+    }
     let adapter: PostgresQueryExecutor;
     if (this.injectedAdapter) {
       adapter = this.injectedAdapter;
@@ -483,12 +493,16 @@ class GatewayAdapterResolver {
   }
 
   public async close(): Promise<void> {
-    if (this.ownedAdapter) {
-      await this.ownedAdapter.close();
-      this.ownedAdapter = null;
-      this.ownedDsn = null;
-      this.verifiedAdapterRef = null;
+    if (this.closePromise) {
+      return this.closePromise;
     }
+    this.isClosed = true;
+    const adapterToClose = this.ownedAdapter;
+    this.ownedAdapter = null;
+    this.ownedDsn = null;
+    this.verifiedAdapterRef = null;
+    this.closePromise = adapterToClose ? adapterToClose.close() : Promise.resolve();
+    return this.closePromise;
   }
 }
 
@@ -501,9 +515,9 @@ WHERE id IN (
   SELECT id FROM public.api_concurrency_leases
   WHERE organization_id = $1::uuid
     AND environment = $2
-    AND expires_at <= $3::timestamptz
+    AND expires_at <= NOW()
   ORDER BY expires_at ASC
-  LIMIT $4
+  LIMIT $3
 );
 `.trim();
 
@@ -512,7 +526,7 @@ SELECT COUNT(*)::integer AS active_count
 FROM public.api_concurrency_leases
 WHERE organization_id = $1::uuid
   AND environment = $2
-  AND expires_at > $3::timestamptz;
+  AND expires_at > NOW();
 `.trim();
 
 export const SQL_UPSERT_RATE_LIMIT_BUCKET = `
@@ -537,7 +551,7 @@ INSERT INTO public.api_concurrency_leases (
   lease_owner, expires_at, created_at
 ) VALUES (
   $1::uuid, $2::uuid, $3, $4::uuid,
-  $5, $6::timestamptz, $7::timestamptz
+  $5, NOW() + make_interval(secs => $6::double precision / 1000.0), NOW()
 );
 `.trim();
 
@@ -554,9 +568,19 @@ WHERE id IN (
   SELECT id FROM public.api_rate_limit_buckets
   WHERE organization_id = $1::uuid
     AND environment = $2
-    AND window_end <= $3::timestamptz
+    AND window_end <= NOW()
   ORDER BY window_end ASC
-  LIMIT $4
+  LIMIT $3
+);
+`.trim();
+
+export const SQL_CLEANUP_ALL_EXPIRED_BUCKETS = `
+DELETE FROM public.api_rate_limit_buckets
+WHERE id IN (
+  SELECT id FROM public.api_rate_limit_buckets
+  WHERE window_end <= NOW()
+  ORDER BY window_end ASC
+  LIMIT $1
 );
 `.trim();
 
@@ -585,6 +609,10 @@ export class PostgresTenantRateLimitBackend
   private readonly leaseTtlMs: number;
   private readonly expiredLeaseCleanupLimit: number;
   private readonly leaseOwner: string | null;
+  private bucketCleanupTimer: NodeJS.Timeout | null = null;
+  private bucketCleanupInFlight = false;
+  private activeCleanupPromise: Promise<number> | null = null;
+  private rlClosePromise: Promise<void> | null = null;
 
   constructor(options?: PostgresApiRuntimeBackendOptions) {
     super(options);
@@ -612,25 +640,78 @@ export class PostgresTenantRateLimitBackend
   public async cleanupExpiredBuckets(
     organizationId: string,
     environment: ApiEnvironment,
-    nowMs = Date.now(),
+    _nowMs = Date.now(),
     limit = 100
   ): Promise<number> {
     const cleanOrgId = assertValidUuid(organizationId, 'organizationId');
     const safeLimit = clampInt(limit, 100, 1, 500);
     const adapter = await this.resolveAdapter();
-    const nowIso = new Date(nowMs).toISOString();
     const res = await withQueryTimeout(
-      () =>
-        adapter.query(SQL_CLEANUP_EXPIRED_BUCKETS, [
-          cleanOrgId,
-          environment,
-          nowIso,
-          safeLimit,
-        ]),
+      () => adapter.query(SQL_CLEANUP_EXPIRED_BUCKETS, [cleanOrgId, environment, safeLimit]),
       this.queryTimeoutMs
     );
-    this.markSuccess(nowIso);
+    this.markSuccess();
     return Number(res.rowCount ?? 0);
+  }
+
+  public async cleanupAllExpiredBuckets(limit = 200): Promise<number> {
+    if (this.bucketCleanupInFlight) {
+      return 0;
+    }
+    this.bucketCleanupInFlight = true;
+    const run = (async (): Promise<number> => {
+      try {
+        const safeLimit = clampInt(limit, 200, 1, 1000);
+        const adapter = await this.resolveAdapter();
+        const res = await withQueryTimeout(
+          () => adapter.query(SQL_CLEANUP_ALL_EXPIRED_BUCKETS, [safeLimit]),
+          this.queryTimeoutMs
+        );
+        this.markSuccess();
+        return Number(res.rowCount ?? 0);
+      } finally {
+        this.bucketCleanupInFlight = false;
+        this.activeCleanupPromise = null;
+      }
+    })();
+    this.activeCleanupPromise = run;
+    return run;
+  }
+
+  public startBucketCleanupLoop(intervalMs = 60_000, batchLimit = 200): void {
+    if (this.bucketCleanupTimer) return;
+    const safeInterval = clampInt(intervalMs, 60_000, 10_000, 3_600_000);
+    this.bucketCleanupTimer = setInterval(() => {
+      void this.cleanupAllExpiredBuckets(batchLimit).catch(() => {
+        // Best-effort maintenance loop; never crash server on transient cleanup failure
+      });
+    }, safeInterval);
+    this.bucketCleanupTimer.unref?.();
+  }
+
+  public isBucketCleanupLoopRunning(): boolean {
+    return this.bucketCleanupTimer !== null;
+  }
+
+  public stopBucketCleanupLoop(): void {
+    if (this.bucketCleanupTimer) {
+      clearInterval(this.bucketCleanupTimer);
+      this.bucketCleanupTimer = null;
+    }
+  }
+
+  public override async close(): Promise<void> {
+    if (this.rlClosePromise) {
+      return this.rlClosePromise;
+    }
+    this.stopBucketCleanupLoop();
+    this.rlClosePromise = (async () => {
+      if (this.activeCleanupPromise) {
+        await this.activeCleanupPromise.catch(() => 0);
+      }
+      await super.close();
+    })();
+    return this.rlClosePromise;
   }
 
   public async checkAndAcquire(
@@ -648,19 +729,80 @@ export class PostgresTenantRateLimitBackend
       );
     }
 
+    const externalSignal = context?.signal;
+    if (externalSignal?.aborted) {
+      const abortErr = new ServiceUnavailableError(
+        'Rate-limit backend timed out; request rejected to fail closed.',
+        { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+      );
+      this.markFailure(abortErr);
+      throw abortErr;
+    }
+
     const nowIso = new Date(nowMs).toISOString();
-    const leaseExpiresIso = new Date(nowMs + this.leaseTtlMs).toISOString();
     const leaseId = generateUuidV7();
     const lockKey = `veriq_rl:${scope.organizationId}:${scope.environment}`;
     const noop = () => {};
 
     const adapter = await this.resolveAdapter().catch((err) => {
       this.markFailure(err);
+      if (err instanceof ServiceUnavailableError) {
+        throw err;
+      }
+      if (isTimeoutError(err)) {
+        throw new ServiceUnavailableError(
+          'Rate-limit backend timed out; request rejected to fail closed.',
+          { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+        );
+      }
       throw new ServiceUnavailableError(
         'Rate-limit backend unavailable; request rejected to fail closed.',
         { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
       );
     });
+
+    if (typeof adapter.transaction !== 'function') {
+      this.lastErrorCategory = 'query_failed';
+      throw new ServiceUnavailableError(
+        'Rate-limit backend adapter does not support transactions; request rejected to fail closed.',
+        { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
+      );
+    }
+
+    const safeStatementTimeoutMs = clampInt(
+      this.queryTimeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      MIN_QUERY_TIMEOUT_MS,
+      MAX_QUERY_TIMEOUT_MS
+    );
+    const safeLockTimeoutMs = clampInt(
+      Math.min(this.queryTimeoutMs, 1500),
+      1500,
+      MIN_QUERY_TIMEOUT_MS,
+      MAX_QUERY_TIMEOUT_MS
+    );
+
+    let timedOut = false;
+    let externallyAborted = Boolean(externalSignal?.aborted);
+    let leaseReleased = false;
+    let timer: NodeJS.Timeout | undefined;
+    let abortListener: (() => void) | undefined;
+
+    const bestEffortRelease = (): void => {
+      if (leaseReleased) return;
+      leaseReleased = true;
+      void withQueryTimeout(
+        () =>
+          adapter.query(SQL_RELEASE_CONCURRENCY_LEASE, [
+            leaseId,
+            scope.organizationId,
+            scope.environment,
+          ]),
+        this.queryTimeoutMs
+      ).catch(() => {
+        // Swallow release errors safely; lease TTL guarantees eventual expiry
+      });
+    };
 
     const executeInClient = async (client: {
       query<R extends QueryResultRow = Record<string, unknown>>(
@@ -668,21 +810,24 @@ export class PostgresTenantRateLimitBackend
         params?: unknown[]
       ): Promise<{ rows: R[]; rowCount?: number | null }>;
     }): Promise<{ rpmRemaining: number; rpmResetAtIso: string }> => {
+      // 0. Bound transaction execution and lock wait strictly inside PostgreSQL
+      await client.query(`SET LOCAL statement_timeout = ${safeStatementTimeoutMs};`);
+      await client.query(`SET LOCAL lock_timeout = ${safeLockTimeoutMs};`);
+
       // 1. Serialize per-(org, env) concurrency + multi-bucket check inside transaction
       await client.query(SQL_ADVISORY_LOCK_RATE_LIMIT, [lockKey]);
 
-      // 2. Bounded expired-lease cleanup strictly scoped to this tenant/environment
+      // 2. Bounded expired-lease cleanup using PostgreSQL DB time (NOW())
       await client.query(SQL_CLEANUP_EXPIRED_LEASES, [
         scope.organizationId,
         scope.environment,
-        nowIso,
         this.expiredLeaseCleanupLimit,
       ]);
 
-      // 3. Enforce concurrency limit BEFORE touching rate-limit counters
+      // 3. Enforce concurrency limit using PostgreSQL DB time BEFORE touching rate-limit counters
       const countRes = await client.query<{ active_count: number | string }>(
         SQL_COUNT_ACTIVE_LEASES,
-        [scope.organizationId, scope.environment, nowIso]
+        [scope.organizationId, scope.environment]
       );
       const activeCount = Number(countRes.rows[0]?.active_count ?? 0);
       if (activeCount >= limits.concurrency) {
@@ -773,46 +918,93 @@ export class PostgresTenantRateLimitBackend
         }
       }
 
-      // 5. Record expiring concurrency lease row
+      // Abort cleanly BEFORE recording concurrency lease if outer caller already aborted/timed out
+      if (externallyAborted || externalSignal?.aborted) {
+        externallyAborted = true;
+        throw new ServiceUnavailableError(
+          'Rate-limit backend timed out; request rejected to fail closed.',
+          { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+        );
+      }
+
+      // 5. Record expiring concurrency lease row using PostgreSQL DB time (NOW())
       await client.query(SQL_INSERT_CONCURRENCY_LEASE, [
         leaseId,
         scope.organizationId,
         scope.environment,
         scope.credentialId,
         this.leaseOwner,
-        leaseExpiresIso,
-        nowIso,
+        this.leaseTtlMs,
       ]);
 
       return { rpmRemaining, rpmResetAtIso };
     };
 
     try {
-      const outcome = await withQueryTimeout(async () => {
-        if (typeof adapter.transaction === 'function') {
-          return await adapter.transaction(executeInClient);
+      const txPromise = adapter.transaction(executeInClient);
+      txPromise.then(
+        () => {
+          // If the transaction committed after internal timeout OR outer AbortSignal fired,
+          // release THIS request's lease immediately so it can never become an orphan.
+          if (timedOut || externallyAborted || externalSignal?.aborted) {
+            bestEffortRelease();
+          }
+        },
+        () => {
+          // Errors are handled by Promise.race or ignored after timeout
         }
-        return await executeInClient(adapter);
-      }, this.queryTimeoutMs);
+      );
+
+      const abortPromise = externalSignal
+        ? new Promise<never>((_resolve, reject) => {
+            const failAbort = () => {
+              externallyAborted = true;
+              reject(
+                new ServiceUnavailableError(
+                  'Rate-limit backend timed out; request rejected to fail closed.',
+                  { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+                )
+              );
+            };
+            if (externalSignal.aborted) {
+              failAbort();
+              return;
+            }
+            abortListener = failAbort;
+            externalSignal.addEventListener('abort', abortListener, { once: true });
+          })
+        : null;
+
+      const racers: Array<Promise<{ rpmRemaining: number; rpmResetAtIso: string }>> = [
+        txPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(
+              new ServiceUnavailableError(
+                'Rate-limit backend timed out; request rejected to fail closed.',
+                { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+              )
+            );
+          }, safeStatementTimeoutMs);
+          timer.unref?.();
+        }),
+      ];
+      if (abortPromise) {
+        racers.push(abortPromise);
+      }
+
+      const outcome = await Promise.race(racers);
+
+      if (timedOut || externallyAborted || externalSignal?.aborted) {
+        bestEffortRelease();
+        throw new ServiceUnavailableError(
+          'Rate-limit backend timed out; request rejected to fail closed.',
+          { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+        );
+      }
 
       this.markSuccess(nowIso);
-
-      let released = false;
-      const release = (): void => {
-        if (released) return;
-        released = true;
-        void withQueryTimeout(
-          () =>
-            adapter.query(SQL_RELEASE_CONCURRENCY_LEASE, [
-              leaseId,
-              scope.organizationId,
-              scope.environment,
-            ]),
-          this.queryTimeoutMs
-        ).catch(() => {
-          // Swallow release errors safely; lease TTL guarantees eventual expiry
-        });
-      };
 
       return {
         allowed: true,
@@ -820,7 +1012,7 @@ export class PostgresTenantRateLimitBackend
         remaining: outcome.rpmRemaining,
         resetAtIso: outcome.rpmResetAtIso,
         retryAfterSec: 0,
-        release,
+        release: bestEffortRelease,
       };
     } catch (err) {
       if (err instanceof RateLimitBucketRejectedError) {
@@ -834,10 +1026,21 @@ export class PostgresTenantRateLimitBackend
       if (err instanceof ServiceUnavailableError) {
         throw err;
       }
+      if (isTimeoutError(err)) {
+        throw new ServiceUnavailableError(
+          'Rate-limit backend timed out; request rejected to fail closed.',
+          { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+        );
+      }
       throw new ServiceUnavailableError(
         'Rate-limit backend unavailable; request rejected to fail closed.',
         { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
       );
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal && abortListener) {
+        externalSignal.removeEventListener('abort', abortListener);
+      }
     }
   }
 }
@@ -876,9 +1079,7 @@ export class PostgresApiUsageMeterBackend
       : null;
     const eventId = generateUuidV7();
     const idempotencyKey =
-      typeof event.eventIdempotencyKey === 'string' && event.eventIdempotencyKey.trim()
-        ? event.eventIdempotencyKey.trim().slice(0, 160)
-        : `auto:${eventId}`;
+      normalizeUsageEventIdempotencyKey(event.eventIdempotencyKey) || `auto:${eventId}`;
     const endpoint = sanitizeEndpoint(event.endpoint);
     const method = sanitizeHttpMethod(event.method);
     const statusCode = Math.max(100, Math.min(599, Math.floor(event.statusCode)));

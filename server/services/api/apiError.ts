@@ -3,7 +3,10 @@ import type { Language } from '../../../src/types/veriq.js';
 import { classifyGeminiError } from '../../gemini.js';
 import { HistoryValidationError } from '../../historyStore.js';
 import { DatabaseNotConfiguredError, JobConflictError } from '../../phase2Db.js';
-import { redactPostgresErrorText } from '../../postgresAdapter.js';
+import {
+  redactPostgresErrorText,
+  SAFE_DOMAIN_TRANSACTION_ERROR,
+} from '../../postgresAdapter.js';
 import { redactSensitiveText, sanitizeError } from '../../redaction.js';
 import { DomainResolutionError } from '../domainResolver.js';
 import { EventDispatchRecursionError } from '../eventDispatcher.js';
@@ -36,6 +39,7 @@ export class ApiError extends Error {
     this.details = options?.details !== undefined ? sanitizeErrorDetails(options.details) : undefined;
     this.retryAfterSec = options?.retryAfterSec;
     this.isOperational = options?.isOperational ?? true;
+    (this as unknown as Record<symbol, unknown>)[SAFE_DOMAIN_TRANSACTION_ERROR] = true;
   }
 }
 
