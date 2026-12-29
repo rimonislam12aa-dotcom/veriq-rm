@@ -226,8 +226,8 @@ echo "PASS: Disposable credentials & SCRAM-SHA-256 verifiers generated safely"
 
 echo "=== 3. Migration Discovery, Fresh Execution, Schema & Idempotency ==="
 mapfile -t MIGRATION_FILES < <(find db/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort)
-if [ "${#MIGRATION_FILES[@]}" -lt 12 ]; then
-  echo "FAIL: Expected at least 12 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
+if [ "${#MIGRATION_FILES[@]}" -lt 13 ]; then
+  echo "FAIL: Expected at least 13 SQL migration files in db/migrations (found: ${#MIGRATION_FILES[@]})" >&2
   exit 1
 fi
 EXPECTED_MIGRATIONS=(
@@ -243,6 +243,7 @@ EXPECTED_MIGRATIONS=(
   "db/migrations/010_api_idempotency_keys.sql"
   "db/migrations/011_external_api_tenants_credentials.sql"
   "db/migrations/012_tenant_scoped_evidence_idempotency_jobs.sql"
+  "db/migrations/013_distributed_api_runtime_storage.sql"
 )
 for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   if [ ! -f "$expected_mig" ]; then
@@ -259,7 +260,7 @@ for mig in "${MIGRATION_FILES[@]}"; do
   pg_super -d veriq_verify_fresh -f "$mig"
 done
 
-EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012"
+EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012,013"
 MIG_VERSIONS="$(pg_super -d veriq_verify_fresh -tAc "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations;")"
 if [ "$MIG_VERSIONS" != "$EXPECTED_MIG_VERSIONS" ]; then
   echo "FAIL: Expected schema_migrations versions '${EXPECTED_MIG_VERSIONS}', got '${MIG_VERSIONS}'" >&2
@@ -385,7 +386,7 @@ WORKER_TRIG_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
 for mig in "${MIGRATION_FILES[@]}"; do
   base_mig="$(basename "$mig")"
   pg_super -d veriq_verify_fresh -f "$mig" >"$WORK_DIR/rerun_${base_mig}.out" 2>&1
-  if printf '%s' "$base_mig" | grep -qE '^(00[34569]|01[012])_'; then
+  if printf '%s' "$base_mig" | grep -qE '^(00[34569]|01[0123])_'; then
     grep -q "skipping duplicate execution" "$WORK_DIR/rerun_${base_mig}.out"
   fi
 done
