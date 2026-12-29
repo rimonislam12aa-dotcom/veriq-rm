@@ -334,7 +334,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     });
 
   const tenantRateLimiter =
-    options?.tenantRateLimiter ?? createTenantRateLimiter();
+    options?.tenantRateLimiter ?? createTenantRateLimiter({ getEnv });
 
   const usageMeter = options?.usageMeter ?? createApiUsageMeter();
 

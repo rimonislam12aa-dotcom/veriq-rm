@@ -1670,6 +1670,14 @@ export function createOrchestratedApiRouter(
         const ctx = getRequestContext(req);
         if (!ctx?.apiPrincipal) return;
         const normalizedPath = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl || '/';
+        const rawIdemHeader = req.headers['idempotency-key'];
+        const idemKey = Array.isArray(rawIdemHeader) ? rawIdemHeader[0] : rawIdemHeader;
+        const eventIdempotencyKey =
+          idemKey && typeof idemKey === 'string' && idemKey.trim()
+            ? `${ctx.apiPrincipal.credentialId}:${req.method}:${normalizedPath}:${idemKey.trim()}`
+            : ctx.correlationId
+              ? `${ctx.apiPrincipal.credentialId}:${req.method}:${normalizedPath}:${ctx.correlationId}`
+              : undefined;
         meter.record({
           principal: ctx.apiPrincipal,
           endpoint: normalizedPath,
@@ -1677,6 +1685,7 @@ export function createOrchestratedApiRouter(
           statusCode: res.statusCode,
           units: req.method === 'POST' ? 1 : 0,
           durationMs: ctx.getDurationMs(),
+          ...(eventIdempotencyKey ? { eventIdempotencyKey } : {}),
         });
       });
       next();

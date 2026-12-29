@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { ApiCredentialPrincipal, ApiEnvironment } from './apiAuth.js';
-import { RateLimitError } from './apiError.js';
+import { RateLimitError, ServiceUnavailableError } from './apiError.js';
 import { sendError } from './apiResponse.js';
 import { getRequestContext } from './requestContext.js';
 
@@ -36,21 +36,39 @@ export interface TenantRateLimitBackendInfo {
   distributedEnforcementStatus: 'ACTIVE_SHARED_BACKEND' | 'PENDING_SHARED_BACKEND';
 }
 
+export interface TenantRateLimitBackendHealth extends TenantRateLimitBackendInfo {
+  healthy: boolean;
+  reason?: string;
+}
+
+export interface TenantRateLimitAcquireContext {
+  organizationId: string;
+  environment: ApiEnvironment;
+  credentialId: string;
+  /** Optional per-credential RPM ceiling enforced in addition to the tenant/environment bucket. */
+  credentialRpmLimit?: number;
+}
+
 /**
  * Contract for atomic tenant/environment rate-limit enforcement backends.
  *
- * A future shared backend (e.g., PostgreSQL advisory/counter table or approved Redis/Lua
- * script) MUST implement `checkAndAcquire` atomically across all app instances keyed by
- * `${organizationId}:${environment}`. Until a shared backend is approved, configured, and
- * integration-tested across multiple instances, the default in-memory backend reports
- * `distributed: false` and `distributedEnforcementStatus: 'PENDING_SHARED_BACKEND'`.
+ * A future shared backend (e.g., PostgreSQL migration 013 + veriq_api_gateway DML grants,
+ * or an explicitly approved Redis/Lua implementation) MUST implement `checkAndAcquire`
+ * atomically across all app instances keyed by `${organizationId}:${environment}` (and
+ * optionally per-credential when `context.credentialRpmLimit` is configured).
+ *
+ * Until a shared backend is approved, configured, and integration-tested across multiple
+ * instances, the default in-memory backend reports `distributed: false` and
+ * `distributedEnforcementStatus: 'PENDING_SHARED_BACKEND'`, and production mode fails closed.
  */
 export interface TenantRateLimitBackend {
   getBackendInfo(): TenantRateLimitBackendInfo;
+  healthCheck?(): boolean | Promise<boolean>;
   checkAndAcquire(
     bucketKey: string,
     limits: EffectiveTenantLimits,
-    nowMs: number
+    nowMs: number,
+    context?: TenantRateLimitAcquireContext
   ): TenantRateLimitDecision | Promise<TenantRateLimitDecision>;
 }
 
@@ -61,6 +79,57 @@ export interface TenantRateLimiterOptions {
   testOverrides?: TenantEnvironmentPolicyOverrides;
   /** Optional custom shared backend implementing atomic quota enforcement. */
   backend?: TenantRateLimitBackend;
+  /** Explicit timeout in ms for shared backend operations (default: 2000ms). */
+  backendTimeoutMs?: number;
+  /**
+   * When true, refuse in-memory enforcement and fail closed with 503 if no shared
+   * distributed backend is configured. Defaults to `env.NODE_ENV === 'production'`.
+   */
+  requireDistributedBackend?: boolean;
+  /** Optional per-credential RPM cap applied alongside the org/environment bucket. */
+  credentialRpmCap?: number;
+  getEnv?: () => NodeJS.ProcessEnv;
+}
+
+const DEFAULT_RATE_LIMIT_BACKEND_TIMEOUT_MS = 2000;
+
+async function withBackendTimeout<T>(
+  operation: () => T | Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  const safeTimeout = Math.max(25, Math.min(Math.floor(timeoutMs), 30_000));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new ServiceUnavailableError(
+              'Rate-limit backend timed out; request rejected to fail closed.',
+              { code: 'API_RATE_LIMIT_BACKEND_TIMEOUT' }
+            )
+          );
+        }, safeTimeout);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function wrapSafeRelease(release: () => void): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      release();
+    } catch {
+      // Never crash response cleanup if lease release fails
+    }
+  };
 }
 
 interface TenantBucket {
@@ -122,6 +191,10 @@ function nextUtcMidnightMs(nowMs: number): number {
 export class TenantRateLimiter {
   private readonly buckets = new Map<string, TenantBucket>();
   private readonly backend: TenantRateLimitBackend | null;
+  private readonly backendTimeoutMs: number;
+  private readonly explicitRequireDistributed: boolean | undefined;
+  private readonly credentialRpmCap: number | undefined;
+  private readonly getEnv: () => NodeJS.ProcessEnv;
   private readonly clock: () => number;
   private readonly maxTrackedBuckets: number;
   private readonly liveOverrides?: TenantEnvironmentPolicyOverrides;
@@ -129,10 +202,24 @@ export class TenantRateLimiter {
 
   constructor(options?: TenantRateLimiterOptions) {
     this.backend = options?.backend ?? null;
+    this.backendTimeoutMs = options?.backendTimeoutMs ?? DEFAULT_RATE_LIMIT_BACKEND_TIMEOUT_MS;
+    this.explicitRequireDistributed = options?.requireDistributedBackend;
+    this.credentialRpmCap =
+      options?.credentialRpmCap !== undefined && options.credentialRpmCap > 0
+        ? Math.floor(options.credentialRpmCap)
+        : undefined;
+    this.getEnv = options?.getEnv ?? (() => process.env);
     this.clock = options?.clock ?? (() => Date.now());
     this.maxTrackedBuckets = Math.max(100, options?.maxTrackedBuckets ?? 10_000);
     this.liveOverrides = options?.liveOverrides;
     this.testOverrides = options?.testOverrides;
+  }
+
+  private requiresDistributedBackend(): boolean {
+    if (this.explicitRequireDistributed !== undefined) {
+      return this.explicitRequireDistributed;
+    }
+    return this.getEnv().NODE_ENV === 'production';
   }
 
   public getBackendInfo(): TenantRateLimitBackendInfo {
@@ -144,6 +231,41 @@ export class TenantRateLimiter {
       distributed: false,
       distributedEnforcementStatus: 'PENDING_SHARED_BACKEND',
     };
+  }
+
+  public async healthCheck(): Promise<TenantRateLimitBackendHealth> {
+    const info = this.getBackendInfo();
+    if (!this.backend) {
+      if (this.requiresDistributedBackend()) {
+        return {
+          ...info,
+          healthy: false,
+          reason: 'Distributed rate-limit backend is required in production but not configured.',
+        };
+      }
+      return { ...info, healthy: true };
+    }
+    if (!this.backend.healthCheck) {
+      return { ...info, healthy: true };
+    }
+    try {
+      const ok = await withBackendTimeout(
+        () => this.backend!.healthCheck!(),
+        this.backendTimeoutMs
+      );
+      return ok
+        ? { ...info, healthy: true }
+        : { ...info, healthy: false, reason: 'Shared rate-limit backend reported unhealthy.' };
+    } catch (err) {
+      return {
+        ...info,
+        healthy: false,
+        reason:
+          err instanceof ServiceUnavailableError && err.code === 'API_RATE_LIMIT_BACKEND_TIMEOUT'
+            ? 'Shared rate-limit backend health check timed out.'
+            : 'Shared rate-limit backend health check failed.',
+      };
+    }
   }
 
   private evictIfNeeded(): void {
@@ -164,15 +286,49 @@ export class TenantRateLimiter {
   public async checkAndAcquireAsync(
     principal: ApiCredentialPrincipal
   ): Promise<TenantRateLimitDecision> {
-    if (this.backend) {
-      const nowMs = this.clock();
-      const bucketKey = `${principal.organizationId}:${principal.environment}`;
-      const overrides =
-        principal.environment === 'test' ? this.testOverrides : this.liveOverrides;
-      const limits = resolveEffectiveLimits(principal, overrides);
-      return await this.backend.checkAndAcquire(bucketKey, limits, nowMs);
+    if (!this.backend) {
+      if (this.requiresDistributedBackend()) {
+        throw new ServiceUnavailableError(
+          'Distributed rate-limit backend is required in production; request rejected to fail closed.',
+          { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
+        );
+      }
+      return this.checkAndAcquire(principal);
     }
-    return this.checkAndAcquire(principal);
+
+    const nowMs = this.clock();
+    const bucketKey = `${principal.organizationId}:${principal.environment}`;
+    const overrides =
+      principal.environment === 'test' ? this.testOverrides : this.liveOverrides;
+    const limits = resolveEffectiveLimits(principal, overrides);
+    const context: TenantRateLimitAcquireContext = {
+      organizationId: principal.organizationId,
+      environment: principal.environment,
+      credentialId: principal.credentialId,
+      ...(this.credentialRpmCap !== undefined
+        ? { credentialRpmLimit: Math.min(limits.rpm, this.credentialRpmCap) }
+        : {}),
+    };
+
+    try {
+      const decision = await withBackendTimeout(
+        () => this.backend!.checkAndAcquire(bucketKey, limits, nowMs, context),
+        this.backendTimeoutMs
+      );
+      return {
+        ...decision,
+        release: wrapSafeRelease(decision.release),
+      };
+    } catch (err) {
+      if (err instanceof ServiceUnavailableError) {
+        throw err;
+      }
+      // Fail closed without exposing raw backend error text or secrets.
+      throw new ServiceUnavailableError(
+        'Rate-limit backend unavailable; request rejected to fail closed.',
+        { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
+      );
+    }
   }
 
   public checkAndAcquire(principal: ApiCredentialPrincipal): TenantRateLimitDecision {
@@ -339,7 +495,7 @@ export class TenantRateLimiter {
         next();
       };
 
-      if (this.backend) {
+      if (this.backend || this.requiresDistributedBackend()) {
         void this.checkAndAcquireAsync(principal).then(handleDecision, (err) => {
           sendError(res, err, { ctx });
         });
@@ -352,6 +508,8 @@ export class TenantRateLimiter {
 }
 
 export interface ApiUsageEvent {
+  /** Optional caller/request idempotency identifier preventing duplicate usage accounting. */
+  eventIdempotencyKey?: string;
   organizationId: string;
   consumerId: string;
   credentialId: string;
@@ -371,16 +529,19 @@ export interface ApiUsageSummary {
   totalUnits: number;
   errorCount: number;
   byEndpoint: Record<string, { requests: number; units: number; errors: number }>;
+  byCredential?: Record<string, { requests: number; units: number; errors: number }>;
   lastRequestAt: string | null;
   billingStatus: 'PENDING';
 }
 
 /**
  * Contract for future shared/persistent usage aggregation backends.
- * Implementers MUST store only sanitized operational counters (never secrets or raw claims).
+ * Implementers MUST store only sanitized operational counters (never secrets or raw claims)
+ * and enforce idempotency on `event.eventIdempotencyKey` when present.
  */
 export interface ApiUsageMeterBackend {
   getBackendInfo(): TenantRateLimitBackendInfo;
+  healthCheck?(): boolean | Promise<boolean>;
   record(event: ApiUsageEvent): void | Promise<void>;
   getSummary(
     organizationId: string,
@@ -390,6 +551,8 @@ export interface ApiUsageMeterBackend {
 
 export interface ApiUsageMeterOptions {
   maxEventsPerTenant?: number;
+  /** Maximum number of recent idempotency keys retained in memory for duplicate suppression. */
+  maxDedupeKeys?: number;
   onUsageEvent?: (event: ApiUsageEvent) => void | Promise<void>;
   backend?: ApiUsageMeterBackend;
 }
@@ -413,13 +576,18 @@ export class ApiUsageMeter {
       totalUnits: number;
       errorCount: number;
       byEndpoint: Map<string, { requests: number; units: number; errors: number }>;
+      byCredential: Map<string, { requests: number; units: number; errors: number }>;
       lastRequestAt: string | null;
     }
   >();
+  private readonly seenIdempotencyKeys = new Set<string>();
+  private readonly idempotencyRing: string[] = [];
+  private readonly maxDedupeKeys: number;
   private readonly onUsageEvent?: (event: ApiUsageEvent) => void | Promise<void>;
   private readonly backend: ApiUsageMeterBackend | null;
 
   constructor(options?: ApiUsageMeterOptions) {
+    this.maxDedupeKeys = Math.max(100, Math.min(options?.maxDedupeKeys ?? 10_000, 100_000));
     this.onUsageEvent = options?.onUsageEvent;
     this.backend = options?.backend ?? null;
   }
@@ -435,6 +603,41 @@ export class ApiUsageMeter {
     };
   }
 
+  public async healthCheck(): Promise<TenantRateLimitBackendHealth> {
+    const info = this.getBackendInfo();
+    if (!this.backend || !this.backend.healthCheck) {
+      return { ...info, healthy: true };
+    }
+    try {
+      const ok = await withBackendTimeout(
+        () => this.backend!.healthCheck!(),
+        DEFAULT_RATE_LIMIT_BACKEND_TIMEOUT_MS
+      );
+      return ok
+        ? { ...info, healthy: true }
+        : { ...info, healthy: false, reason: 'Shared usage-meter backend reported unhealthy.' };
+    } catch {
+      return {
+        ...info,
+        healthy: false,
+        reason: 'Shared usage-meter backend health check failed.',
+      };
+    }
+  }
+
+  private rememberIdempotencyKey(scopedKey: string): boolean {
+    if (this.seenIdempotencyKeys.has(scopedKey)) {
+      return false;
+    }
+    this.seenIdempotencyKeys.add(scopedKey);
+    this.idempotencyRing.push(scopedKey);
+    if (this.idempotencyRing.length > this.maxDedupeKeys) {
+      const evicted = this.idempotencyRing.shift();
+      if (evicted) this.seenIdempotencyKeys.delete(evicted);
+    }
+    return true;
+  }
+
   public record(input: {
     principal: ApiCredentialPrincipal;
     endpoint: string;
@@ -443,7 +646,19 @@ export class ApiUsageMeter {
     units?: number;
     durationMs: number;
     timestamp?: string;
-  }): void {
+    eventIdempotencyKey?: string;
+  }): boolean {
+    const rawIdemKey =
+      typeof input.eventIdempotencyKey === 'string'
+        ? input.eventIdempotencyKey.trim().slice(0, 160)
+        : '';
+    if (rawIdemKey) {
+      const scopedIdem = `${input.principal.organizationId}:${input.principal.environment}:${rawIdemKey}`;
+      if (!this.rememberIdempotencyKey(scopedIdem)) {
+        return false;
+      }
+    }
+
     const cleanEndpoint = String(input.endpoint || '/')
       .split('?')[0]
       .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '/:id')
@@ -461,6 +676,7 @@ export class ApiUsageMeter {
         totalUnits: 0,
         errorCount: 0,
         byEndpoint: new Map(),
+        byCredential: new Map(),
         lastRequestAt: null,
       };
       this.summaries.set(key, bucket);
@@ -485,8 +701,21 @@ export class ApiUsageMeter {
     }
     bucket.byEndpoint.set(cleanEndpoint, epEntry);
 
+    const credEntry = bucket.byCredential.get(input.principal.credentialId) ?? {
+      requests: 0,
+      units: 0,
+      errors: 0,
+    };
+    credEntry.requests += 1;
+    credEntry.units += units;
+    if (input.statusCode >= 400) {
+      credEntry.errors += 1;
+    }
+    bucket.byCredential.set(input.principal.credentialId, credEntry);
+
     if (this.backend || this.onUsageEvent) {
       const event: ApiUsageEvent = {
+        ...(rawIdemKey ? { eventIdempotencyKey: rawIdemKey } : {}),
         organizationId: input.principal.organizationId,
         consumerId: input.principal.consumerId,
         credentialId: input.principal.credentialId,
@@ -517,6 +746,17 @@ export class ApiUsageMeter {
         }
       }
     }
+    return true;
+  }
+
+  public async getSummaryAsync(
+    organizationId: string,
+    environment?: ApiEnvironment
+  ): Promise<ApiUsageSummary> {
+    if (this.backend) {
+      return await this.backend.getSummary(organizationId, environment);
+    }
+    return this.getSummary(organizationId, environment);
   }
 
   public getSummary(
@@ -530,6 +770,7 @@ export class ApiUsageMeter {
     let errorCount = 0;
     let lastRequestAt: string | null = null;
     const byEndpoint: Record<string, { requests: number; units: number; errors: number }> = {};
+    const byCredential: Record<string, { requests: number; units: number; errors: number }> = {};
 
     for (const env of envs) {
       const bucket = this.summaries.get(`${cleanOrgId}:${env}`);
@@ -547,6 +788,13 @@ export class ApiUsageMeter {
         existing.errors += stats.errors;
         byEndpoint[ep] = existing;
       }
+      for (const [credId, stats] of bucket.byCredential.entries()) {
+        const existing = byCredential[credId] ?? { requests: 0, units: 0, errors: 0 };
+        existing.requests += stats.requests;
+        existing.units += stats.units;
+        existing.errors += stats.errors;
+        byCredential[credId] = existing;
+      }
     }
 
     return {
@@ -556,6 +804,7 @@ export class ApiUsageMeter {
       totalUnits,
       errorCount,
       byEndpoint,
+      byCredential,
       lastRequestAt,
       billingStatus: 'PENDING',
     };
