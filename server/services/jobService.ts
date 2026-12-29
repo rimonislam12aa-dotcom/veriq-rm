@@ -22,6 +22,8 @@ import {
 } from './auditService.js';
 import { sanitizeCorrelationId } from './eventRegistry.js';
 import type { EventService } from './eventService.js';
+import type { TenantEvidenceStore } from './api/apiTenantStore.js';
+import type { ApiCredentialPrincipal } from './api/apiAuth.js';
 import {
   buildInvestigationHistoryEntry,
   buildSearchHistoryEntry,
@@ -88,6 +90,7 @@ export interface BackgroundJobServiceOptions {
   identityService?: IdentityService;
   sessionLifecycle?: SessionLifecycleService;
   historyStore?: HistoryStore;
+  tenantEvidenceStore?: TenantEvidenceStore;
   auditStore?: Phase2Store;
   auditService?: AuditService;
   eventService?: EventService;
@@ -114,6 +117,7 @@ export class BackgroundJobService {
   private readonly identityService: IdentityService;
   private readonly sessionLifecycle: SessionLifecycleService;
   private readonly historyStore: HistoryStore | null;
+  private readonly tenantEvidenceStore: TenantEvidenceStore | null;
   private readonly auditStore: Phase2Store | null;
   private readonly auditService: AuditService;
   private readonly eventService: EventService | null;
@@ -126,6 +130,7 @@ export class BackgroundJobService {
     this.getEnv = options?.getEnv ?? (() => process.env);
     this.identityService = options?.identityService ?? createIdentityService();
     this.historyStore = options?.historyStore ?? null;
+    this.tenantEvidenceStore = options?.tenantEvidenceStore ?? null;
     this.auditStore = options?.auditStore ?? null;
     this.auditService =
       options?.auditService ?? createAuditService({ auditStore: this.auditStore });
@@ -218,7 +223,7 @@ export class BackgroundJobService {
 
       const searchOutcome = await deps.runSearch(query, language, { forceRefresh });
       let persistedToHistory = false;
-      if (this.historyStore && this.historyStore.isConfigured()) {
+      if (job.ownerSessionId && this.historyStore && this.historyStore.isConfigured()) {
         try {
           const entry = validateAndNormalizeHistoryEntry(
             buildSearchHistoryEntry(searchOutcome.data)
@@ -252,13 +257,33 @@ export class BackgroundJobService {
 
       const reportOutcome = await deps.runInvestigate(query, language, { forceRefresh });
       let persistedToHistory = false;
-      if (this.historyStore && this.historyStore.isConfigured()) {
+      if (job.ownerSessionId && this.historyStore && this.historyStore.isConfigured()) {
         try {
           const entry = validateAndNormalizeHistoryEntry(
             buildInvestigationHistoryEntry(reportOutcome.data)
           );
           const maxEntries = resolveHistoryMaxEntries(this.getEnv());
           await this.historyStore.upsertEntry(job.ownerSessionId, entry, maxEntries);
+          persistedToHistory = true;
+        } catch {
+          persistedToHistory = false;
+        }
+      } else if (
+        job.ownerOrganizationId &&
+        this.tenantEvidenceStore &&
+        this.tenantEvidenceStore.isConfigured()
+      ) {
+        try {
+          await this.tenantEvidenceStore.upsertRecord({
+            organizationId: job.ownerOrganizationId,
+            entryId: reportOutcome.data.id,
+            credentialId: job.credentialId,
+            query: reportOutcome.data.query,
+            language: reportOutcome.data.reportLanguage,
+            assessment: reportOutcome.data.assessment ?? null,
+            sourceCount: reportOutcome.data.sections.sourceAnalysis.length,
+            payloadJson: reportOutcome.data as unknown as Record<string, unknown>,
+          });
           persistedToHistory = true;
         } catch {
           persistedToHistory = false;
@@ -336,10 +361,14 @@ export class BackgroundJobService {
     if (this.eventService) {
       const actorCtx = {
         actorId: event.actor,
-        actorKind: params.workerId ? ('worker' as const) : ('anonymous_session' as const),
+        actorKind: params.workerId
+          ? ('worker' as const)
+          : params.job?.identityKind === 'api_consumer'
+            ? ('api_consumer' as const)
+            : ('anonymous_session' as const),
         identityId: params.identityId ?? params.job?.identityId ?? null,
         sessionId: params.job?.ownerSessionId ?? null,
-        role: 'background_job_service',
+        role: params.job?.identityKind === 'api_consumer' ? 'api_consumer' : 'background_job_service',
         verified: params.status !== 'blocked',
         ipAddress: safeIp,
       };
@@ -824,6 +853,219 @@ export class BackgroundJobService {
       detail: `Cancelled ${outcome.job.jobType} job (${reason}).`,
     });
 
+    return {
+      cancelled: true,
+      job: toPublicJobSummary(outcome.job),
+      backend: this.store.backend,
+    };
+  }
+
+  public async submitJobForOrganization(
+    req: Request,
+    res: Response,
+    principal: ApiCredentialPrincipal,
+    rawInput: unknown
+  ): Promise<{
+    ok: true;
+    created: boolean;
+    deduplicated: boolean;
+    job: PublicBackgroundJobSummary;
+    backend: HistoryBackend;
+  }> {
+    if (!this.store.isConfigured()) {
+      throw new DatabaseNotConfiguredError('Background job storage is not configured.');
+    }
+    if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+      throw new JobLifecycleError('INVALID_JOB_REQUEST', 'Request body must be a JSON object.', 400);
+    }
+
+    const body = rawInput as Record<string, unknown>;
+    const jobType = body.type ?? body.jobType;
+    if (!isValidJobType(jobType)) {
+      throw new JobLifecycleError(
+        'INVALID_JOB_TYPE',
+        'Job type must be one of: "search", "investigation", "maintenance".',
+        400
+      );
+    }
+
+    const requestCorrelationId = this.eventService?.getCorrelationIdFromRequest(req, res) ?? null;
+    const rawPayloadInput =
+      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+        ? { ...(body.payload as Record<string, unknown>) }
+        : { ...body };
+    if (requestCorrelationId && rawPayloadInput.correlationId === undefined) {
+      rawPayloadInput.correlationId = requestCorrelationId;
+    }
+
+    const normalizedPayload = validateJobPayload(jobType, rawPayloadInput);
+    const idempotencyKey = normalizeIdempotencyKey(
+      body.idempotencyKey ?? req.headers['idempotency-key']
+    );
+    const maxAttempts = normalizeMaxAttempts(body.maxAttempts);
+
+    const { job, deduplicated } = await this.store.enqueueJob({
+      jobType,
+      ownerOrganizationId: principal.organizationId,
+      credentialId: principal.credentialId,
+      identityId: principal.organizationId,
+      identityKind: 'api_consumer',
+      payload: normalizedPayload,
+      idempotencyKey,
+      maxAttempts,
+    });
+
+    await this.emitAudit(req, {
+      eventType: deduplicated ? 'job_deduplicated' : 'job_created',
+      jobId: job.id,
+      job,
+      identityId: principal.organizationId,
+      correlationId: requestCorrelationId,
+      status: 'success',
+      detail: deduplicated
+        ? `Deduplicated tenant ${job.jobType} job submission.`
+        : `Queued tenant background ${job.jobType} job (org=${principal.organizationId.slice(0, 8)}).`,
+    });
+
+    if (!deduplicated) {
+      this.queue.nudge();
+    }
+
+    return {
+      ok: true,
+      created: !deduplicated,
+      deduplicated,
+      job: toPublicJobSummary(job),
+      backend: this.store.backend,
+    };
+  }
+
+  public async listJobsForOrganization(
+    principal: ApiCredentialPrincipal,
+    options?: { limit?: number; status?: unknown }
+  ): Promise<{
+    jobs: PublicBackgroundJobSummary[];
+    backend: HistoryBackend;
+  }> {
+    if (!this.store.isConfigured()) {
+      throw new DatabaseNotConfiguredError('Background job storage is not configured.');
+    }
+    let statusFilter: JobStatus | undefined;
+    if (options?.status !== undefined && options.status !== '') {
+      if (!isValidJobStatus(options.status)) {
+        throw new JobLifecycleError('INVALID_JOB_STATUS', 'Invalid job status filter.', 400);
+      }
+      statusFilter = options.status;
+    }
+    const records = await this.store.listJobsByOrganization(principal.organizationId, {
+      limit: options?.limit,
+      status: statusFilter,
+    });
+    return {
+      jobs: records.map(toPublicJobSummary),
+      backend: this.store.backend,
+    };
+  }
+
+  public async getJobForOrganization(
+    req: Request,
+    principal: ApiCredentialPrincipal,
+    rawJobId: string
+  ): Promise<{
+    job: PublicBackgroundJobSummary;
+    backend: HistoryBackend;
+  }> {
+    if (!this.store.isConfigured()) {
+      throw new DatabaseNotConfiguredError('Background job storage is not configured.');
+    }
+    const cleanJobId = String(rawJobId ?? '').trim().toLowerCase();
+    if (!isValidUuid(cleanJobId)) {
+      throw new JobLifecycleError('INVALID_JOB_ID', 'Job ID must be a valid UUID.', 400);
+    }
+    const job = await this.store.getJobById(cleanJobId);
+    if (!job || !job.ownerOrganizationId) {
+      throw new JobLifecycleError('JOB_NOT_FOUND', 'Background job was not found.', 404);
+    }
+    if (job.ownerOrganizationId.toLowerCase() !== principal.organizationId.toLowerCase()) {
+      await this.emitAudit(req, {
+        eventType: 'job_ownership_denied',
+        jobId: cleanJobId,
+        identityId: principal.organizationId,
+        status: 'blocked',
+        detail: 'Cross-organization job retrieval blocked.',
+      });
+      throw new JobLifecycleError('JOB_NOT_FOUND', 'Background job was not found.', 404);
+    }
+    return {
+      job: toPublicJobSummary(job),
+      backend: this.store.backend,
+    };
+  }
+
+  public async cancelJobForOrganization(
+    req: Request,
+    principal: ApiCredentialPrincipal,
+    rawJobId: string,
+    rawReason?: unknown
+  ): Promise<{
+    cancelled: boolean;
+    job: PublicBackgroundJobSummary;
+    backend: HistoryBackend;
+  }> {
+    if (!this.store.isConfigured()) {
+      throw new DatabaseNotConfiguredError('Background job storage is not configured.');
+    }
+    const cleanJobId = String(rawJobId ?? '').trim().toLowerCase();
+    if (!isValidUuid(cleanJobId)) {
+      throw new JobLifecycleError('INVALID_JOB_ID', 'Job ID must be a valid UUID.', 400);
+    }
+    const existing = await this.store.getJobById(cleanJobId);
+    if (!existing || !existing.ownerOrganizationId) {
+      throw new JobLifecycleError('JOB_NOT_FOUND', 'Background job was not found.', 404);
+    }
+    if (existing.ownerOrganizationId.toLowerCase() !== principal.organizationId.toLowerCase()) {
+      await this.emitAudit(req, {
+        eventType: 'job_ownership_denied',
+        jobId: cleanJobId,
+        identityId: principal.organizationId,
+        status: 'blocked',
+        detail: 'Cross-organization job cancellation blocked.',
+      });
+      throw new JobLifecycleError('JOB_NOT_FOUND', 'Background job was not found.', 404);
+    }
+    if (TERMINAL_JOB_STATUSES.has(existing.status)) {
+      throw new JobLifecycleError(
+        'JOB_ALREADY_TERMINAL',
+        `Cannot cancel job in terminal status "${existing.status}".`,
+        409
+      );
+    }
+    const reason =
+      typeof rawReason === 'string' && rawReason.trim()
+        ? redactSensitiveText(rawReason.trim(), { maxLength: 300 })
+        : 'Cancelled by authenticated organization';
+    const outcome = await this.store.cancelJob({
+      jobId: cleanJobId,
+      reason,
+    });
+    if (!outcome.applied || !outcome.job) {
+      if (outcome.reason === 'already_terminal' && outcome.job) {
+        throw new JobLifecycleError(
+          'JOB_ALREADY_TERMINAL',
+          `Cannot cancel job in terminal status "${outcome.job.status}".`,
+          409
+        );
+      }
+      throw new JobLifecycleError('JOB_NOT_FOUND', 'Background job was not found.', 404);
+    }
+    await this.emitAudit(req, {
+      eventType: 'job_cancelled',
+      jobId: outcome.job.id,
+      job: outcome.job,
+      identityId: principal.organizationId,
+      status: 'success',
+      detail: `Cancelled tenant ${outcome.job.jobType} job (${reason}).`,
+    });
     return {
       cancelled: true,
       job: toPublicJobSummary(outcome.job),

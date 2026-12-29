@@ -788,7 +788,7 @@ export type VeriqEventMetadataMap = {
 
 export interface EventActorContext {
   actorId: string;
-  actorKind: 'anonymous_session' | 'registered_user' | 'admin' | 'system' | 'worker';
+  actorKind: 'anonymous_session' | 'registered_user' | 'api_consumer' | 'admin' | 'system' | 'worker';
   identityId: string | null;
   sessionId: string | null;
   role: string | null;
@@ -828,7 +828,7 @@ export interface EmitEventInput<T extends VeriqEventType = VeriqEventType> {
 const BaseActorSchema = z
   .object({
     actorId: z.string().trim().min(1).max(64),
-    actorKind: z.enum(['anonymous_session', 'registered_user', 'admin', 'system', 'worker']),
+    actorKind: z.enum(['anonymous_session', 'registered_user', 'api_consumer', 'admin', 'system', 'worker']),
     identityId: z.string().uuid().nullable(),
     sessionId: z.string().uuid().nullable(),
     role: z.string().trim().min(1).max(64).nullable(),
@@ -872,6 +872,8 @@ function normalizeActorContext(partial?: Partial<EventActorContext>): EventActor
   if (!rawActorId) {
     if (identityId) {
       rawActorId = `ident_${identityId.slice(0, 8)}`;
+    } else if (actorKind === 'api_consumer') {
+      rawActorId = 'api_consumer';
     } else if (actorKind === 'worker') {
       rawActorId = 'worker';
     } else if (actorKind === 'system') {

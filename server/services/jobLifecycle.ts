@@ -5,6 +5,7 @@ import type { IdentityKind } from './identityService.js';
 
 export type BackgroundJobType = 'search' | 'investigation' | 'maintenance';
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type JobIdentityKind = IdentityKind | 'api_consumer';
 
 export const BACKGROUND_JOB_TYPES: readonly BackgroundJobType[] = [
   'search',
@@ -59,9 +60,11 @@ export interface BackgroundJobRecord {
   id: string;
   jobType: BackgroundJobType;
   status: JobStatus;
-  ownerSessionId: string;
+  ownerSessionId: string | null;
+  ownerOrganizationId: string | null;
+  credentialId: string | null;
   identityId: string;
-  identityKind: IdentityKind;
+  identityKind: JobIdentityKind;
   idempotencyKey: string | null;
   requestHash: string;
   payload: Record<string, unknown>;
@@ -88,7 +91,8 @@ export interface PublicBackgroundJobSummary {
   jobType: BackgroundJobType;
   status: JobStatus;
   identityId: string;
-  identityKind: IdentityKind;
+  identityKind: JobIdentityKind;
+  ownerOrganizationId?: string | null;
   idempotencyKey: string | null;
   attemptCount: number;
   maxAttempts: number;
@@ -317,6 +321,7 @@ export function toPublicJobSummary(job: BackgroundJobRecord): PublicBackgroundJo
     status: job.status,
     identityId: job.identityId,
     identityKind: job.identityKind,
+    ...(job.ownerOrganizationId ? { ownerOrganizationId: job.ownerOrganizationId } : {}),
     idempotencyKey: job.idempotencyKey,
     attemptCount: job.attemptCount,
     maxAttempts: job.maxAttempts,

@@ -64,13 +64,25 @@ import {
   type EvidenceIntelligenceService,
 } from './server/services/evidence/index.js';
 import {
+  createApiCredentialAdminRouter,
+  createApiCredentialStore,
   createApiIdempotencyStore,
+  createApiKeyAuthService,
   createApiOrchestrator,
+  createApiUsageMeter,
   createOrchestratedApiRouter,
+  createTenantEvidenceStore,
+  createTenantRateLimiter,
   requestContextMiddleware,
   centralApiErrorHandler,
+  type ApiCredentialStore,
+  type ApiEnvironment,
   type ApiIdempotencyStore,
+  type ApiKeyAuthService,
   type ApiOrchestrator,
+  type ApiUsageMeter,
+  type TenantEvidenceStore,
+  type TenantRateLimiter,
 } from './server/services/api/index.js';
 import { createEvaluationApiRouter } from './server/evaluationApiRoutes.js';
 import {
@@ -134,6 +146,12 @@ export interface CreateVeriqAppOptions {
   evidenceEngine?: EvidenceIntelligenceService;
   unifiedWorkflow?: UnifiedVerificationWorkflow;
   idempotencyStore?: ApiIdempotencyStore;
+  apiCredentialStore?: ApiCredentialStore;
+  apiAuthService?: ApiKeyAuthService;
+  tenantEvidenceStore?: TenantEvidenceStore;
+  tenantRateLimiter?: TenantRateLimiter;
+  usageMeter?: ApiUsageMeter;
+  apiEnvironment?: ApiEnvironment | null;
   apiOrchestrator?: ApiOrchestrator;
   autoStartJobWorker?: boolean;
   skipFrontendMiddleware?: boolean;
@@ -185,6 +203,11 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   evidenceEngine: EvidenceIntelligenceService;
   unifiedWorkflow: UnifiedVerificationWorkflow;
   idempotencyStore: ApiIdempotencyStore;
+  apiCredentialStore: ApiCredentialStore;
+  apiAuthService: ApiKeyAuthService;
+  tenantEvidenceStore: TenantEvidenceStore;
+  tenantRateLimiter: TenantRateLimiter;
+  usageMeter: ApiUsageMeter;
   apiOrchestrator: ApiOrchestrator;
 }> {
   const getEnv = options?.getEnv ?? (() => process.env);
@@ -275,6 +298,45 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       getEnv,
     });
 
+  const apiCredentialStore =
+    options?.apiCredentialStore ??
+    createApiCredentialStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      gatewayAdapter: options?.postgresAdapter,
+      getEnv,
+    });
+
+  const tenantEvidenceStore =
+    options?.tenantEvidenceStore ??
+    createTenantEvidenceStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      postgresAdapter: options?.postgresAdapter,
+      getEnv,
+    });
+
+  const tenantRateLimiter =
+    options?.tenantRateLimiter ?? createTenantRateLimiter();
+
+  const usageMeter = options?.usageMeter ?? createApiUsageMeter();
+
+  const apiAuthService =
+    options?.apiAuthService ??
+    createApiKeyAuthService({
+      credentialStore: apiCredentialStore,
+      getEnv,
+      auditService,
+      eventService,
+      expectedEnvironment: options?.apiEnvironment ?? null,
+    });
+
   const jobService =
     options?.jobService ??
     createBackgroundJobService(jobStore, {
@@ -282,6 +344,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       identityService,
       sessionLifecycle,
       historyStore,
+      tenantEvidenceStore,
       auditStore: store,
       auditService,
       eventService,
@@ -338,6 +401,10 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       evidenceEngine,
       unifiedWorkflow,
       idempotencyStore,
+      apiAuthService,
+      tenantEvidenceStore,
+      tenantRateLimiter,
+      usageMeter,
       runSearch: runSearchFn,
       runInvestigate: runInvestigateFn,
       getEnv,
@@ -517,6 +584,17 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       lockoutMaxAttempts: options?.lockoutMaxAttempts,
       auditService,
       eventService,
+    })
+  );
+  app.use(
+    '/api/admin/api-tenants',
+    createApiCredentialAdminRouter({
+      adminStore: store,
+      credentialStore: apiCredentialStore,
+      usageMeter,
+      auditService,
+      eventService,
+      getEnv,
     })
   );
   app.use(
@@ -902,6 +980,11 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     evidenceEngine,
     unifiedWorkflow,
     idempotencyStore,
+    apiCredentialStore,
+    apiAuthService,
+    tenantEvidenceStore,
+    tenantRateLimiter,
+    usageMeter,
     apiOrchestrator,
   };
 }

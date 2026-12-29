@@ -33,6 +33,7 @@ import {
   sanitizeJobError,
   type BackgroundJobRecord,
   type BackgroundJobType,
+  type JobIdentityKind,
   type JobStatus,
   type RetryBackoffPolicy,
 } from './jobLifecycle.js';
@@ -40,9 +41,11 @@ import { generateSecureSessionToken, hashSessionToken } from './sessionToken.js'
 
 export interface EnqueueBackgroundJobInput {
   jobType: BackgroundJobType;
-  ownerSessionId: string;
+  ownerSessionId?: string | null;
+  ownerOrganizationId?: string | null;
+  credentialId?: string | null;
   identityId: string;
-  identityKind: IdentityKind;
+  identityKind: JobIdentityKind;
   payload: Record<string, unknown>;
   idempotencyKey?: string | null;
   maxAttempts?: number;
@@ -84,6 +87,10 @@ export interface BackgroundJobStore {
     ownerSessionId: string,
     options?: { limit?: number; status?: JobStatus }
   ): Promise<BackgroundJobRecord[]>;
+  listJobsByOrganization(
+    ownerOrganizationId: string,
+    options?: { limit?: number; status?: JobStatus }
+  ): Promise<BackgroundJobRecord[]>;
   claimNextJob(options: {
     workerId: string;
     leaseDurationMs?: number;
@@ -116,6 +123,7 @@ export interface BackgroundJobStore {
   ): Promise<AbandonedJobRecoveryOutcome>;
   cleanupExpiredJobs(batchLimit?: number): Promise<number>;
   purgeJobsForSession(ownerSessionId: string): Promise<number>;
+  purgeJobsForOrganization(ownerOrganizationId: string): Promise<number>;
 }
 
 function toIso(val: unknown): string {
@@ -171,16 +179,73 @@ function isPostgresUniqueViolationError(err: unknown): boolean {
   return String((err as { code?: unknown }).code ?? '') === '23505';
 }
 
+function resolveJobOwnerXor(input: EnqueueBackgroundJobInput): {
+  ownerSessionId: string | null;
+  ownerOrganizationId: string | null;
+  credentialId: string | null;
+  identityKind: JobIdentityKind;
+} {
+  const hasSession = Boolean(input.ownerSessionId && String(input.ownerSessionId).trim());
+  const hasOrg = Boolean(input.ownerOrganizationId && String(input.ownerOrganizationId).trim());
+  if (hasSession === hasOrg) {
+    throw new JobLifecycleError(
+      'INVALID_JOB_OWNER',
+      'Exactly one of ownerSessionId or ownerOrganizationId is required for background jobs.',
+      400
+    );
+  }
+  if (hasOrg) {
+    const cleanOrg = String(input.ownerOrganizationId).trim().toLowerCase();
+    if (!isValidUuid(cleanOrg)) {
+      throw new JobLifecycleError('INVALID_JOB_OWNER', 'ownerOrganizationId must be a valid UUID.', 400);
+    }
+    const cleanCred =
+      input.credentialId && isValidUuid(input.credentialId)
+        ? input.credentialId.trim().toLowerCase()
+        : null;
+    return {
+      ownerSessionId: null,
+      ownerOrganizationId: cleanOrg,
+      credentialId: cleanCred,
+      identityKind: 'api_consumer',
+    };
+  }
+  const cleanSession = String(input.ownerSessionId).trim().toLowerCase();
+  if (!isValidUuid(cleanSession)) {
+    throw new JobLifecycleError('INVALID_JOB_OWNER', 'ownerSessionId must be a valid UUID.', 400);
+  }
+  if (input.identityKind === 'api_consumer') {
+    throw new JobLifecycleError(
+      'INVALID_JOB_OWNER',
+      'api_consumer jobs require ownerOrganizationId.',
+      400
+    );
+  }
+  return {
+    ownerSessionId: cleanSession,
+    ownerOrganizationId: null,
+    credentialId: null,
+    identityKind: input.identityKind,
+  };
+}
+
 function mapJobRow(row: Record<string, unknown>): BackgroundJobRecord {
+  const rawKind = String(row.identity_kind ?? 'anonymous_session');
+  const identityKind: JobIdentityKind =
+    rawKind === 'api_consumer'
+      ? 'api_consumer'
+      : rawKind === 'registered_user'
+        ? 'registered_user'
+        : 'anonymous_session';
   return {
     id: String(row.id),
     jobType: row.job_type as BackgroundJobType,
     status: row.status as JobStatus,
-    ownerSessionId: String(row.owner_session_id),
+    ownerSessionId: row.owner_session_id ? String(row.owner_session_id) : null,
+    ownerOrganizationId: row.owner_organization_id ? String(row.owner_organization_id) : null,
+    credentialId: row.credential_id ? String(row.credential_id) : null,
     identityId: String(row.identity_id),
-    identityKind: (row.identity_kind === 'registered_user'
-      ? 'registered_user'
-      : 'anonymous_session'),
+    identityKind,
     idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : null,
     requestHash: String(row.request_hash),
     payload: parseJsonObject(row.payload_json) ?? {},
@@ -233,6 +298,21 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
   }
 
   public initialize(): void {
+    const existingCols = this.db
+      .prepare('PRAGMA table_info(background_jobs);')
+      .all() as Array<{ name?: string }>;
+    if (existingCols.length > 0 && !existingCols.some((c) => c.name === 'owner_organization_id')) {
+      this.db.exec(`
+        ALTER TABLE background_jobs RENAME TO background_jobs_legacy_v1;
+        DROP INDEX IF EXISTS idx_sqlite_background_jobs_idempotency;
+        DROP INDEX IF EXISTS idx_sqlite_background_jobs_active_dedup;
+        DROP INDEX IF EXISTS idx_sqlite_background_jobs_claimable;
+        DROP INDEX IF EXISTS idx_sqlite_background_jobs_stale_leases;
+        DROP INDEX IF EXISTS idx_sqlite_background_jobs_owner_created;
+        DROP INDEX IF EXISTS idx_sqlite_background_jobs_expires_at;
+      `);
+    }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS background_jobs (
         id TEXT PRIMARY KEY,
@@ -240,10 +320,12 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         status TEXT NOT NULL DEFAULT 'queued' CHECK (
           status IN ('queued', 'running', 'completed', 'failed', 'cancelled')
         ),
-        owner_session_id TEXT NOT NULL,
+        owner_session_id TEXT,
+        owner_organization_id TEXT,
+        credential_id TEXT,
         identity_id TEXT NOT NULL,
         identity_kind TEXT NOT NULL DEFAULT 'anonymous_session' CHECK (
-          identity_kind IN ('anonymous_session', 'registered_user')
+          identity_kind IN ('anonymous_session', 'registered_user', 'api_consumer')
         ),
         idempotency_key TEXT,
         request_hash TEXT NOT NULL,
@@ -266,6 +348,10 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         updated_at TEXT NOT NULL,
         CHECK (attempt_count <= max_attempts),
         CHECK (
+          (owner_session_id IS NOT NULL AND owner_organization_id IS NULL AND credential_id IS NULL AND identity_kind IN ('anonymous_session', 'registered_user'))
+          OR (owner_session_id IS NULL AND owner_organization_id IS NOT NULL AND identity_kind = 'api_consumer')
+        ),
+        CHECK (
           (lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL)
           OR (lease_owner IS NOT NULL AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)
         )
@@ -273,11 +359,19 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_background_jobs_idempotency
         ON background_jobs (owner_session_id, job_type, idempotency_key)
-        WHERE idempotency_key IS NOT NULL;
+        WHERE idempotency_key IS NOT NULL AND owner_organization_id IS NULL;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_background_jobs_org_idempotency
+        ON background_jobs (owner_organization_id, job_type, idempotency_key)
+        WHERE idempotency_key IS NOT NULL AND owner_organization_id IS NOT NULL;
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_background_jobs_active_dedup
         ON background_jobs (owner_session_id, job_type, request_hash)
-        WHERE status IN ('queued', 'running');
+        WHERE status IN ('queued', 'running') AND owner_organization_id IS NULL;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_background_jobs_org_active_dedup
+        ON background_jobs (owner_organization_id, job_type, request_hash)
+        WHERE status IN ('queued', 'running') AND owner_organization_id IS NOT NULL;
 
       CREATE INDEX IF NOT EXISTS idx_sqlite_background_jobs_claimable
         ON background_jobs (next_run_at ASC, created_at ASC)
@@ -288,11 +382,36 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         WHERE status = 'running';
 
       CREATE INDEX IF NOT EXISTS idx_sqlite_background_jobs_owner_created
-        ON background_jobs (owner_session_id, created_at DESC);
+        ON background_jobs (owner_session_id, created_at DESC)
+        WHERE owner_organization_id IS NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_sqlite_background_jobs_org_created
+        ON background_jobs (owner_organization_id, created_at DESC)
+        WHERE owner_organization_id IS NOT NULL;
 
       CREATE INDEX IF NOT EXISTS idx_sqlite_background_jobs_expires_at
         ON background_jobs (expires_at ASC);
     `);
+
+    if (existingCols.length > 0 && !existingCols.some((c) => c.name === 'owner_organization_id')) {
+      this.db.exec(`
+        INSERT INTO background_jobs (
+          id, job_type, status, owner_session_id, owner_organization_id, credential_id,
+          identity_id, identity_kind, idempotency_key, request_hash, payload_json, result_json,
+          attempt_count, max_attempts, next_run_at, lease_owner, lease_token, lease_expires_at,
+          error_code, error_message, cancel_reason, started_at, finished_at, cancelled_at,
+          expires_at, created_at, updated_at
+        )
+        SELECT
+          id, job_type, status, owner_session_id, NULL, NULL,
+          identity_id, identity_kind, idempotency_key, request_hash, payload_json, result_json,
+          attempt_count, max_attempts, next_run_at, lease_owner, lease_token, lease_expires_at,
+          error_code, error_message, cancel_reason, started_at, finished_at, cancelled_at,
+          expires_at, created_at, updated_at
+        FROM background_jobs_legacy_v1;
+        DROP TABLE background_jobs_legacy_v1;
+      `);
+    }
   }
 
   public async healthCheck(): Promise<boolean> {
@@ -307,6 +426,13 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
   public async enqueueJob(
     input: EnqueueBackgroundJobInput
   ): Promise<{ job: BackgroundJobRecord; deduplicated: boolean }> {
+    const owner = resolveJobOwnerXor(input);
+    const isOrg = owner.ownerOrganizationId !== null;
+    const ownerWhereSql = isOrg
+      ? 'owner_organization_id = ? AND owner_session_id IS NULL'
+      : 'owner_session_id = ? AND owner_organization_id IS NULL';
+    const ownerParam = isOrg ? owner.ownerOrganizationId! : owner.ownerSessionId!;
+
     const requestHash = computeJobRequestHash(input.jobType, input.payload);
     const idempotencyKey = input.idempotencyKey ?? null;
     const maxAttempts = input.maxAttempts ?? DEFAULT_JOB_MAX_ATTEMPTS;
@@ -324,11 +450,11 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
           .prepare(
             `
             SELECT * FROM background_jobs
-            WHERE owner_session_id = ? AND job_type = ? AND idempotency_key = ?
+            WHERE ${ownerWhereSql} AND job_type = ? AND idempotency_key = ?
             LIMIT 1;
             `
           )
-          .get(input.ownerSessionId, input.jobType, idempotencyKey) as
+          .get(ownerParam, input.jobType, idempotencyKey) as
           | Record<string, unknown>
           | undefined;
         if (byKey) {
@@ -348,12 +474,12 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         .prepare(
           `
           SELECT * FROM background_jobs
-          WHERE owner_session_id = ? AND job_type = ? AND request_hash = ?
+          WHERE ${ownerWhereSql} AND job_type = ? AND request_hash = ?
             AND status IN ('queued', 'running')
           LIMIT 1;
           `
         )
-        .get(input.ownerSessionId, input.jobType, requestHash) as
+        .get(ownerParam, input.jobType, requestHash) as
         | Record<string, unknown>
         | undefined;
       if (activeDup) {
@@ -365,8 +491,8 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         .prepare(
           `
           INSERT INTO background_jobs (
-            id, job_type, status, owner_session_id, identity_id, identity_kind,
-            idempotency_key, request_hash, payload_json, result_json,
+            id, job_type, status, owner_session_id, owner_organization_id, credential_id,
+            identity_id, identity_kind, idempotency_key, request_hash, payload_json, result_json,
             attempt_count, max_attempts, next_run_at,
             lease_owner, lease_token, lease_expires_at,
             error_code, error_message, cancel_reason,
@@ -374,7 +500,7 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
             expires_at, created_at, updated_at
           ) VALUES (
             ?, ?, 'queued', ?, ?, ?,
-            ?, ?, ?, NULL,
+            ?, ?, ?, ?, ?, NULL,
             0, ?, ?,
             NULL, NULL, NULL,
             NULL, NULL, NULL,
@@ -386,9 +512,11 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         .run(
           jobId,
           input.jobType,
-          input.ownerSessionId,
+          owner.ownerSessionId,
+          owner.ownerOrganizationId,
+          owner.credentialId,
           input.identityId,
-          input.identityKind,
+          owner.identityKind,
           idempotencyKey,
           requestHash,
           payloadJson,
@@ -416,11 +544,11 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
             .prepare(
               `
               SELECT * FROM background_jobs
-              WHERE owner_session_id = ? AND job_type = ? AND idempotency_key = ?
+              WHERE ${ownerWhereSql} AND job_type = ? AND idempotency_key = ?
               LIMIT 1;
               `
             )
-            .get(input.ownerSessionId, input.jobType, idempotencyKey) as
+            .get(ownerParam, input.jobType, idempotencyKey) as
             | Record<string, unknown>
             | undefined;
           if (byKeyAfterRace) {
@@ -438,12 +566,12 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
           .prepare(
             `
             SELECT * FROM background_jobs
-            WHERE owner_session_id = ? AND job_type = ? AND request_hash = ?
+            WHERE ${ownerWhereSql} AND job_type = ? AND request_hash = ?
               AND status IN ('queued', 'running')
             LIMIT 1;
             `
           )
-          .get(input.ownerSessionId, input.jobType, requestHash) as
+          .get(ownerParam, input.jobType, requestHash) as
           | Record<string, unknown>
           | undefined;
         if (activeDupAfterRace) {
@@ -472,7 +600,7 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         .prepare(
           `
           SELECT * FROM background_jobs
-          WHERE owner_session_id = ? AND status = ?
+          WHERE owner_session_id = ? AND owner_organization_id IS NULL AND status = ?
           ORDER BY created_at DESC
           LIMIT ?;
           `
@@ -484,12 +612,45 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
       .prepare(
         `
         SELECT * FROM background_jobs
-        WHERE owner_session_id = ?
+        WHERE owner_session_id = ? AND owner_organization_id IS NULL
         ORDER BY created_at DESC
         LIMIT ?;
         `
       )
       .all(ownerSessionId, limit) as Record<string, unknown>[];
+    return rows.map(mapJobRow);
+  }
+
+  public async listJobsByOrganization(
+    ownerOrganizationId: string,
+    options?: { limit?: number; status?: JobStatus }
+  ): Promise<BackgroundJobRecord[]> {
+    if (!isValidUuid(ownerOrganizationId)) return [];
+    const cleanOrgId = ownerOrganizationId.trim().toLowerCase();
+    const limit = Math.min(Math.max(1, Math.floor(options?.limit ?? 50)), 200);
+    if (options?.status) {
+      const rows = this.db
+        .prepare(
+          `
+          SELECT * FROM background_jobs
+          WHERE owner_organization_id = ? AND owner_session_id IS NULL AND status = ?
+          ORDER BY created_at DESC
+          LIMIT ?;
+          `
+        )
+        .all(cleanOrgId, options.status, limit) as Record<string, unknown>[];
+      return rows.map(mapJobRow);
+    }
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM background_jobs
+        WHERE owner_organization_id = ? AND owner_session_id IS NULL
+        ORDER BY created_at DESC
+        LIMIT ?;
+        `
+      )
+      .all(cleanOrgId, limit) as Record<string, unknown>[];
     return rows.map(mapJobRow);
   }
 
@@ -956,8 +1117,16 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
   public async purgeJobsForSession(ownerSessionId: string): Promise<number> {
     if (!isValidUuid(ownerSessionId)) return 0;
     const res = this.db
-      .prepare('DELETE FROM background_jobs WHERE owner_session_id = ?;')
+      .prepare('DELETE FROM background_jobs WHERE owner_session_id = ? AND owner_organization_id IS NULL;')
       .run(ownerSessionId.trim().toLowerCase());
+    return Number(res.changes ?? 0);
+  }
+
+  public async purgeJobsForOrganization(ownerOrganizationId: string): Promise<number> {
+    if (!isValidUuid(ownerOrganizationId)) return 0;
+    const res = this.db
+      .prepare('DELETE FROM background_jobs WHERE owner_organization_id = ? AND owner_session_id IS NULL;')
+      .run(ownerOrganizationId.trim().toLowerCase());
     return Number(res.changes ?? 0);
   }
 }
@@ -1039,6 +1208,13 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
   public async enqueueJob(
     input: EnqueueBackgroundJobInput
   ): Promise<{ job: BackgroundJobRecord; deduplicated: boolean }> {
+    const owner = resolveJobOwnerXor(input);
+    const isOrg = owner.ownerOrganizationId !== null;
+    const ownerWhereSql = isOrg
+      ? 'owner_organization_id = $1::uuid AND owner_session_id IS NULL'
+      : 'owner_session_id = $1::uuid AND owner_organization_id IS NULL';
+    const ownerParam = isOrg ? owner.ownerOrganizationId! : owner.ownerSessionId!;
+
     const adapter = this.resolveAdapter();
     const requestHash = computeJobRequestHash(input.jobType, input.payload);
     const idempotencyKey = input.idempotencyKey ?? null;
@@ -1056,10 +1232,10 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
           const byKey = await client.query(
             `
             SELECT * FROM public.background_jobs
-            WHERE owner_session_id = $1 AND job_type = $2 AND idempotency_key = $3
+            WHERE ${ownerWhereSql} AND job_type = $2 AND idempotency_key = $3
             LIMIT 1;
             `,
-            [input.ownerSessionId, input.jobType, idempotencyKey]
+            [ownerParam, input.jobType, idempotencyKey]
           );
           if (byKey.rows[0]) {
             if (String(byKey.rows[0].request_hash) !== requestHash) {
@@ -1076,11 +1252,11 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
         const activeDup = await client.query(
           `
           SELECT * FROM public.background_jobs
-          WHERE owner_session_id = $1 AND job_type = $2 AND request_hash = $3
+          WHERE ${ownerWhereSql} AND job_type = $2 AND request_hash = $3
             AND status IN ('queued', 'running')
           LIMIT 1;
           `,
-          [input.ownerSessionId, input.jobType, requestHash]
+          [ownerParam, input.jobType, requestHash]
         );
         if (activeDup.rows[0]) {
           return { job: mapJobRow(activeDup.rows[0]), deduplicated: true };
@@ -1089,22 +1265,24 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
         const inserted = await client.query(
           `
           INSERT INTO public.background_jobs (
-            id, job_type, status, owner_session_id, identity_id, identity_kind,
-            idempotency_key, request_hash, payload_json, attempt_count, max_attempts,
-            next_run_at, expires_at, created_at, updated_at
+            id, job_type, status, owner_session_id, owner_organization_id, credential_id,
+            identity_id, identity_kind, idempotency_key, request_hash, payload_json,
+            attempt_count, max_attempts, next_run_at, expires_at, created_at, updated_at
           ) VALUES (
-            $1, $2, 'queued', $3, $4, $5,
-            $6, $7, $8::jsonb, 0, $9,
-            $10::timestamptz, $11::timestamptz, $10::timestamptz, $10::timestamptz
+            $1, $2, 'queued', $3::uuid, $4::uuid, $5::uuid,
+            $6, $7, $8, $9, $10::jsonb,
+            0, $11, $12::timestamptz, $13::timestamptz, $12::timestamptz, $12::timestamptz
           )
           RETURNING *;
           `,
           [
             jobId,
             input.jobType,
-            input.ownerSessionId,
+            owner.ownerSessionId,
+            owner.ownerOrganizationId,
+            owner.credentialId,
             input.identityId,
-            input.identityKind,
+            owner.identityKind,
             idempotencyKey,
             requestHash,
             payloadJson,
@@ -1122,10 +1300,10 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
           const byKeyAfterRace = await adapter.query(
             `
             SELECT * FROM public.background_jobs
-            WHERE owner_session_id = $1 AND job_type = $2 AND idempotency_key = $3
+            WHERE ${ownerWhereSql} AND job_type = $2 AND idempotency_key = $3
             LIMIT 1;
             `,
-            [input.ownerSessionId, input.jobType, idempotencyKey]
+            [ownerParam, input.jobType, idempotencyKey]
           );
           if (byKeyAfterRace.rows[0]) {
             if (String(byKeyAfterRace.rows[0].request_hash) !== requestHash) {
@@ -1142,11 +1320,11 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
         const activeDupAfterRace = await adapter.query(
           `
           SELECT * FROM public.background_jobs
-          WHERE owner_session_id = $1 AND job_type = $2 AND request_hash = $3
+          WHERE ${ownerWhereSql} AND job_type = $2 AND request_hash = $3
             AND status IN ('queued', 'running')
           LIMIT 1;
           `,
-          [input.ownerSessionId, input.jobType, requestHash]
+          [ownerParam, input.jobType, requestHash]
         );
         if (activeDupAfterRace.rows[0]) {
           return { job: mapJobRow(activeDupAfterRace.rows[0]), deduplicated: true };
@@ -1175,7 +1353,7 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
       const res = await adapter.query(
         `
         SELECT * FROM public.background_jobs
-        WHERE owner_session_id = $1 AND status = $2
+        WHERE owner_session_id = $1 AND owner_organization_id IS NULL AND status = $2
         ORDER BY created_at DESC
         LIMIT $3;
         `,
@@ -1186,11 +1364,43 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
     const res = await adapter.query(
       `
       SELECT * FROM public.background_jobs
-      WHERE owner_session_id = $1
+      WHERE owner_session_id = $1 AND owner_organization_id IS NULL
       ORDER BY created_at DESC
       LIMIT $2;
       `,
       [ownerSessionId, limit]
+    );
+    return res.rows.map(mapJobRow);
+  }
+
+  public async listJobsByOrganization(
+    ownerOrganizationId: string,
+    options?: { limit?: number; status?: JobStatus }
+  ): Promise<BackgroundJobRecord[]> {
+    if (!isValidUuid(ownerOrganizationId)) return [];
+    const cleanOrgId = ownerOrganizationId.trim().toLowerCase();
+    const adapter = this.resolveAdapter();
+    const limit = Math.min(Math.max(1, Math.floor(options?.limit ?? 50)), 200);
+    if (options?.status) {
+      const res = await adapter.query(
+        `
+        SELECT * FROM public.background_jobs
+        WHERE owner_organization_id = $1::uuid AND owner_session_id IS NULL AND status = $2
+        ORDER BY created_at DESC
+        LIMIT $3;
+        `,
+        [cleanOrgId, options.status, limit]
+      );
+      return res.rows.map(mapJobRow);
+    }
+    const res = await adapter.query(
+      `
+      SELECT * FROM public.background_jobs
+      WHERE owner_organization_id = $1::uuid AND owner_session_id IS NULL
+      ORDER BY created_at DESC
+      LIMIT $2;
+      `,
+      [cleanOrgId, limit]
     );
     return res.rows.map(mapJobRow);
   }
@@ -1577,8 +1787,17 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
   public async purgeJobsForSession(ownerSessionId: string): Promise<number> {
     if (!isValidUuid(ownerSessionId)) return 0;
     const res = await this.resolveAdapter().query(
-      'DELETE FROM public.background_jobs WHERE owner_session_id = $1;',
+      'DELETE FROM public.background_jobs WHERE owner_session_id = $1 AND owner_organization_id IS NULL;',
       [ownerSessionId.trim().toLowerCase()]
+    );
+    return res.rowCount ?? 0;
+  }
+
+  public async purgeJobsForOrganization(ownerOrganizationId: string): Promise<number> {
+    if (!isValidUuid(ownerOrganizationId)) return 0;
+    const res = await this.resolveAdapter().query(
+      'DELETE FROM public.background_jobs WHERE owner_organization_id = $1::uuid AND owner_session_id IS NULL;',
+      [ownerOrganizationId.trim().toLowerCase()]
     );
     return res.rowCount ?? 0;
   }

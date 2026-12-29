@@ -3,4 +3,8 @@ export * from './apiError.js';
 export * from './apiResponse.js';
 export * from './apiValidation.js';
 export * from './apiIdempotency.js';
+export * from './apiAuth.js';
+export * from './apiTenantStore.js';
+export * from './apiRateLimit.js';
+export * from './apiCredentialRoutes.js';
 export * from './apiOrchestrator.js';

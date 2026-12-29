@@ -48,7 +48,9 @@ export interface StoredIdempotencyResponseBody {
 
 export interface ApiIdempotencyRecord {
   id: string;
-  ownerSessionId: string;
+  ownerSessionId: string | null;
+  ownerOrganizationId: string | null;
+  credentialId: string | null;
   httpMethod: HttpIdempotencyMethod;
   endpoint: string;
   idempotencyKey: string;
@@ -85,7 +87,9 @@ export type IdempotencyBeginResult =
     };
 
 export interface BeginIdempotencyInput {
-  ownerSessionId: string;
+  ownerSessionId?: string | null;
+  ownerOrganizationId?: string | null;
+  credentialId?: string | null;
   httpMethod: HttpIdempotencyMethod;
   endpoint: string;
   idempotencyKey: string;
@@ -95,7 +99,8 @@ export interface BeginIdempotencyInput {
 
 export interface CompleteIdempotencyInput {
   recordId: string;
-  ownerSessionId: string;
+  ownerSessionId?: string | null;
+  ownerOrganizationId?: string | null;
   requestHash: string;
   statusCode: number;
   body: Record<string, unknown> | StoredIdempotencyResponseBody;
@@ -104,7 +109,8 @@ export interface CompleteIdempotencyInput {
 
 export interface FailIdempotencyInput {
   recordId: string;
-  ownerSessionId: string;
+  ownerSessionId?: string | null;
+  ownerOrganizationId?: string | null;
   requestHash: string;
   statusCode: number;
   failureCode: string;
@@ -352,7 +358,9 @@ function mapIdempotencyRow(row: Record<string, unknown>): ApiIdempotencyRecord {
   const parsedHeaders = parseJsonObject<Record<string, string>>(row.response_headers_json);
   return {
     id: String(row.id),
-    ownerSessionId: String(row.owner_session_id),
+    ownerSessionId: row.owner_session_id ? String(row.owner_session_id) : null,
+    ownerOrganizationId: row.owner_organization_id ? String(row.owner_organization_id) : null,
+    credentialId: row.credential_id ? String(row.credential_id) : null,
     httpMethod: String(row.http_method).toUpperCase() as HttpIdempotencyMethod,
     endpoint: String(row.endpoint),
     idempotencyKey: String(row.idempotency_key),
@@ -380,15 +388,62 @@ function mapIdempotencyRow(row: Record<string, unknown>): ApiIdempotencyRecord {
   };
 }
 
+function resolveIdempotencyOwnerXor(input: {
+  ownerSessionId?: string | null;
+  ownerOrganizationId?: string | null;
+  credentialId?: string | null;
+}): {
+  ownerSessionId: string | null;
+  ownerOrganizationId: string | null;
+  credentialId: string | null;
+} {
+  const hasSession = Boolean(input.ownerSessionId && String(input.ownerSessionId).trim());
+  const hasOrg = Boolean(input.ownerOrganizationId && String(input.ownerOrganizationId).trim());
+  if (hasSession === hasOrg) {
+    throw new ValidationError(
+      'Exactly one of ownerSessionId or ownerOrganizationId is required for idempotency.',
+      { code: 'INVALID_IDEMPOTENCY_OWNER' }
+    );
+  }
+  if (hasSession) {
+    if (input.credentialId) {
+      throw new ValidationError(
+        'credentialId cannot be set on session-owned idempotency records.',
+        { code: 'INVALID_IDEMPOTENCY_OWNER' }
+      );
+    }
+    return {
+      ownerSessionId: assertValidUuid(String(input.ownerSessionId), 'ownerSessionId'),
+      ownerOrganizationId: null,
+      credentialId: null,
+    };
+  }
+  const ownerOrganizationId = assertValidUuid(
+    String(input.ownerOrganizationId),
+    'ownerOrganizationId'
+  );
+  const credentialId =
+    input.credentialId && String(input.credentialId).trim()
+      ? assertValidUuid(String(input.credentialId), 'credentialId')
+      : null;
+  return {
+    ownerSessionId: null,
+    ownerOrganizationId,
+    credentialId,
+  };
+}
+
 function validateBeginInput(input: BeginIdempotencyInput): {
-  ownerSessionId: string;
+  ownerSessionId: string | null;
+  ownerOrganizationId: string | null;
+  credentialId: string | null;
   httpMethod: HttpIdempotencyMethod;
   endpoint: string;
   idempotencyKey: string;
   requestHash: string;
   ttlMs: number;
 } {
-  const ownerSessionId = assertValidUuid(input.ownerSessionId, 'ownerSessionId');
+  const owner = resolveIdempotencyOwnerXor(input);
   const httpMethod = String(input.httpMethod).toUpperCase() as HttpIdempotencyMethod;
   if (
     httpMethod !== 'POST' &&
@@ -420,7 +475,7 @@ function validateBeginInput(input: BeginIdempotencyInput): {
   }
   const ttlMs = Math.max(1_000, Math.floor(input.ttlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS));
   return {
-    ownerSessionId,
+    ...owner,
     httpMethod,
     endpoint,
     idempotencyKey,
@@ -459,10 +514,24 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public initialize(): void {
+    const existingCols = this.db
+      .prepare('PRAGMA table_info(api_idempotency_keys);')
+      .all() as Array<{ name?: string }>;
+    if (existingCols.length > 0 && !existingCols.some((c) => c.name === 'owner_organization_id')) {
+      this.db.exec(`
+        ALTER TABLE api_idempotency_keys RENAME TO api_idempotency_keys_legacy_v1;
+        DROP INDEX IF EXISTS idx_sqlite_api_idempotency_keys_scope;
+        DROP INDEX IF EXISTS idx_sqlite_api_idempotency_keys_expires_at;
+        DROP INDEX IF EXISTS idx_sqlite_api_idempotency_keys_status_updated;
+      `);
+    }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS api_idempotency_keys (
         id TEXT PRIMARY KEY,
-        owner_session_id TEXT NOT NULL,
+        owner_session_id TEXT,
+        owner_organization_id TEXT,
+        credential_id TEXT,
         http_method TEXT NOT NULL CHECK (http_method IN ('POST', 'PUT', 'PATCH', 'DELETE')),
         endpoint TEXT NOT NULL,
         idempotency_key TEXT NOT NULL,
@@ -477,11 +546,20 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
         expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        completed_at TEXT
+        completed_at TEXT,
+        CHECK (
+          (owner_session_id IS NOT NULL AND owner_organization_id IS NULL AND credential_id IS NULL)
+          OR (owner_session_id IS NULL AND owner_organization_id IS NOT NULL)
+        )
       );
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_api_idempotency_keys_scope
-        ON api_idempotency_keys (owner_session_id, http_method, endpoint, idempotency_key);
+        ON api_idempotency_keys (owner_session_id, http_method, endpoint, idempotency_key)
+        WHERE owner_organization_id IS NULL;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_api_idempotency_keys_org_scope
+        ON api_idempotency_keys (owner_organization_id, http_method, endpoint, idempotency_key)
+        WHERE owner_organization_id IS NOT NULL;
 
       CREATE INDEX IF NOT EXISTS idx_sqlite_api_idempotency_keys_expires_at
         ON api_idempotency_keys (expires_at ASC);
@@ -489,6 +567,26 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
       CREATE INDEX IF NOT EXISTS idx_sqlite_api_idempotency_keys_status_updated
         ON api_idempotency_keys (status, updated_at ASC);
     `);
+
+    if (existingCols.length > 0 && !existingCols.some((c) => c.name === 'owner_organization_id')) {
+      this.db.exec(`
+        INSERT INTO api_idempotency_keys (
+          id, owner_session_id, owner_organization_id, credential_id,
+          http_method, endpoint, idempotency_key, request_hash,
+          status, response_status_code, response_body_json, response_headers_json,
+          failure_code, retryable, response_too_large,
+          expires_at, created_at, updated_at, completed_at
+        )
+        SELECT
+          id, owner_session_id, NULL, NULL,
+          http_method, endpoint, idempotency_key, request_hash,
+          status, response_status_code, response_body_json, response_headers_json,
+          failure_code, retryable, response_too_large,
+          expires_at, created_at, updated_at, completed_at
+        FROM api_idempotency_keys_legacy_v1;
+        DROP TABLE api_idempotency_keys_legacy_v1;
+      `);
+    }
   }
 
   public async healthCheck(): Promise<boolean> {
@@ -509,15 +607,21 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const isOrg = valid.ownerOrganizationId !== null;
+      const ownerWhereSql = isOrg
+        ? 'owner_organization_id = ? AND owner_session_id IS NULL'
+        : 'owner_session_id = ? AND owner_organization_id IS NULL';
+      const ownerParam = isOrg ? valid.ownerOrganizationId! : valid.ownerSessionId!;
+
       const existing = this.db
         .prepare(
           `
           SELECT * FROM api_idempotency_keys
-          WHERE owner_session_id = ? AND http_method = ? AND endpoint = ? AND idempotency_key = ?
+          WHERE ${ownerWhereSql} AND http_method = ? AND endpoint = ? AND idempotency_key = ?
           LIMIT 1;
           `
         )
-        .get(valid.ownerSessionId, valid.httpMethod, valid.endpoint, valid.idempotencyKey) as
+        .get(ownerParam, valid.httpMethod, valid.endpoint, valid.idempotencyKey) as
         | Record<string, unknown>
         | undefined;
 
@@ -530,6 +634,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
               `
               UPDATE api_idempotency_keys
               SET id = ?,
+                  credential_id = ?,
                   request_hash = ?,
                   status = 'in_progress',
                   response_status_code = NULL,
@@ -542,16 +647,17 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
                   created_at = ?,
                   updated_at = ?,
                   completed_at = NULL
-              WHERE owner_session_id = ? AND http_method = ? AND endpoint = ? AND idempotency_key = ?;
+              WHERE ${ownerWhereSql} AND http_method = ? AND endpoint = ? AND idempotency_key = ?;
               `
             )
             .run(
               newId,
+              valid.credentialId,
               valid.requestHash,
               expiresIso,
               nowIso,
               nowIso,
-              valid.ownerSessionId,
+              ownerParam,
               valid.httpMethod,
               valid.endpoint,
               valid.idempotencyKey
@@ -586,6 +692,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
             `
             UPDATE api_idempotency_keys
             SET id = ?,
+                credential_id = ?,
                 status = 'in_progress',
                 response_status_code = NULL,
                 response_body_json = NULL,
@@ -597,15 +704,16 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
                 created_at = ?,
                 updated_at = ?,
                 completed_at = NULL
-            WHERE owner_session_id = ? AND http_method = ? AND endpoint = ? AND idempotency_key = ?;
+            WHERE ${ownerWhereSql} AND http_method = ? AND endpoint = ? AND idempotency_key = ?;
             `
           )
           .run(
             newId,
+            valid.credentialId,
             expiresIso,
             nowIso,
             nowIso,
-            valid.ownerSessionId,
+            ownerParam,
             valid.httpMethod,
             valid.endpoint,
             valid.idempotencyKey
@@ -621,12 +729,14 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
         .prepare(
           `
           INSERT INTO api_idempotency_keys (
-            id, owner_session_id, http_method, endpoint, idempotency_key, request_hash,
+            id, owner_session_id, owner_organization_id, credential_id,
+            http_method, endpoint, idempotency_key, request_hash,
             status, response_status_code, response_body_json, response_headers_json,
             failure_code, retryable, response_too_large,
             expires_at, created_at, updated_at, completed_at
           ) VALUES (
-            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
             'in_progress', NULL, NULL, NULL,
             NULL, 0, 0,
             ?, ?, ?, NULL
@@ -636,6 +746,8 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
         .run(
           newId,
           valid.ownerSessionId,
+          valid.ownerOrganizationId,
+          valid.credentialId,
           valid.httpMethod,
           valid.endpoint,
           valid.idempotencyKey,
@@ -663,13 +775,20 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   public async complete(
     input: CompleteIdempotencyInput
   ): Promise<{ stored: boolean; responseTooLarge: boolean }> {
-    if (!isValidUuid(input.recordId) || !isValidUuid(input.ownerSessionId)) {
+    if (!isValidUuid(input.recordId)) {
+      return { stored: false, responseTooLarge: false };
+    }
+    let owner: ReturnType<typeof resolveIdempotencyOwnerXor>;
+    try {
+      owner = resolveIdempotencyOwnerXor(input);
+    } catch {
       return { stored: false, responseTooLarge: false };
     }
     const cleanHeaders = sanitizeResponseHeadersForLedger(input.headers);
     const headersJson = cleanHeaders ? JSON.stringify(cleanHeaders) : null;
     const { bodyJson, responseTooLarge } = sanitizeResponseBodyForLedger(input.body);
     const nowIso = new Date().toISOString();
+    const isOrg = owner.ownerOrganizationId !== null;
 
     const res = this.db
       .prepare(
@@ -684,7 +803,10 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
             response_too_large = ?,
             completed_at = ?,
             updated_at = ?
-        WHERE id = ? AND owner_session_id = ? AND request_hash = ? AND status = 'in_progress';
+        WHERE id = ?
+          AND ${isOrg ? 'owner_organization_id = ? AND owner_session_id IS NULL' : 'owner_session_id = ? AND owner_organization_id IS NULL'}
+          AND request_hash = ?
+          AND status = 'in_progress';
         `
       )
       .run(
@@ -695,7 +817,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
         nowIso,
         nowIso,
         input.recordId.trim().toLowerCase(),
-        input.ownerSessionId.trim().toLowerCase(),
+        isOrg ? owner.ownerOrganizationId! : owner.ownerSessionId!,
         input.requestHash.trim().toLowerCase()
       );
     return {
@@ -705,7 +827,13 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public async fail(input: FailIdempotencyInput): Promise<boolean> {
-    if (!isValidUuid(input.recordId) || !isValidUuid(input.ownerSessionId)) {
+    if (!isValidUuid(input.recordId)) {
+      return false;
+    }
+    let owner: ReturnType<typeof resolveIdempotencyOwnerXor>;
+    try {
+      owner = resolveIdempotencyOwnerXor(input);
+    } catch {
       return false;
     }
     const cleanHeaders = sanitizeResponseHeadersForLedger(input.headers);
@@ -715,6 +843,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
     const safeCode = redactSensitiveText(input.failureCode || 'IDEMPOTENT_EXECUTION_FAILED', {
       maxLength: 80,
     }).trim();
+    const isOrg = owner.ownerOrganizationId !== null;
 
     const res = this.db
       .prepare(
@@ -728,7 +857,10 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
             retryable = ?,
             response_too_large = ?,
             updated_at = ?
-        WHERE id = ? AND owner_session_id = ? AND request_hash = ? AND status = 'in_progress';
+        WHERE id = ?
+          AND ${isOrg ? 'owner_organization_id = ? AND owner_session_id IS NULL' : 'owner_session_id = ? AND owner_organization_id IS NULL'}
+          AND request_hash = ?
+          AND status = 'in_progress';
         `
       )
       .run(
@@ -740,7 +872,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
         responseTooLarge ? 1 : 0,
         nowIso,
         input.recordId.trim().toLowerCase(),
-        input.ownerSessionId.trim().toLowerCase(),
+        isOrg ? owner.ownerOrganizationId! : owner.ownerSessionId!,
         input.requestHash.trim().toLowerCase()
       );
     return Number(res.changes ?? 0) > 0;
@@ -839,6 +971,7 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
   public async beginOrReplay(input: BeginIdempotencyInput): Promise<IdempotencyBeginResult> {
     const valid = validateBeginInput(input);
     const adapter = this.resolveAdapter();
+    const isOrg = valid.ownerOrganizationId !== null;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const nowMs = Date.now();
@@ -846,68 +979,140 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
       const expiresIso = new Date(nowMs + valid.ttlMs).toISOString();
       const recordId = generateUuidV7();
 
-      const claimed = await adapter.query(
-        `
-        INSERT INTO public.api_idempotency_keys (
-          id, owner_session_id, http_method, endpoint, idempotency_key, request_hash,
-          status, response_status_code, response_body_json, response_headers_json,
-          failure_code, retryable, response_too_large,
-          expires_at, created_at, updated_at, completed_at
-        ) VALUES (
-          $1::uuid, $2::uuid, $3, $4, $5, $6,
-          'in_progress', NULL, NULL, NULL,
-          NULL, FALSE, FALSE,
-          $7::timestamptz, $8::timestamptz, $8::timestamptz, NULL
-        )
-        ON CONFLICT (owner_session_id, http_method, endpoint, idempotency_key)
-        DO UPDATE SET
-          id = EXCLUDED.id,
-          request_hash = EXCLUDED.request_hash,
-          status = 'in_progress',
-          response_status_code = NULL,
-          response_body_json = NULL,
-          response_headers_json = NULL,
-          failure_code = NULL,
-          retryable = FALSE,
-          response_too_large = FALSE,
-          expires_at = EXCLUDED.expires_at,
-          created_at = EXCLUDED.created_at,
-          updated_at = EXCLUDED.updated_at,
-          completed_at = NULL
-        WHERE public.api_idempotency_keys.expires_at <= $8::timestamptz
-           OR (
-             public.api_idempotency_keys.status = 'failed'
-             AND public.api_idempotency_keys.retryable = TRUE
-             AND public.api_idempotency_keys.request_hash = EXCLUDED.request_hash
-           )
-        RETURNING *;
-        `,
-        [
-          recordId,
-          valid.ownerSessionId,
-          valid.httpMethod,
-          valid.endpoint,
-          valid.idempotencyKey,
-          valid.requestHash,
-          expiresIso,
-          nowIso,
-        ]
-      );
+      const claimed = isOrg
+        ? await adapter.query(
+            `
+            INSERT INTO public.api_idempotency_keys (
+              id, owner_session_id, owner_organization_id, credential_id,
+              http_method, endpoint, idempotency_key, request_hash,
+              status, response_status_code, response_body_json, response_headers_json,
+              failure_code, retryable, response_too_large,
+              expires_at, created_at, updated_at, completed_at
+            ) VALUES (
+              $1::uuid, NULL, $2::uuid, $3::uuid,
+              $4, $5, $6, $7,
+              'in_progress', NULL, NULL, NULL,
+              NULL, FALSE, FALSE,
+              $8::timestamptz, $9::timestamptz, $9::timestamptz, NULL
+            )
+            ON CONFLICT (owner_organization_id, http_method, endpoint, idempotency_key)
+              WHERE owner_organization_id IS NOT NULL
+            DO UPDATE SET
+              id = EXCLUDED.id,
+              credential_id = EXCLUDED.credential_id,
+              request_hash = EXCLUDED.request_hash,
+              status = 'in_progress',
+              response_status_code = NULL,
+              response_body_json = NULL,
+              response_headers_json = NULL,
+              failure_code = NULL,
+              retryable = FALSE,
+              response_too_large = FALSE,
+              expires_at = EXCLUDED.expires_at,
+              created_at = EXCLUDED.created_at,
+              updated_at = EXCLUDED.updated_at,
+              completed_at = NULL
+            WHERE public.api_idempotency_keys.expires_at <= $9::timestamptz
+               OR (
+                 public.api_idempotency_keys.status = 'failed'
+                 AND public.api_idempotency_keys.retryable = TRUE
+                 AND public.api_idempotency_keys.request_hash = EXCLUDED.request_hash
+               )
+            RETURNING *;
+            `,
+            [
+              recordId,
+              valid.ownerOrganizationId,
+              valid.credentialId,
+              valid.httpMethod,
+              valid.endpoint,
+              valid.idempotencyKey,
+              valid.requestHash,
+              expiresIso,
+              nowIso,
+            ]
+          )
+        : await adapter.query(
+            `
+            INSERT INTO public.api_idempotency_keys (
+              id, owner_session_id, owner_organization_id, credential_id,
+              http_method, endpoint, idempotency_key, request_hash,
+              status, response_status_code, response_body_json, response_headers_json,
+              failure_code, retryable, response_too_large,
+              expires_at, created_at, updated_at, completed_at
+            ) VALUES (
+              $1::uuid, $2::uuid, NULL, NULL,
+              $3, $4, $5, $6,
+              'in_progress', NULL, NULL, NULL,
+              NULL, FALSE, FALSE,
+              $7::timestamptz, $8::timestamptz, $8::timestamptz, NULL
+            )
+            ON CONFLICT (owner_session_id, http_method, endpoint, idempotency_key)
+              WHERE owner_organization_id IS NULL
+            DO UPDATE SET
+              id = EXCLUDED.id,
+              request_hash = EXCLUDED.request_hash,
+              status = 'in_progress',
+              response_status_code = NULL,
+              response_body_json = NULL,
+              response_headers_json = NULL,
+              failure_code = NULL,
+              retryable = FALSE,
+              response_too_large = FALSE,
+              expires_at = EXCLUDED.expires_at,
+              created_at = EXCLUDED.created_at,
+              updated_at = EXCLUDED.updated_at,
+              completed_at = NULL
+            WHERE public.api_idempotency_keys.expires_at <= $8::timestamptz
+               OR (
+                 public.api_idempotency_keys.status = 'failed'
+                 AND public.api_idempotency_keys.retryable = TRUE
+                 AND public.api_idempotency_keys.request_hash = EXCLUDED.request_hash
+               )
+            RETURNING *;
+            `,
+            [
+              recordId,
+              valid.ownerSessionId,
+              valid.httpMethod,
+              valid.endpoint,
+              valid.idempotencyKey,
+              valid.requestHash,
+              expiresIso,
+              nowIso,
+            ]
+          );
 
       if (claimed.rows[0]) {
         return { outcome: 'acquired', record: mapIdempotencyRow(claimed.rows[0]) };
       }
 
       const existingRes = await adapter.query(
-        `
-        SELECT * FROM public.api_idempotency_keys
-        WHERE owner_session_id = $1::uuid
-          AND http_method = $2
-          AND endpoint = $3
-          AND idempotency_key = $4
-        LIMIT 1;
-        `,
-        [valid.ownerSessionId, valid.httpMethod, valid.endpoint, valid.idempotencyKey]
+        isOrg
+          ? `
+            SELECT * FROM public.api_idempotency_keys
+            WHERE owner_organization_id = $1::uuid
+              AND owner_session_id IS NULL
+              AND http_method = $2
+              AND endpoint = $3
+              AND idempotency_key = $4
+            LIMIT 1;
+            `
+          : `
+            SELECT * FROM public.api_idempotency_keys
+            WHERE owner_session_id = $1::uuid
+              AND owner_organization_id IS NULL
+              AND http_method = $2
+              AND endpoint = $3
+              AND idempotency_key = $4
+            LIMIT 1;
+            `,
+        [
+          isOrg ? valid.ownerOrganizationId : valid.ownerSessionId,
+          valid.httpMethod,
+          valid.endpoint,
+          valid.idempotencyKey,
+        ]
       );
 
       const existing = existingRes.rows[0];
@@ -936,13 +1141,20 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
   public async complete(
     input: CompleteIdempotencyInput
   ): Promise<{ stored: boolean; responseTooLarge: boolean }> {
-    if (!isValidUuid(input.recordId) || !isValidUuid(input.ownerSessionId)) {
+    if (!isValidUuid(input.recordId)) {
+      return { stored: false, responseTooLarge: false };
+    }
+    let owner: ReturnType<typeof resolveIdempotencyOwnerXor>;
+    try {
+      owner = resolveIdempotencyOwnerXor(input);
+    } catch {
       return { stored: false, responseTooLarge: false };
     }
     const cleanHeaders = sanitizeResponseHeadersForLedger(input.headers);
     const headersJson = cleanHeaders ? JSON.stringify(cleanHeaders) : null;
     const { bodyJson, responseTooLarge } = sanitizeResponseBodyForLedger(input.body);
     const nowIso = new Date().toISOString();
+    const isOrg = owner.ownerOrganizationId !== null;
 
     const res = await this.resolveAdapter().query(
       `
@@ -957,13 +1169,13 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
           completed_at = $8::timestamptz,
           updated_at = $8::timestamptz
       WHERE id = $1::uuid
-        AND owner_session_id = $2::uuid
+        AND ${isOrg ? 'owner_organization_id = $2::uuid AND owner_session_id IS NULL' : 'owner_session_id = $2::uuid AND owner_organization_id IS NULL'}
         AND request_hash = $3
         AND status = 'in_progress';
       `,
       [
         input.recordId.trim().toLowerCase(),
-        input.ownerSessionId.trim().toLowerCase(),
+        isOrg ? owner.ownerOrganizationId! : owner.ownerSessionId!,
         input.requestHash.trim().toLowerCase(),
         input.statusCode,
         responseTooLarge ? null : bodyJson,
@@ -979,7 +1191,13 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public async fail(input: FailIdempotencyInput): Promise<boolean> {
-    if (!isValidUuid(input.recordId) || !isValidUuid(input.ownerSessionId)) {
+    if (!isValidUuid(input.recordId)) {
+      return false;
+    }
+    let owner: ReturnType<typeof resolveIdempotencyOwnerXor>;
+    try {
+      owner = resolveIdempotencyOwnerXor(input);
+    } catch {
       return false;
     }
     const cleanHeaders = sanitizeResponseHeadersForLedger(input.headers);
@@ -989,6 +1207,7 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
     const safeCode = redactSensitiveText(input.failureCode || 'IDEMPOTENT_EXECUTION_FAILED', {
       maxLength: 80,
     }).trim();
+    const isOrg = owner.ownerOrganizationId !== null;
 
     const res = await this.resolveAdapter().query(
       `
@@ -1002,13 +1221,13 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
           response_too_large = $9,
           updated_at = $10::timestamptz
       WHERE id = $1::uuid
-        AND owner_session_id = $2::uuid
+        AND ${isOrg ? 'owner_organization_id = $2::uuid AND owner_session_id IS NULL' : 'owner_session_id = $2::uuid AND owner_organization_id IS NULL'}
         AND request_hash = $3
         AND status = 'in_progress';
       `,
       [
         input.recordId.trim().toLowerCase(),
-        input.ownerSessionId.trim().toLowerCase(),
+        isOrg ? owner.ownerOrganizationId! : owner.ownerSessionId!,
         input.requestHash.trim().toLowerCase(),
         input.statusCode,
         input.retryable || responseTooLarge ? null : bodyJson,
