@@ -40,7 +40,18 @@ import {
 import { verifySourcesMetadataBatch } from './doiVerifier.js';
 import { safeServerFetch, VERIQ_CRAWLER_USER_AGENT } from './robotsCompliance.js';
 import { generateUuidV7 } from './services/idGenerator.js';
-import type { Language, SearchSourceItem, SourceCategory, WebSearchResponse } from '../src/types/veriq.js';
+import {
+  buildConversationContextBlock,
+  hashConversationContext,
+  resolveContextualRetrievalQuery,
+} from './services/conversationContext.js';
+import type {
+  ConversationTurnContext,
+  Language,
+  SearchSourceItem,
+  SourceCategory,
+  WebSearchResponse,
+} from '../src/types/veriq.js';
 
 export type { RawRetrievedSource } from './searchQuality.js';
 export { isValidPublicHttpUrl } from './searchQuality.js';
@@ -693,11 +704,14 @@ export interface SearchExecutionResult {
 export async function runIntelligentWebSearchWithMeta(
   query: string,
   requestedLanguage?: Language,
-  options?: { forceRefresh?: boolean }
+  options?: { forceRefresh?: boolean; conversationContext?: ConversationTurnContext[] }
 ): Promise<SearchExecutionResult> {
   const detectedLanguage = detectLanguage(query);
   const responseLanguage = requestedLanguage ?? detectedLanguage;
-  const cacheKey = `${responseLanguage}:${normalizeQueryKey(query)}`;
+  const contextHash = hashConversationContext(options?.conversationContext);
+  const cacheKey = contextHash
+    ? `${responseLanguage}:${normalizeQueryKey(query)}:ctx:${contextHash}`
+    : `${responseLanguage}:${normalizeQueryKey(query)}`;
 
   if (!options?.forceRefresh) {
     const cachedMeta = searchResponseCache.getWithMeta(cacheKey);
@@ -716,7 +730,12 @@ export async function runIntelligentWebSearchWithMeta(
   }
 
   return coalesceInFlight(`search:${cacheKey}`, async () => {
-    const bundle = await runDualGroundedSearch(query, detectedLanguage, options);
+    const retrievalQuery = resolveContextualRetrievalQuery(
+      query,
+      options?.conversationContext
+    );
+    const contextBlock = buildConversationContextBlock(options?.conversationContext);
+    const bundle = await runDualGroundedSearch(retrievalQuery, detectedLanguage, options);
 
     const sourceListText = bundle.sources
       .map((s) => {
@@ -739,7 +758,7 @@ export async function runIntelligentWebSearchWithMeta(
       contents: `You are VERIQ, an independent AI Information & Search Platform.
 User Query: "${query}"
 Target Output Language: ${langLabel}
-
+${contextBlock ? `\n${contextBlock}\n` : ''}
 RETRIEVED SOURCES (Channels: ${bundle.retrievalChannelsUsed.join(', ') || 'None'}):
 ${sourceListText || 'NO SOURCES RETRIEVED.'}
 

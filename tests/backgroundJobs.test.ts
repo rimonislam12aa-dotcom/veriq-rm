@@ -1085,19 +1085,31 @@ describe('VERIQ Background Job Management Service', () => {
       assert.notEqual(jobA1.identityId, forgedOwner);
       assert.equal(jobA1.status, 'queued');
 
-      // Repeating same idempotencyKey -> 200 deduplicated with identical jobId
+      // Repeating same idempotencyKey + identical payload -> 200 deduplicated with identical jobId
       const dupKeyA = await httpRequest(baseUrl, 'POST', '/api/jobs', {
         cookieToken: tokenA,
         body: {
           type: 'search',
           idempotencyKey: 'search-idem-1',
-          payload: { query: 'Different text ignored by idempotency key' },
+          payload: { language: 'en', query: 'Global renewable share 2025' },
         },
       });
       assert.equal(dupKeyA.status, 200);
       assert.equal(dupKeyA.body.created, false);
       assert.equal(dupKeyA.body.deduplicated, true);
       assert.equal((dupKeyA.body.job as Record<string, unknown>).jobId, jobA1.jobId);
+
+      // Repeating same idempotencyKey + different payload -> 409 IDEMPOTENCY_KEY_CONFLICT
+      const conflictKeyA = await httpRequest(baseUrl, 'POST', '/api/jobs', {
+        cookieToken: tokenA,
+        body: {
+          type: 'search',
+          idempotencyKey: 'search-idem-1',
+          payload: { query: 'Different text must trigger 409 conflict', language: 'en' },
+        },
+      });
+      assert.equal(conflictKeyA.status, 409);
+      assert.equal(conflictKeyA.body.code, 'IDEMPOTENCY_KEY_CONFLICT');
 
       // Active request-hash dedup without idempotencyKey
       const invA1 = await httpRequest(baseUrl, 'POST', '/api/jobs', {
@@ -1300,6 +1312,18 @@ describe('VERIQ Background Job Management Service', () => {
       assert.equal(submitDup.status, 200);
       assert.equal(submitDup.body.deduplicated, true);
 
+      // Mismatched payload with same PG idempotency key returns 409 conflict
+      const submitConflict = await httpRequest(baseUrl, 'POST', '/api/jobs', {
+        cookieToken: token,
+        body: {
+          type: 'search',
+          idempotencyKey: 'pg-idem-1',
+          payload: { query: 'Conflicting PG payload', language: 'en' },
+        },
+      });
+      assert.equal(submitConflict.status, 409);
+      assert.equal(submitConflict.body.code, 'IDEMPOTENCY_KEY_CONFLICT');
+
       // Concurrent worker claims against PG mock -> only 1 worker acquires lock & claim
       const [c1, c2] = await Promise.all([
         pgJobStore.claimNextJob({ workerId: 'pg-worker-1', leaseDurationMs: 5000 }),
@@ -1413,5 +1437,83 @@ describe('VERIQ Background Job Management Service', () => {
       await queue.stop();
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('recovers from concurrent PostgreSQL 23505 unique-constraint races safely outside rolled-back transactions', async () => {
+    const ownerSessionId = generateUuidV7();
+    const requestHash = computeJobRequestHash('search', { query: 'Concurrent claim', language: 'en' });
+    const winningRow: PgMockJobRow = {
+      id: generateUuidV7(),
+      job_type: 'search',
+      status: 'queued',
+      owner_session_id: ownerSessionId,
+      identity_id: ownerSessionId,
+      identity_kind: 'anonymous_session',
+      idempotency_key: 'race-key-1',
+      request_hash: requestHash,
+      payload_json: { query: 'Concurrent claim', language: 'en' },
+      result_json: null,
+      attempt_count: 0,
+      max_attempts: 3,
+      next_run_at: new Date().toISOString(),
+      lease_owner: null,
+      lease_token: null,
+      lease_expires_at: null,
+      error_code: null,
+      error_message: null,
+      cancel_reason: null,
+      started_at: null,
+      finished_at: null,
+      cancelled_at: null,
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const raceAdapter = {
+      transaction: async () => {
+        const err = new Error('duplicate key value violates unique constraint');
+        (err as Error & { code?: string }).code = '23505';
+        throw err;
+      },
+      query: async (sql: string, params: unknown[] = []) => {
+        if (/idempotency_key = \$3/i.test(sql) && params[2] === 'race-key-1') {
+          return { rows: [winningRow], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      close: async () => undefined,
+    } as unknown as PostgresNodeAdapter;
+
+    const store = new PostgresBackgroundJobStore({ adapter: raceAdapter });
+
+    // Same payload resolves deduplicated winner cleanly
+    const dedup = await store.enqueueJob({
+      jobType: 'search',
+      ownerSessionId,
+      identityId: ownerSessionId,
+      identityKind: 'anonymous_session',
+      idempotencyKey: 'race-key-1',
+      payload: { query: 'Concurrent claim', language: 'en' },
+    });
+    assert.equal(dedup.deduplicated, true);
+    assert.equal(dedup.job.id, winningRow.id);
+
+    // Different payload with winning key raises explicit 409 conflict
+    await assert.rejects(
+      () =>
+        store.enqueueJob({
+          jobType: 'search',
+          ownerSessionId,
+          identityId: ownerSessionId,
+          identityKind: 'anonymous_session',
+          idempotencyKey: 'race-key-1',
+          payload: { query: 'Conflicting concurrent payload', language: 'en' },
+        }),
+      (err: unknown) =>
+        err instanceof JobLifecycleError &&
+        err.status === 409 &&
+        err.code === 'IDEMPOTENCY_KEY_CONFLICT'
+    );
   });
 });

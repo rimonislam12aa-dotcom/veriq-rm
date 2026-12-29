@@ -55,6 +55,10 @@ export interface NeonTestBranchAuditReport {
     canLogin: boolean;
     noInherit: boolean;
     isSuperuser: boolean;
+    rolcreatedb: boolean;
+    rolcreaterole: boolean;
+    rolreplication: boolean;
+    rolbypassrls: boolean;
     membershipsCount: number;
     ownedObjectsCount: number;
     canConnectDb: boolean;
@@ -258,6 +262,10 @@ export async function runNeonTestBranchAudit<
           canLogin: Boolean(rRow.rolcanlogin),
           noInherit: !rRow.rolinherit,
           isSuperuser: Boolean(rRow.rolsuper),
+          rolcreatedb: Boolean(rRow.rolcreatedb),
+          rolcreaterole: Boolean(rRow.rolcreaterole),
+          rolreplication: Boolean(rRow.rolreplication),
+          rolbypassrls: Boolean(rRow.rolbypassrls),
           membershipsCount: Number(rRow.memberships_count ?? 0),
           ownedObjectsCount: Number(rRow.owned_count ?? 0),
           canConnectDb: Boolean(rRow.can_connect_db),
@@ -324,7 +332,7 @@ export async function runNeonTestBranchAudit<
   }
 }
 
-function printAuditReport(report: NeonTestBranchAuditReport): void {
+export function printAuditReport(report: NeonTestBranchAuditReport): void {
   if (report.mode === 'dry_run') {
     console.log(
       `VERIQ Neon migration-test read-only audit dry-run PASS (host=[REDACTED], db=${report.target.databaseName}).`
@@ -356,6 +364,10 @@ function printAuditReport(report: NeonTestBranchAuditReport): void {
     console.log(`  LOGIN: ${report.historyRole.canLogin ? 'YES' : 'NO'}`);
     console.log(`  NOINHERIT: ${report.historyRole.noInherit ? 'YES' : 'NO'}`);
     console.log(`  Superuser: ${report.historyRole.isSuperuser ? 'YES (UNSAFE)' : 'NO'}`);
+    console.log(`  rolcreatedb: ${report.historyRole.rolcreatedb ? 'YES (UNSAFE)' : 'NO'}`);
+    console.log(`  rolcreaterole: ${report.historyRole.rolcreaterole ? 'YES (UNSAFE)' : 'NO'}`);
+    console.log(`  rolreplication: ${report.historyRole.rolreplication ? 'YES (UNSAFE)' : 'NO'}`);
+    console.log(`  rolbypassrls: ${report.historyRole.rolbypassrls ? 'YES (UNSAFE)' : 'NO'}`);
     console.log(`  Memberships: ${report.historyRole.membershipsCount}`);
     console.log(`  Owned Objects: ${report.historyRole.ownedObjectsCount}`);
     console.log(`  DB CREATE: ${report.historyRole.canCreateDb ? 'YES (UNSAFE)' : 'DENIED'}`);

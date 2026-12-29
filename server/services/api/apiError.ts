@@ -195,7 +195,15 @@ export function classifyError(err: unknown, uiLanguage: Language = 'en'): ApiErr
     return new ConflictError(err.message, { code: err.code || 'JOB_CONFLICT' });
   }
   if (err instanceof JobLifecycleError) {
-    return new BadRequestError(err.message, { code: err.code || 'JOB_LIFECYCLE_ERROR' });
+    if (err.status === 409) {
+      return new ConflictError(err.message, {
+        code: err.code || 'JOB_LIFECYCLE_CONFLICT',
+      });
+    }
+    return new BadRequestError(err.message, {
+      code: err.code || 'JOB_LIFECYCLE_ERROR',
+      statusCode: err.status || 400,
+    });
   }
 
   // Domain resolution errors

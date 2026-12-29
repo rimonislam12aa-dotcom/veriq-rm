@@ -265,6 +265,29 @@ describe('VERIQ Event Registry, Validation & Metadata Sanitization', () => {
     assert.ok(!urlPreview.includes('user:pass'));
     assert.ok(!urlPreview.includes('code=xyz'));
     assert.ok(!urlPreview.includes('#hash'));
+
+    // VERIQ B2B API credentials (veriq_live_*, veriq_test_*) must be rejected in correlation IDs and scrubbed in metadata/audit detail
+    const synLiveApiKey = ['veriq_live_', 'SynAuditKeyToken123456'].join('');
+    const synTestApiKey = ['veriq_test_', 'pk000001.SynTestSecret9988'].join('');
+    assert.equal(sanitizeCorrelationId(synLiveApiKey), null);
+    assert.equal(sanitizeCorrelationId(synTestApiKey), null);
+
+    const apiMeta = sanitizeEventMetadata({
+      x_api_key: synLiveApiKey,
+      secret_hmac_sha256: rawTokenDigest,
+      reason: `Rejected ${synLiveApiKey} and ${synTestApiKey}`,
+    });
+    assert.equal(apiMeta.x_api_key, '[REDACTED]');
+    assert.equal(apiMeta.secret_hmac_sha256, '[REDACTED]');
+    assert.equal(String(apiMeta.reason).includes(synLiveApiKey), false);
+    assert.equal(String(apiMeta.reason).includes(synTestApiKey), false);
+
+    const scrubbedDetail = sanitizeAuditDetail(
+      `Auth failed for ${synLiveApiKey} via https://api.example.invalid/v1/evidence?x-api-key=${synTestApiKey}`
+    );
+    assert.ok(scrubbedDetail);
+    assert.equal(scrubbedDetail.includes(synLiveApiKey), false);
+    assert.equal(scrubbedDetail.includes(synTestApiKey), false);
   });
 });
 

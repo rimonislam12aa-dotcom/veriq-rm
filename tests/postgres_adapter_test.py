@@ -88,9 +88,7 @@ class TestPostgresStorageAdapter(unittest.TestCase):
 
     def test_save_document_generates_valid_uuid4_and_preserves_explicit_id(self) -> None:
         adapter, mock_conn, mock_cur = _make_mock_adapter()
-        # No existing row by canonical_url or content_sha256
-        mock_cur.fetchone.side_effect = [None, None]
-
+        # No existing row by canonical_url or content_sha256; INSERT ... RETURNING returns created id
         doc = CrawledDocument(
             domain_id=1,
             canonical_url='https://www.who.int/news/air-quality-2025',
@@ -107,6 +105,13 @@ class TestPostgresStorageAdapter(unittest.TestCase):
             word_count=8,
         )
 
+        # Simulate INSERT ... ON CONFLICT DO NOTHING RETURNING id::text returning the explicit UUID
+        doc.id = '11111111-1111-4111-8111-111111111111'
+        mock_cur.fetchone.side_effect = [
+            None,
+            None,
+            {'id': '11111111-1111-4111-8111-111111111111'},
+        ]
         doc_id, inserted = adapter.save_document(doc)
         self.assertTrue(inserted)
         parsed = uuid.UUID(doc_id)
@@ -114,17 +119,29 @@ class TestPostgresStorageAdapter(unittest.TestCase):
         insert_call = mock_cur.execute.call_args_list[-1]
         insert_sql, insert_params = insert_call[0]
         self.assertIn('INSERT INTO public.documents', insert_sql)
+        self.assertIn('ON CONFLICT DO NOTHING', insert_sql)
+        self.assertIn('RETURNING id::text', insert_sql)
         self.assertIn('%s::uuid', insert_sql)
         self.assertEqual(insert_params[0], doc_id)
         mock_conn.commit.assert_called_once()
 
-        # Explicit ID is preserved cleanly
-        explicit_id = str(uuid.uuid4())
-        doc.id = explicit_id
-        mock_cur.fetchone.side_effect = [None, None]
-        returned_id, inserted_explicit = adapter.save_document(doc)
-        self.assertTrue(inserted_explicit)
-        self.assertEqual(returned_id, explicit_id)
+        # Generated UUIDv4 when doc.id is None
+        doc.id = None
+        mock_cur.execute.side_effect = None
+        generated_holder = {'id': None}
+        mock_cur.execute.side_effect = lambda sql, params=None: (
+            generated_holder.__setitem__('id', params[0])
+            if 'INSERT INTO public.documents' in sql and params
+            else None
+        )
+        mock_cur.fetchone.side_effect = lambda: (
+            {'id': generated_holder['id']} if generated_holder['id'] is not None else None
+        )
+        returned_id, inserted_generated = adapter.save_document(doc)
+        self.assertTrue(inserted_generated)
+        self.assertEqual(uuid.UUID(returned_id).version, 4)
+        mock_cur.execute.side_effect = None
+        mock_cur.fetchone.side_effect = None
 
     def test_search_documents_english_queries_both_vectors_and_preserves_contract(self) -> None:
         adapter, _mock_conn, mock_cur = _make_mock_adapter()
@@ -245,6 +262,7 @@ class TestPostgresStorageAdapter(unittest.TestCase):
 
         # Enqueue frontier URLs
         mock_cur.fetchone.return_value = None
+        mock_cur.rowcount = 1
         item = CrawlUrl(
             domain_id=1,
             canonical_url='https://www.who.int/news/brief',
@@ -365,7 +383,15 @@ class TestPostgresStorageAdapter(unittest.TestCase):
 
     def test_save_document_persists_phase23b_fetched_url_authors_doi_and_provenance(self) -> None:
         adapter, mock_conn, mock_cur = _make_mock_adapter()
-        mock_cur.fetchone.side_effect = [None, None]
+        generated_holder = {'id': None}
+        mock_cur.execute.side_effect = lambda sql, params=None: (
+            generated_holder.__setitem__('id', params[0])
+            if 'INSERT INTO public.documents' in sql and params
+            else None
+        )
+        mock_cur.fetchone.side_effect = lambda: (
+            {'id': generated_holder['id']} if generated_holder['id'] is not None else None
+        )
 
         doc = CrawledDocument(
             domain_id=1,
@@ -402,10 +428,322 @@ class TestPostgresStorageAdapter(unittest.TestCase):
         self.assertIn('authors_json', insert_sql)
         self.assertIn('metadata_json', insert_sql)
         self.assertIn('%s::jsonb', insert_sql)
+        self.assertIn('ON CONFLICT DO NOTHING', insert_sql)
         self.assertIn('10.2471/blt.25.123456', insert_params)
         self.assertIn('https://www.who.int/publications/report-2025?page=1', insert_params)
         self.assertTrue(any('Dr. Amina Rahman' in str(p) for p in insert_params))
         self.assertTrue(any('citation_meta' in str(p) for p in insert_params))
+        mock_conn.commit.assert_called_once()
+
+    def test_enqueue_frontier_urls_checks_rowcount_on_conflict_race(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        item = CrawlUrl(
+            domain_id=1,
+            canonical_url='https://www.who.int/news/raced',
+            url_hash=sha256_hex('https://www.who.int/news/raced'),
+            depth=0,
+            status='pending',
+            priority=100,
+        )
+        # First SELECT sees nothing; concurrent worker inserts before our INSERT -> rowcount=0
+        mock_cur.rowcount = 0
+        mock_cur.fetchone.side_effect = [None, {'status': 'pending'}]
+        counts = adapter.enqueue_frontier_urls([item])
+        self.assertEqual(counts['inserted'], 0)
+        self.assertEqual(counts['already_existing'], 1)
+        self.assertEqual(counts['already_completed'], 0)
+
+        # If raced row already completed, count as already_completed
+        mock_cur.fetchone.side_effect = [None, {'status': 'fetched'}]
+        counts_done = adapter.enqueue_frontier_urls([item])
+        self.assertEqual(counts_done['inserted'], 0)
+        self.assertEqual(counts_done['already_completed'], 1)
+        mock_conn.commit.assert_called()
+
+    def test_save_document_concurrent_insert_conflict_returns_winner(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        winner_id = str(uuid.uuid4())
+        doc = CrawledDocument(
+            domain_id=1,
+            canonical_url='https://www.who.int/news/dup-race',
+            url_hash=sha256_hex('https://www.who.int/news/dup-race'),
+            title_original='Concurrent Doc',
+            title_normalized='concurrent doc',
+            domain='who.int',
+            category_hint='International Organization',
+            language='en',
+            extracted_text='Some concurrent body text.',
+            normalized_text='some concurrent body text',
+            content_sha256=sha256_hex('some concurrent body text'),
+            word_count=4,
+        )
+        # SELECT canonical_url -> None, SELECT content_sha256 -> None,
+        # INSERT ... ON CONFLICT DO NOTHING RETURNING -> None (conflict),
+        # re-read winning row -> winner_id
+        mock_cur.fetchone.side_effect = [None, None, None, {'id': winner_id}]
+        doc_id, inserted = adapter.save_document(doc)
+        self.assertFalse(inserted)
+        self.assertEqual(doc_id, winner_id)
+        mock_conn.commit.assert_called_once()
+
+    def test_save_document_update_unique_violation_recovers_via_savepoint(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        existing_id = str(uuid.uuid4())
+        winner_id = str(uuid.uuid4())
+        doc = CrawledDocument(
+            domain_id=1,
+            canonical_url='https://www.who.int/news/update-race',
+            url_hash=sha256_hex('https://www.who.int/news/update-race'),
+            title_original='Update Race Doc',
+            title_normalized='update race doc',
+            domain='who.int',
+            category_hint='International Organization',
+            language='en',
+            extracted_text='Updated content matching another doc.',
+            normalized_text='updated content matching another doc',
+            content_sha256=sha256_hex('updated content matching another doc'),
+            word_count=5,
+        )
+
+        class _FakeUniqueViolation(Exception):
+            sqlstate = '23505'
+
+        def _exec(sql, params=None):
+            if 'UPDATE public.documents SET' in sql:
+                raise _FakeUniqueViolation('duplicate key value violates unique constraint')
+
+        mock_cur.execute.side_effect = _exec
+        mock_cur.fetchone.side_effect = [
+            {'id': existing_id, 'content_sha256': '0' * 64},
+            None,
+            {'id': winner_id},
+        ]
+        doc_id, inserted = adapter.save_document(doc)
+        self.assertFalse(inserted)
+        self.assertEqual(doc_id, winner_id)
+        sqls = [call[0][0] for call in mock_cur.execute.call_args_list]
+        self.assertTrue(any('SAVEPOINT sp_doc_update' in s for s in sqls))
+        self.assertTrue(any('ROLLBACK TO SAVEPOINT sp_doc_update' in s for s in sqls))
+        mock_conn.commit.assert_called_once()
+
+    def test_claim_job_uses_skip_locked_handles_jsonb_and_emits_insert_only_audit(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        job_id = str(uuid.uuid4())
+        mock_cur.fetchall.return_value = []  # reconcile_timed_out_jobs returns 0 rows
+        mock_cur.fetchone.side_effect = [
+            {
+                'id': job_id,
+                'run_label': 'pg-pilot',
+                'status': 'queued',
+                'seed_urls_json': ['https://www.who.int/news/a'],
+                'max_documents': 10,
+                'max_depth': 1,
+                'follow_links': True,
+                'timeout_sec': 120,
+                'requested_by': 'veriq_admin',
+                'crawl_run_id': None,
+                'worker_pid': None,
+            },
+            None,  # active_other check
+        ]
+        mock_cur.rowcount = 1
+
+        res = adapter.claim_job(job_id, worker_pid=9876)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['status'], 'running')
+        self.assertEqual(res['job']['seed_urls_json'], ['https://www.who.int/news/a'])
+        self.assertEqual(res['job']['worker_pid'], 9876)
+
+        sqls = [call[0][0] for call in mock_cur.execute.call_args_list]
+        self.assertTrue(any('FOR UPDATE SKIP LOCKED' in s for s in sqls))
+        self.assertTrue(any("WHERE id = %s::uuid AND status = 'queued'" in s for s in sqls))
+        # Role contract: veriq_crawler_rw never inserts into crawl_jobs
+        self.assertFalse(any('INSERT INTO public.crawl_jobs' in s for s in sqls))
+        # Audit log is strictly INSERT-only (no RETURNING, no SELECT/UPDATE/DELETE)
+        audit_sqls = [s for s in sqls if 'public.audit_logs' in s]
+        self.assertEqual(len(audit_sqls), 1)
+        self.assertIn('INSERT INTO public.audit_logs', audit_sqls[0])
+        self.assertNotIn('RETURNING', audit_sqls[0].upper())
+        mock_conn.commit.assert_called_once()
+
+        # Invalid UUID returns not_found without querying DB
+        mock_cur.reset_mock()
+        bad = adapter.claim_job('not-a-uuid')
+        self.assertEqual(bad, {'ok': False, 'status': 'not_found', 'error_code': 'JOB_NOT_FOUND'})
+        mock_cur.execute.assert_not_called()
+
+    def test_claim_job_concurrency_guards_locked_active_and_23505(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        job_id = str(uuid.uuid4())
+        mock_cur.fetchall.return_value = []
+
+        # Case 1: SKIP LOCKED returns None while non-locking SELECT sees queued -> locked by other worker
+        mock_cur.fetchone.side_effect = [None, {'status': 'queued'}]
+        r_locked = adapter.claim_job(job_id)
+        self.assertFalse(r_locked['ok'])
+        self.assertEqual(r_locked['status'], 'conflict')
+        self.assertEqual(r_locked['error_code'], 'JOB_LOCKED_BY_OTHER_WORKER')
+        mock_conn.rollback.assert_called()
+
+        # Case 2: Active other job exists
+        mock_conn.reset_mock()
+        mock_cur.fetchone.side_effect = [
+            {
+                'id': job_id,
+                'run_label': 'pg-pilot-2',
+                'status': 'queued',
+                'seed_urls_json': ['https://www.who.int/news/b'],
+                'max_documents': 5,
+                'max_depth': 0,
+                'follow_links': False,
+                'timeout_sec': 60,
+                'requested_by': 'admin',
+                'crawl_run_id': None,
+                'worker_pid': None,
+            },
+            {'id': str(uuid.uuid4())},
+        ]
+        r_active = adapter.claim_job(job_id)
+        self.assertFalse(r_active['ok'])
+        self.assertEqual(r_active['error_code'], 'CONCURRENT_JOB_ACTIVE')
+        mock_conn.rollback.assert_called()
+
+        # Case 3: DB enforces idx_crawl_jobs_single_active with SQLSTATE 23505
+        class _FakeSingleActiveViolation(Exception):
+            sqlstate = '23505'
+
+        def _exec_23505(sql, params=None):
+            if "SET\n                              status = 'running'" in sql:
+                raise _FakeSingleActiveViolation('idx_crawl_jobs_single_active')
+
+        mock_conn.reset_mock()
+        mock_cur.execute.side_effect = _exec_23505
+        mock_cur.fetchone.side_effect = [
+            {
+                'id': job_id,
+                'run_label': 'pg-pilot-3',
+                'status': 'queued',
+                'seed_urls_json': ['https://www.who.int/news/c'],
+                'max_documents': 5,
+                'max_depth': 0,
+                'follow_links': False,
+                'timeout_sec': 60,
+                'requested_by': 'admin',
+                'crawl_run_id': None,
+                'worker_pid': None,
+            },
+            None,
+        ]
+        ok, err = adapter.mark_job_running(job_id, worker_pid=111)
+        self.assertFalse(ok)
+        self.assertEqual(err, 'CONCURRENT_JOB_ACTIVE')
+        mock_conn.rollback.assert_called()
+
+    def test_finish_fail_cancel_and_cancel_completion_race_guards(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        job_id = str(uuid.uuid4())
+        run_id = str(uuid.uuid4())
+        stats_json = '{"documents_inserted": 3, "pages_fetched": 4}'
+
+        # 1. finish_job happy path: running -> completed
+        mock_cur.fetchone.side_effect = [{'status': 'running', 'requested_by': 'veriq_admin'}]
+        mock_cur.rowcount = 1
+        ok, st = adapter.finish_job(job_id, crawl_run_id=run_id, stats_json=stats_json)
+        self.assertTrue(ok)
+        self.assertEqual(st, 'completed')
+        sqls = [call[0][0] for call in mock_cur.execute.call_args_list]
+        self.assertTrue(any('FOR UPDATE' in s for s in sqls))
+        self.assertTrue(any("WHERE id = %s::uuid AND status = 'running'" in s for s in sqls))
+        audit_sqls = [s for s in sqls if 'public.audit_logs' in s]
+        self.assertEqual(len(audit_sqls), 1)
+        self.assertNotIn('RETURNING', audit_sqls[0].upper())
+
+        # 2. Race: finish_job sees cancel_requested -> transitions to cancelled, NEVER completed
+        mock_cur.reset_mock()
+        mock_cur.fetchone.side_effect = [{'status': 'cancel_requested', 'requested_by': 'veriq_admin'}]
+        mock_cur.rowcount = 1
+        ok_race, st_race = adapter.finish_job(job_id, crawl_run_id=run_id, stats_json=stats_json)
+        self.assertFalse(ok_race)
+        self.assertEqual(st_race, 'cancelled')
+        race_sqls = [call[0][0] for call in mock_cur.execute.call_args_list]
+        self.assertFalse(any("status = 'completed'" in s for s in race_sqls))
+        self.assertTrue(any("status = 'cancelled'" in s for s in race_sqls))
+
+        # 3. Race: finish_job sees already cancelled -> no UPDATE
+        mock_cur.reset_mock()
+        mock_cur.fetchone.side_effect = [{'status': 'cancelled', 'requested_by': 'veriq_admin'}]
+        ok_c, st_c = adapter.finish_job(job_id, crawl_run_id=run_id, stats_json=stats_json)
+        self.assertFalse(ok_c)
+        self.assertEqual(st_c, 'cancelled')
+        self.assertFalse(any('UPDATE public.crawl_jobs' in c[0][0] for c in mock_cur.execute.call_args_list))
+
+        # 4. Race: mark_job_failed sees cancel_requested -> transitions to cancelled, NEVER failed
+        mock_cur.reset_mock()
+        mock_cur.fetchone.side_effect = [{'status': 'cancel_requested', 'requested_by': 'veriq_admin'}]
+        mock_cur.rowcount = 1
+        ok_fr, st_fr = adapter.mark_job_failed(job_id, error_code='WORKER_EXCEPTION:RuntimeError')
+        self.assertFalse(ok_fr)
+        self.assertEqual(st_fr, 'cancelled')
+        fr_sqls = [call[0][0] for call in mock_cur.execute.call_args_list]
+        self.assertFalse(any("status = 'failed'" in s for s in fr_sqls))
+        self.assertTrue(any("status = 'cancelled'" in s for s in fr_sqls))
+
+        # 5. mark_job_cancelled never overwrites completed
+        mock_cur.reset_mock()
+        mock_cur.fetchone.side_effect = [{'status': 'completed', 'requested_by': 'veriq_admin'}]
+        ok_cc, st_cc = adapter.mark_job_cancelled(job_id)
+        self.assertFalse(ok_cc)
+        self.assertEqual(st_cc, 'completed')
+        self.assertFalse(any('UPDATE public.crawl_jobs' in c[0][0] for c in mock_cur.execute.call_args_list))
+
+        # 6. is_cancel_requested returns True for cancel_requested, cancelled, missing, and invalid UUID
+        mock_cur.fetchone.side_effect = [{'status': 'running'}, {'status': 'cancel_requested'}, {'status': 'cancelled'}, None]
+        self.assertFalse(adapter.is_cancel_requested(job_id))
+        self.assertTrue(adapter.is_cancel_requested(job_id))
+        self.assertTrue(adapter.is_cancel_requested(job_id))
+        self.assertTrue(adapter.is_cancel_requested(job_id))
+        self.assertTrue(adapter.is_cancel_requested('invalid-id'))
+        mock_conn.commit.assert_called()
+
+    def test_append_audit_log_redacts_secrets_and_omits_returning(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        job_id = str(uuid.uuid4())
+        secret_dsn = 'postgresql://veriq_admin:SuperSecretPass123@db.example.invalid/veriq'
+
+        adapter.append_audit_log(
+            event_type='job_failed',
+            actor=secret_dsn,
+            role='crawler_admin',
+            target_type='crawl_job',
+            target_id=job_id,
+            status='failure',
+            detail=f'Failed connecting to {secret_dsn}',
+        )
+        sql, params = mock_cur.execute.call_args[0]
+        self.assertIn('INSERT INTO public.audit_logs', sql)
+        self.assertNotIn('RETURNING', sql.upper())
+        self.assertNotIn('SuperSecretPass123', str(params))
+        self.assertNotIn('db.example.invalid', str(params))
+        self.assertEqual(params[2], '[REDACTED_DSN]')
+        self.assertIn('[REDACTED_DSN]', str(params[7]))
+        mock_conn.commit.assert_called_once()
+
+    def test_reconcile_timed_out_jobs_preserves_cancel_requested_intent(self) -> None:
+        adapter, mock_conn, mock_cur = _make_mock_adapter()
+        id_failed = str(uuid.uuid4())
+        id_cancelled = str(uuid.uuid4())
+        mock_cur.fetchall.return_value = [
+            {'id': id_failed, 'requested_by': 'admin', 'status': 'failed'},
+            {'id': id_cancelled, 'requested_by': 'admin', 'status': 'cancelled'},
+        ]
+        count = adapter.reconcile_timed_out_jobs(now_iso='2026-12-26T10:00:00Z')
+        self.assertEqual(count, 2)
+        update_sql = mock_cur.execute.call_args_list[0][0][0]
+        self.assertIn("WHEN status = 'cancel_requested' THEN 'cancelled' ELSE 'failed'", update_sql)
+        audit_calls = [c for c in mock_cur.execute.call_args_list if 'public.audit_logs' in c[0][0]]
+        self.assertEqual(len(audit_calls), 2)
+        events = {c[0][1][1] for c in audit_calls}
+        self.assertEqual(events, {'job_timeout_reconciled', 'job_cancelled'})
         mock_conn.commit.assert_called_once()
 
 

@@ -11,14 +11,17 @@
 --   - Fails closed if veriq_api_history holds ANY role membership in pg_auth_members.
 --   - Fails closed if veriq_api_history owns the database, schema public, or any object in public.
 --   - Grants ONLY SELECT, INSERT, UPDATE, DELETE on client_sessions and investigation_history,
---     plus conditional least-privilege preservation when 007/008 tables already exist:
+--     plus conditional least-privilege preservation when 007/008/009/010 tables already exist:
 --       * public.background_jobs: SELECT, INSERT, UPDATE, DELETE (if table exists)
 --       * public.domain_events:   SELECT, INSERT, UPDATE only — NO DELETE (if table exists)
+--       * public.chat_threads:    SELECT, INSERT, UPDATE, DELETE (if table exists)
+--       * public.chat_messages:   SELECT, INSERT, UPDATE, DELETE (if table exists)
+--       * public.api_idempotency_keys: SELECT, INSERT, UPDATE, DELETE (if table exists)
 --   - Explicitly prevents TRUNCATE on all granted tables and CREATE on database/schema public.
 --   - Verifies post-grant negative privilege checks across all 9 unrelated tables before COMMIT.
 --
 -- EXECUTION REQUIREMENTS (psql CLI ONLY — do NOT paste into Neon web editor):
---   1. Apply db/migrations/006_anonymous_investigation_history.sql first (safely repeatable after 007/008).
+--   1. Apply db/migrations/006_anonymous_investigation_history.sql first (safely repeatable after 007/008/009/010).
 --   2. Connect over TLS (`sslmode=verify-full`) to the DIRECT (non-pooler)
 --      endpoint using the database owner / CREATEROLE admin role.
 --   3. Export a pre-hashed SCRAM-SHA-256 verifier (never a plaintext password):
@@ -153,7 +156,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.investigation_history
 TO veriq_api_history;
 
--- Re-running 005_history_role_grants.sql after 007/008 must preserve job queue and event outbox grants
+-- Re-running 005_history_role_grants.sql after 007/008/009/010 must preserve job queue, event outbox, chat thread, and idempotency grants
 DO $$
 BEGIN
   IF to_regclass('public.background_jobs') IS NOT NULL THEN
@@ -162,6 +165,18 @@ BEGIN
 
   IF to_regclass('public.domain_events') IS NOT NULL THEN
     GRANT SELECT, INSERT, UPDATE ON TABLE public.domain_events TO veriq_api_history;
+  END IF;
+
+  IF to_regclass('public.chat_threads') IS NOT NULL THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.chat_threads TO veriq_api_history;
+  END IF;
+
+  IF to_regclass('public.chat_messages') IS NOT NULL THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.chat_messages TO veriq_api_history;
+  END IF;
+
+  IF to_regclass('public.api_idempotency_keys') IS NOT NULL THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.api_idempotency_keys TO veriq_api_history;
   END IF;
 END
 $$;
@@ -211,6 +226,51 @@ BEGIN
     IF has_table_privilege('veriq_api_history', 'public.domain_events', 'DELETE')
        OR has_table_privilege('veriq_api_history', 'public.domain_events', 'TRUNCATE') THEN
       RAISE EXCEPTION 'Post-grant check failed: veriq_api_history must not hold DELETE or TRUNCATE on public.domain_events.';
+    END IF;
+  END IF;
+
+  IF to_regclass('public.chat_threads') IS NOT NULL THEN
+    IF NOT (
+      has_table_privilege('veriq_api_history', 'public.chat_threads', 'SELECT')
+      AND has_table_privilege('veriq_api_history', 'public.chat_threads', 'INSERT')
+      AND has_table_privilege('veriq_api_history', 'public.chat_threads', 'UPDATE')
+      AND has_table_privilege('veriq_api_history', 'public.chat_threads', 'DELETE')
+    ) THEN
+      RAISE EXCEPTION 'Post-grant check failed: veriq_api_history is missing required privileges on public.chat_threads.';
+    END IF;
+
+    IF has_table_privilege('veriq_api_history', 'public.chat_threads', 'TRUNCATE') THEN
+      RAISE EXCEPTION 'Post-grant check failed: veriq_api_history must not hold TRUNCATE on public.chat_threads.';
+    END IF;
+  END IF;
+
+  IF to_regclass('public.chat_messages') IS NOT NULL THEN
+    IF NOT (
+      has_table_privilege('veriq_api_history', 'public.chat_messages', 'SELECT')
+      AND has_table_privilege('veriq_api_history', 'public.chat_messages', 'INSERT')
+      AND has_table_privilege('veriq_api_history', 'public.chat_messages', 'UPDATE')
+      AND has_table_privilege('veriq_api_history', 'public.chat_messages', 'DELETE')
+    ) THEN
+      RAISE EXCEPTION 'Post-grant check failed: veriq_api_history is missing required privileges on public.chat_messages.';
+    END IF;
+
+    IF has_table_privilege('veriq_api_history', 'public.chat_messages', 'TRUNCATE') THEN
+      RAISE EXCEPTION 'Post-grant check failed: veriq_api_history must not hold TRUNCATE on public.chat_messages.';
+    END IF;
+  END IF;
+
+  IF to_regclass('public.api_idempotency_keys') IS NOT NULL THEN
+    IF NOT (
+      has_table_privilege('veriq_api_history', 'public.api_idempotency_keys', 'SELECT')
+      AND has_table_privilege('veriq_api_history', 'public.api_idempotency_keys', 'INSERT')
+      AND has_table_privilege('veriq_api_history', 'public.api_idempotency_keys', 'UPDATE')
+      AND has_table_privilege('veriq_api_history', 'public.api_idempotency_keys', 'DELETE')
+    ) THEN
+      RAISE EXCEPTION 'Post-grant check failed: veriq_api_history is missing required privileges on public.api_idempotency_keys.';
+    END IF;
+
+    IF has_table_privilege('veriq_api_history', 'public.api_idempotency_keys', 'TRUNCATE') THEN
+      RAISE EXCEPTION 'Post-grant check failed: veriq_api_history must not hold TRUNCATE on public.api_idempotency_keys.';
     END IF;
   END IF;
 

@@ -17,12 +17,19 @@ export interface SanitizeErrorOptions {
 }
 
 const SENSITIVE_KEY_NAMES =
-  'api[_-]?key|apikey|client[_-]?secret|client[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?key|key|token|auth|authorization|secret|password|pass|passfile|pwd|jwt[_-]?secret|admin[_-]?password[_-]?hash|sslpassword|sslkey|sslcert|credentials?|email|user|username|endpoint|options|host|hostaddr|dbname|service|signature|sig';
+  'x[_-]?api[_-]?key|api[_-]?key|apikey|consumer[_-]?secret|secret[_-]?hmac[_-]?sha256|hmac[_-]?secret|signing[_-]?secret|client[_-]?secret|client[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?key|key|token|auth|authorization|secret|password|pass|passfile|pwd|jwt[_-]?secret|admin[_-]?password[_-]?hash|sslpassword|sslkey|sslcert|credentials?|email|user|username|endpoint|options|host|hostaddr|dbname|service|signature|sig';
 
 const URL_SENSITIVE_PARAM_KEYS = new Set([
+  'x_api_key',
+  'x-api-key',
   'api_key',
   'apikey',
   'api-key',
+  'consumer_secret',
+  'consumer-secret',
+  'secret_hmac_sha256',
+  'hmac_secret',
+  'signing_secret',
   'client_secret',
   'client-secret',
   'client_key',
@@ -112,7 +119,7 @@ const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const BASIC_AUTH_RE = /\bBasic\s+[A-Za-z0-9+/=._-]{6,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g;
 const KNOWN_TOKEN_RE =
-  /\b(?:AIza[0-9A-Za-z_-]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+  /\b(?:AIza[0-9A-Za-z_-]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|veriq_(?:live|test)_(?:[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,})(?:\.[A-Za-z0-9_-]{4,})?)\b/g;
 
 // Pass 4: Boundary-anchored query/conninfo key=value pairs (supports optional whitespace around '=',
 // backslash & doubled single-quote escaping, truncated quotes, and escaped spaces),
@@ -123,7 +130,7 @@ const SENSITIVE_PARAM_RE = new RegExp(
   'gi'
 );
 const STRUCTURED_SECRET_KEYS =
-  'password|passwd|pwd|secret|api[_-]?key|x-api-key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|jwt[_-]?secret|sslpassword';
+  'password|passwd|pwd|secret|consumer[_-]?secret|secret[_-]?hmac[_-]?sha256|hmac[_-]?secret|signing[_-]?secret|api[_-]?key|x-api-key|x_api_key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|jwt[_-]?secret|sslpassword';
 const YAML_HEADER_SECRET_RE = new RegExp(
   `(^[ \\t]*(?:-[ \\t]+)?|[ \\t]+\\|[ \\t]+|[;,{][ \\t]*)(${STRUCTURED_SECRET_KEYS})[ \\t]*:[ \\t]*(?!\\[REDACTED\\](?:$|\\s|,|;|\\}|\\]))(?:'(?:''|\\\\.|[^'\\\\]|\\\\$)*(?:'|$)|"(?:\\\\.|[^"\\\\]|\\\\$)*(?:"|$)|[^\\s,;}\\]\\r\\n]+)`,
   'gim'

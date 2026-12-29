@@ -26,9 +26,15 @@ import {
   generateUuidV7,
   preserveOrGenerateEntryId,
 } from './services/idGenerator.js';
+import {
+  buildConversationContextBlock,
+  hashConversationContext,
+  resolveContextualRetrievalQuery,
+} from './services/conversationContext.js';
 import type {
   AssessmentLabel,
   AssistantMessage,
+  ConversationTurnContext,
   EvidenceItem,
   EvidenceMapEdge,
   EvidenceMapNode,
@@ -192,7 +198,11 @@ export interface InvestigationExecutionResult {
 export async function runEvidenceInvestigationWithMeta(
   query: string,
   requestedLanguage?: Language,
-  options?: { forceRefresh?: boolean; corpusOptions?: CorpusRetrievalOptions }
+  options?: {
+    forceRefresh?: boolean;
+    corpusOptions?: CorpusRetrievalOptions;
+    conversationContext?: ConversationTurnContext[];
+  }
 ): Promise<InvestigationExecutionResult> {
   const detectedLanguage = detectLanguage(query);
   const reportLanguage: Language = requestedLanguage ?? detectedLanguage;
@@ -202,7 +212,10 @@ export async function runEvidenceInvestigationWithMeta(
       options?.corpusOptions?.backend ||
       options?.corpusOptions?.env
   );
-  const cacheKey = `${reportLanguage}:${normalizeQueryKey(query)}`;
+  const contextHash = hashConversationContext(options?.conversationContext);
+  const cacheKey = contextHash
+    ? `${reportLanguage}:${normalizeQueryKey(query)}:ctx:${contextHash}`
+    : `${reportLanguage}:${normalizeQueryKey(query)}`;
 
   if (!options?.forceRefresh && !hasCustomCorpusOptions) {
     const cachedMeta = investigationCache.getWithMeta(cacheKey);
@@ -224,7 +237,12 @@ export async function runEvidenceInvestigationWithMeta(
     const targetLangName = reportLanguage === 'bn' ? 'Bangla (বাংলা)' : 'English';
 
     // Step 1 & 2: Multi-source live web, academic, institutional & internal crawler corpus retrieval
-    const bundle = await runDualGroundedSearch(query, detectedLanguage, options);
+    const retrievalQuery = resolveContextualRetrievalQuery(
+      query,
+      options?.conversationContext
+    );
+    const contextBlock = buildConversationContextBlock(options?.conversationContext);
+    const bundle = await runDualGroundedSearch(retrievalQuery, detectedLanguage, options);
     const validSourceIds = new Set(bundle.sources.map((s) => s.id));
 
   const sourceListText = bundle.sources
@@ -260,7 +278,7 @@ Core Philosophy: Evidence before conclusions. Never fabricate sources, URLs, pub
 
 USER QUESTION / CLAIM:
 "${query}"
-
+${contextBlock ? `\n${contextBlock}\n` : ''}
 REPORT OUTPUT LANGUAGE: ${targetLangName}
 IMPORTANT: Write all analytical text, summaries, claims, interpretations, limitations, and conclusions in ${targetLangName}. However, do NOT translate or alter the original source titles or URLs.
 

@@ -1,6 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   HistoryValidationError,
+  type HistoryBackend,
   type HistoryStore,
 } from './historyStore.js';
 import { DatabaseNotConfiguredError } from './phase2Db.js';
@@ -8,13 +9,20 @@ import { createRateLimiter } from './security.js';
 import {
   createHistoryPersistenceService,
   HISTORY_SESSION_COOKIE_NAME,
+  logSafeHistoryPersistenceFailure,
   type HistoryPersistenceService,
   verifyHistoryMutationRequest,
 } from './services/historyPersistence.js';
 
 export { HISTORY_SESSION_COOKIE_NAME };
 
-function handleHistoryRouteError(res: Response, err: unknown): void {
+function handleHistoryRouteError(
+  res: Response,
+  err: unknown,
+  context: string,
+  backend: HistoryBackend,
+  env: NodeJS.ProcessEnv
+): void {
   if (err instanceof HistoryValidationError) {
     res.status(err.status).json({
       code: err.code,
@@ -29,6 +37,7 @@ function handleHistoryRouteError(res: Response, err: unknown): void {
     });
     return;
   }
+  logSafeHistoryPersistenceFailure(context, err, backend, env);
   res.status(503).json({
     code: 'HISTORY_STORAGE_UNAVAILABLE',
     message: 'Persistent history storage is temporarily unavailable.',
@@ -103,7 +112,7 @@ export function createHistoryRouter(
         const result = await service.listForRequest(req, res);
         res.json(result);
       } catch (err) {
-        handleHistoryRouteError(res, err);
+        handleHistoryRouteError(res, err, 'history_list', store.backend, getEnv());
       }
     }
   );
@@ -134,7 +143,7 @@ export function createHistoryRouter(
           maxEntries: result.maxEntries,
         });
       } catch (err) {
-        handleHistoryRouteError(res, err);
+        handleHistoryRouteError(res, err, 'history_save', store.backend, getEnv());
       }
     }
   );
@@ -166,7 +175,7 @@ export function createHistoryRouter(
           maxEntries: result.maxEntries,
         });
       } catch (err) {
-        handleHistoryRouteError(res, err);
+        handleHistoryRouteError(res, err, 'history_import', store.backend, getEnv());
       }
     }
   );
@@ -185,7 +194,7 @@ export function createHistoryRouter(
         );
         res.json(result);
       } catch (err) {
-        handleHistoryRouteError(res, err);
+        handleHistoryRouteError(res, err, 'history_delete', store.backend, getEnv());
       }
     }
   );
@@ -200,7 +209,7 @@ export function createHistoryRouter(
         const result = await service.clearForRequest(req, res);
         res.json(result);
       } catch (err) {
-        handleHistoryRouteError(res, err);
+        handleHistoryRouteError(res, err, 'history_clear', store.backend, getEnv());
       }
     }
   );

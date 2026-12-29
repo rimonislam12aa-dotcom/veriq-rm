@@ -23,6 +23,8 @@ const SAFE_CORRELATION_ID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 const SAFE_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const SESSION_TOKEN_LIKE_RE = /^[A-Za-z0-9_-]{43,64}$/;
+const VERIQ_API_KEY_RE =
+  /\bveriq_(?:live|test)_(?:[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,})(?:\.[A-Za-z0-9_-]{4,})?\b/g;
 
 const FORBIDDEN_METADATA_KEYS = new Set([
   'token',
@@ -45,6 +47,18 @@ const FORBIDDEN_METADATA_KEYS = new Set([
   'secret',
   'apikey',
   'api_key',
+  'x_api_key',
+  'x-api-key',
+  'xapikey',
+  'secret_hmac_sha256',
+  'secrethmacsha256',
+  'consumersecret',
+  'consumer_secret',
+  'hmacsecret',
+  'hmac_secret',
+  'signingsecret',
+  'signing_secret',
+  'pepper',
   'clientsecret',
   'client_secret',
   'dsn',
@@ -125,12 +139,14 @@ function scrubStringValue(key: string, value: string): string {
 
   if (
     isValidSessionTokenFormat(trimmed) ||
+    /^veriq_(?:live|test)_(?:[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,})/i.test(trimmed) ||
     (SESSION_TOKEN_LIKE_RE.test(trimmed) && /[A-Z]/.test(trimmed) && /[a-z0-9_-]/.test(trimmed) && !isValidUuid(trimmed))
   ) {
     return '[REDACTED_TOKEN]';
   }
 
   let redacted = redactSensitiveText(value, { maxLength: 512 });
+  redacted = redacted.replace(VERIQ_API_KEY_RE, '[REDACTED_KEY]');
   // Ensure 43+ base64url-like tokens embedded inside prose are redacted
   redacted = redacted.replace(/\b(?=[A-Za-z0-9_-]{43,64}\b)(?=.*[A-Z])(?=.*[a-z])(?=.*\d)[A-Za-z0-9_-]{43,64}\b/g, '[REDACTED_TOKEN]');
   // Ensure 64-hex digests embedded in prose (e.g. tokenHash=...) are redacted unless key explicitly allows hashes
@@ -211,7 +227,11 @@ export function sanitizeCorrelationId(raw: unknown): string | null {
     return null;
   }
   const tokenProbe: unknown = trimmed;
-  if (isValidSessionTokenFormat(tokenProbe) || HEX_64_RE.test(trimmed)) {
+  if (
+    isValidSessionTokenFormat(tokenProbe) ||
+    HEX_64_RE.test(trimmed) ||
+    /^veriq_(?:live|test)_/i.test(trimmed)
+  ) {
     return null;
   }
   const uuidProbe: unknown = trimmed;

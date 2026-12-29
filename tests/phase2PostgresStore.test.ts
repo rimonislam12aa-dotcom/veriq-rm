@@ -232,18 +232,18 @@ describe('Phase2Store factory & Phase2PostgresStore unit tests', () => {
   });
 });
 
-describe('PostgreSQL migration runner (001..008)', () => {
-  it('discovers 001..008 in order, supports dry-run, and fails closed without DB env vars', async () => {
+describe('PostgreSQL migration runner (001..012)', () => {
+  it('discovers 001..012 in order, supports dry-run, and fails closed without DB env vars', async () => {
     const { discoverMigrations, runMigrations } = await import('../scripts/run-migrations.js');
     const migrations = discoverMigrations();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      ['001', '002', '003', '004', '005', '006', '007', '008']
+      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012']
     );
 
     const dry = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(dry.dryRun, true);
-    assert.equal(dry.total, 8);
+    assert.equal(dry.total, 12);
     assert.deepEqual(dry.applied, []);
 
     await assert.rejects(
@@ -252,7 +252,7 @@ describe('PostgreSQL migration runner (001..008)', () => {
     );
   });
 
-  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..008', async () => {
+  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..012', async () => {
     const { runMigrations } = await import('../scripts/run-migrations.js');
     const adapter = new PostgresNodeAdapter({
       connectionString: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid',
@@ -308,6 +308,10 @@ describe('PostgreSQL migration runner (001..008)', () => {
         if (sql.includes("'006'")) appliedVersions.add('006');
         if (sql.includes("'007'")) appliedVersions.add('007');
         if (sql.includes("'008'")) appliedVersions.add('008');
+        if (sql.includes("'009'")) appliedVersions.add('009');
+        if (sql.includes("'010'")) appliedVersions.add('010');
+        if (sql.includes("'011'")) appliedVersions.add('011');
+        if (sql.includes("'012'")) appliedVersions.add('012');
         return { rows: [], rowCount: 0 };
       },
       release: () => {},
@@ -329,15 +333,15 @@ describe('PostgreSQL migration runner (001..008)', () => {
       });
       assert.equal(res.dryRun, false);
       assert.equal(res.skipped.length, 2);
-      assert.equal(res.applied.length, 6);
-      assert.equal(sqlExecutedCount, 6);
+      assert.equal(res.applied.length, 10);
+      assert.equal(sqlExecutedCount, 10);
       assert.deepEqual(
         res.skipped.map((f) => f.slice(0, 3)),
         ['001', '002']
       );
       assert.deepEqual(
         res.applied.map((f) => f.slice(0, 3)),
-        ['003', '004', '005', '006', '007', '008']
+        ['003', '004', '005', '006', '007', '008', '009', '010', '011', '012']
       );
     } finally {
       pool.connect = origConnect;

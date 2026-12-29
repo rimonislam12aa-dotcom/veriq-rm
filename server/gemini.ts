@@ -555,7 +555,4 @@ export function parseGeminiJson<T>(rawText: string | undefined | null): T {
   }
 }
 
-export function detectLanguage(text: string): 'bn' | 'en' {
-  const bengaliMatches = text.match(/[\u0980-\u09FF]/g);
-  return bengaliMatches && bengaliMatches.length >= 2 ? 'bn' : 'en';
-}
+export { detectLanguage } from './utils/language.js';

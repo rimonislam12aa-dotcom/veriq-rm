@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Optional
 
 from crawler.models import (
     CrawlDomain,
@@ -190,6 +190,104 @@ class CrawlerStorageAdapter(ABC):
     @abstractmethod
     def get_stats(self) -> dict[str, int]:
         """Return aggregate row counts across storage tables."""
+
+    @abstractmethod
+    def append_audit_log(
+        self,
+        *,
+        event_type: str,
+        actor: Any,
+        role: Optional[str],
+        target_type: Optional[str],
+        target_id: Optional[str],
+        status: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        """Append a redacted, insert-only audit log record (no RETURNING/UPDATE/DELETE)."""
+
+    @abstractmethod
+    def reconcile_timed_out_jobs(
+        self,
+        *,
+        now_iso: Optional[str] = None,
+    ) -> int:
+        """Transition expired running/cancel_requested jobs past timeout_sec + grace window."""
+
+    @abstractmethod
+    def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Atomically claim a queued crawl job for execution and transition it to 'running'.
+        Respects single-active-job concurrency rules and records a 'job_started' audit log.
+        """
+
+    @abstractmethod
+    def mark_job_running(
+        self,
+        job_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """Atomically transition a queued job to 'running', guarding against concurrent claims."""
+
+    @abstractmethod
+    def is_cancel_requested(self, job_id: str) -> bool:
+        """Return True if the job does not exist or is in 'cancel_requested'/'cancelled' state."""
+
+    @abstractmethod
+    def finish_job(
+        self,
+        job_id: str,
+        *,
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """
+        Atomically mark a running job 'completed'. Never overwrites 'cancel_requested'
+        or 'cancelled' states (transitions 'cancel_requested' to 'cancelled' instead).
+        """
+
+    @abstractmethod
+    def mark_job_failed(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """
+        Atomically mark a queued/running job 'failed'. Never overwrites 'completed',
+        'cancelled', or 'cancel_requested' (transitions 'cancel_requested' to 'cancelled').
+        """
+
+    @abstractmethod
+    def mark_job_cancelled(
+        self,
+        job_id: str,
+        *,
+        error_code: str = 'CANCELLED_BY_REQUEST',
+        crawl_run_id: Optional[str] = None,
+        stats_json: Optional[str] = None,
+        actor: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """
+        Atomically mark a queued/running/cancel_requested job 'cancelled'.
+        Never overwrites 'completed' or 'failed'.
+        """
 
     @abstractmethod
     def close(self) -> None:

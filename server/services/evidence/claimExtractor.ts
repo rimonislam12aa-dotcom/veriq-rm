@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { detectLanguage } from '../../gemini.js';
+import { detectLanguage } from '../../utils/language.js';
 import type { Language } from '../../../src/types/veriq.js';
 import { generateUuidV7 } from '../idGenerator.js';
 import type {

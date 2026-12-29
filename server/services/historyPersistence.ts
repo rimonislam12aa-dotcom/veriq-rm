@@ -19,10 +19,15 @@ import type { Phase2Store } from '../phase2Db.js';
 import { DatabaseNotConfiguredError } from '../phase2Db.js';
 import type { AuditService } from './auditService.js';
 import type { EventService } from './eventService.js';
-import { isValidEntryIdentifier } from './idGenerator.js';
+import {
+  formatSafeHistoryDbTargetSummary,
+  inspectHistoryDbTarget,
+} from './historyDbDiagnostics.js';
+import { isValidEntryIdentifier, isValidUuid } from './idGenerator.js';
 import {
   createIdentityService,
   type IdentityService,
+  type ResolvedIdentity,
 } from './identityService.js';
 import {
   buildClearSessionCookieHeader,
@@ -249,7 +254,8 @@ export function classifyHistoryPersistenceError(err: unknown): HistoryErrorDiagn
 export function logSafeHistoryPersistenceFailure(
   context: string,
   err: unknown,
-  backend: HistoryBackend | 'unknown' = 'unknown'
+  backend: HistoryBackend | 'unknown' = 'unknown',
+  env: NodeJS.ProcessEnv = process.env
 ): HistoryErrorDiagnostic {
   const safeContext = context.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64) || 'unknown';
   const safeBackend = backend === 'postgres' || backend === 'sqlite' ? backend : 'unknown';
@@ -257,6 +263,9 @@ export function logSafeHistoryPersistenceFailure(
   console.warn(
     `[veriq-history] Persistence degraded (context=${safeContext}, backend=${safeBackend}, category=${diagnostic.category}, code=${diagnostic.diagnosticCode})`
   );
+  if (safeBackend === 'postgres' && diagnostic.sqlState === '28P01') {
+    console.warn(formatSafeHistoryDbTargetSummary(inspectHistoryDbTarget(env), false));
+  }
   return diagnostic;
 }
 
@@ -304,12 +313,193 @@ export class HistoryPersistenceService {
     return this.store.isConfigured();
   }
 
+  /**
+   * Performs a lightweight, read-only health check against the underlying HistoryStore.
+   * Never throws and never exposes connection parameters or error messages.
+   */
+  public async healthCheck(): Promise<boolean> {
+    if (!this.store.isConfigured()) {
+      return false;
+    }
+    try {
+      return await this.store.healthCheck();
+    } catch {
+      return false;
+    }
+  }
+
   public getSessionLifecycleService(): SessionLifecycleService {
     return this.sessionLifecycle;
   }
 
   public getIdentityService(): IdentityService {
     return this.identityService;
+  }
+
+  /**
+   * Performs a read-only, session-isolated lookup for a single persisted investigation
+   * entry owned by the authenticated caller. Never creates sessions, touches TTLs, or
+   * exposes entries across sessions.
+   */
+  public async getInvestigationEntryForRequest(
+    req: Request,
+    res: Response,
+    rawEntryId: string
+  ): Promise<
+    | {
+        status: 'found';
+        entry: HistoryEntry;
+        backend: HistoryBackend;
+        ownerSessionId: string;
+        identity: ResolvedIdentity;
+      }
+    | {
+        status: 'unauthenticated';
+        entry: null;
+        backend: HistoryBackend;
+        ownerSessionId: null;
+        identity: null;
+      }
+    | {
+        status: 'forbidden';
+        entry: null;
+        backend: HistoryBackend;
+        ownerSessionId: string | null;
+        identity: ResolvedIdentity;
+      }
+    | {
+        status: 'not_found';
+        entry: null;
+        backend: HistoryBackend;
+        ownerSessionId: string;
+        identity: ResolvedIdentity;
+      }
+  > {
+    const entryId = String(rawEntryId ?? '').trim();
+    const isUuidShaped =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(entryId);
+    if (!isValidEntryIdentifier(entryId) || (isUuidShaped && !isValidUuid(entryId))) {
+      throw new HistoryValidationError('INVALID_ENTRY_ID', 'Invalid evidence ID format.', 400);
+    }
+
+    if (!this.store.isConfigured()) {
+      throw new DatabaseNotConfiguredError('Persistent history storage is not configured.');
+    }
+
+    const validated = await this.sessionLifecycle.validateRequestSession(req, res, {
+      touch: false,
+      clearInvalidCookie: true,
+    });
+    if (!validated.valid || !validated.session || !validated.identity) {
+      return {
+        status: 'unauthenticated',
+        entry: null,
+        backend: this.store.backend,
+        ownerSessionId: null,
+        identity: null,
+      };
+    }
+
+    const ownerSessionId = this.identityService.getHistoryOwnerSessionId(validated.identity);
+    const ownership = this.identityService.verifyHistoryOwnership(
+      validated.identity,
+      ownerSessionId
+    );
+    if (!ownership.allowed) {
+      if (this.eventService) {
+        await this.eventService.emitSafe({
+          eventType: 'history.ownership_denied',
+          correlationId: this.eventService.getCorrelationIdFromRequest(req, res),
+          actor: {
+            actorKind: validated.identity.kind,
+            identityId: validated.identity.identityId,
+            sessionId: validated.session.id,
+            verified: true,
+          },
+          resource: {
+            type: 'history_entry',
+            id: entryId,
+          },
+          metadata: {
+            reason: ownership.reason ?? 'ownership_mismatch',
+            operation: 'get_evidence_verification',
+          },
+        });
+      }
+      return {
+        status: 'forbidden',
+        entry: null,
+        backend: this.store.backend,
+        ownerSessionId,
+        identity: validated.identity,
+      };
+    }
+
+    const maxEntries = resolveHistoryMaxEntries(this.getEnv());
+    const entries = await this.store.listEntries(ownerSessionId, maxEntries);
+    const normalizedLookupId = isUuidShaped ? entryId.toLowerCase() : entryId;
+    const match = entries.find((entry) => {
+      if (entry.type !== 'investigation') return false;
+      return isUuidShaped ? entry.id.toLowerCase() === normalizedLookupId : entry.id === entryId;
+    });
+
+    if (!match) {
+      return {
+        status: 'not_found',
+        entry: null,
+        backend: this.store.backend,
+        ownerSessionId,
+        identity: validated.identity,
+      };
+    }
+
+    // Defense-in-depth: fail closed if an entry ever carries explicit ownership metadata that mismatches caller
+    const entryMeta = match as HistoryEntry & {
+      ownerSessionId?: unknown;
+      ownerIdentityId?: unknown;
+    };
+    if (
+      (typeof entryMeta.ownerSessionId === 'string' &&
+        entryMeta.ownerSessionId.toLowerCase() !== ownerSessionId.toLowerCase()) ||
+      (typeof entryMeta.ownerIdentityId === 'string' &&
+        entryMeta.ownerIdentityId.toLowerCase() !== validated.identity.identityId.toLowerCase())
+    ) {
+      if (this.eventService) {
+        await this.eventService.emitSafe({
+          eventType: 'history.ownership_denied',
+          correlationId: this.eventService.getCorrelationIdFromRequest(req, res),
+          actor: {
+            actorKind: validated.identity.kind,
+            identityId: validated.identity.identityId,
+            sessionId: validated.session.id,
+            verified: true,
+          },
+          resource: {
+            type: 'history_entry',
+            id: entryId,
+          },
+          metadata: {
+            reason: 'entry_owner_mismatch',
+            operation: 'get_evidence_verification',
+          },
+        });
+      }
+      return {
+        status: 'forbidden',
+        entry: null,
+        backend: this.store.backend,
+        ownerSessionId,
+        identity: validated.identity,
+      };
+    }
+
+    return {
+      status: 'found',
+      entry: match,
+      backend: this.store.backend,
+      ownerSessionId,
+      identity: validated.identity,
+    };
   }
 
   public async resolveExistingSession(
@@ -862,7 +1052,8 @@ export class HistoryPersistenceService {
       const diagnostic = logSafeHistoryPersistenceFailure(
         `persist_${entry.type}`,
         err,
-        this.store.backend
+        this.store.backend,
+        this.getEnv()
       );
       const outcome: HistoryMutationResult = {
         persisted: false,

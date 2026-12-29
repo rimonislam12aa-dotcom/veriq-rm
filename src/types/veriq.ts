@@ -261,3 +261,56 @@ export interface HealthStatus {
   searchModel?: string;
   geminiGroundingEnabled?: boolean;
 }
+
+export type ChatThreadStatus = 'active' | 'archived';
+
+export type ChatMessageRole = 'user' | 'assistant';
+
+export type ChatMessageType = 'search' | 'investigation' | 'followup';
+
+export interface ConversationTurnContext {
+  role: ChatMessageRole;
+  content: string;
+  messageType: ChatMessageType;
+  createdAt: string;
+}
+
+export interface ChatThread {
+  id: string;
+  sessionId?: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  lastMessageAt: string;
+  status: ChatThreadStatus;
+  messageCount?: number;
+  isLegacy?: boolean;
+}
+
+export interface ChatMessageResponseReference {
+  kind: 'search' | 'investigation';
+  id: string;
+  assessment?: AssessmentLabel;
+  sourceCount?: number;
+  report?: InvestigationReport;
+  searchResult?: WebSearchResponse;
+}
+
+export interface ChatMessage {
+  id: string;
+  threadId: string;
+  seq: number;
+  role: ChatMessageRole;
+  content: string;
+  messageType: ChatMessageType;
+  createdAt: string;
+  clientRequestId?: string | null;
+  metadata?: Record<string, unknown>;
+  responseReference?: ChatMessageResponseReference | null;
+}
+
+export interface ChatThreadWithMessages {
+  thread: ChatThread;
+  messages: ChatMessage[];
+}
+

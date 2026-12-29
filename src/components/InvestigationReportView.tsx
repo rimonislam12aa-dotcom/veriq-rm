@@ -1,121 +1,102 @@
 import React, { useState } from 'react';
-import {
-  AlertCircle,
-  ArrowLeft,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  ExternalLink,
-  HelpCircle,
-  Languages,
-  Scale,
-  Share2,
-  XCircle,
-} from 'lucide-react';
 import { TRANSLATIONS } from '../i18n/translations';
-import { apiUrl, parseJsonResponse } from '../utils/api';
+import {
+  isDuplicateOrRestatement,
+  splitIntoParagraphs,
+} from '../utils/answerPresentation';
 import { encodeShareableReport, formatReportAsMarkdown } from '../utils/storage';
 import { toSafeExternalUrl } from '../utils/url';
+import {
+  mapReportToPresentationModel,
+  translateVeriqReport,
+  type SourceSheetItem,
+} from '../utils/veriqAdapter';
 import { EvidenceMapView } from './EvidenceMapView';
 import { InvestigationAssistant } from './InvestigationAssistant';
-import type { AssessmentLabel, InvestigationReport, Language } from '../types/veriq';
+import type {
+  AssessmentLabel,
+  EvidenceItem,
+  InvestigationReport,
+  Language,
+  VerifiedSource,
+} from '../types/veriq';
 
 interface InvestigationReportViewProps {
   uiLanguage: Language;
   report: InvestigationReport;
+  showFollowups?: boolean;
+  hideQueryBubble?: boolean;
   onBack: () => void;
   onReportUpdated: (updated: InvestigationReport) => void;
+  onFollowupQuery?: (q: string) => void;
+  onCheckAgain?: (q: string) => void;
+  onOpenSourcesSheet?: (cited: SourceSheetItem[], more: SourceSheetItem[]) => void;
 }
 
-function getAssessmentDisplay(assessment: AssessmentLabel): {
-  bg: string;
-  border: string;
-  iconColor: string;
-  Icon: React.ComponentType<{ className?: string }>;
-} {
+function getVerdictClass(assessment: AssessmentLabel): string {
   switch (assessment) {
     case 'Strongly Supported':
-      return {
-        bg: 'bg-[#16C7B7]/12',
-        border: 'border-[#0D8A7E]',
-        iconColor: 'text-[#0D8A7E]',
-        Icon: CheckCircle2,
-      };
     case 'Partially Supported':
-      return {
-        bg: 'bg-[#16C7B7]/8',
-        border: 'border-[#16C7B7]',
-        iconColor: 'text-[#0D8A7E]',
-        Icon: CheckCircle2,
-      };
-    case 'Mixed Evidence':
-      return {
-        bg: 'bg-[#F5B942]/15',
-        border: 'border-[#F5B942]',
-        iconColor: 'text-[#9A6700]',
-        Icon: Scale,
-      };
-    case 'Not Sufficiently Supported':
-      return {
-        bg: 'bg-[#F2F5F9]',
-        border: 'border-slate-300',
-        iconColor: 'text-slate-600',
-        Icon: HelpCircle,
-      };
+      return 'supported';
     case 'Contradicted by Available Evidence':
-      return {
-        bg: 'bg-red-50',
-        border: 'border-red-300',
-        iconColor: 'text-red-700',
-        Icon: XCircle,
-      };
+      return 'refuted';
+    case 'Mixed Evidence':
+      return 'mixed';
     default:
-      return {
-        bg: 'bg-[#F2F5F9]',
-        border: 'border-slate-300',
-        iconColor: 'text-slate-600',
-        Icon: HelpCircle,
-      };
+      return '';
+  }
+}
+
+function extractHost(url: string, fallback: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return fallback;
   }
 }
 
 export const InvestigationReportView: React.FC<InvestigationReportViewProps> = ({
   uiLanguage,
   report,
-  onBack,
+  showFollowups = true,
+  hideQueryBubble = false,
   onReportUpdated,
+  onFollowupQuery,
+  onCheckAgain,
+  onOpenSourcesSheet,
 }) => {
   const t = TRANSLATIONS[uiLanguage];
   const reportT = TRANSLATIONS[report.reportLanguage];
+  const isBn = uiLanguage === 'bn';
 
-  const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
-  const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
+  const [expandedSourceIds, setExpandedSourceIds] = useState<Set<string>>(() => new Set());
+  const [highlightedSourceIds, setHighlightedSourceIds] = useState<string[]>([]);
+  const [showDetails, setShowDetails] = useState(false);
   const [isTranslating, setIsTranslating] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [copiedState, setCopiedState] = useState<'idle' | 'copied'>('idle');
   const [shareState, setShareState] = useState<'idle' | 'copied' | 'too_large'>('idle');
-  const [showTrace, setShowTrace] = useState(false);
 
-  const assessmentStyle = getAssessmentDisplay(report.assessment);
-  const AssessmentIcon = assessmentStyle.Icon;
-
-  const handleToggleEvidence = (evidenceId: string, sourceIds: string[]) => {
-    if (selectedEvidenceId === evidenceId) {
-      setSelectedEvidenceId(null);
-      setSelectedSourceIds([]);
-    } else {
-      setSelectedEvidenceId(evidenceId);
-      setSelectedSourceIds(sourceIds);
-    }
+  const toggleSourceCard = (id: string) => {
+    setExpandedSourceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
-  const handleSelectSourceFromBadge = (sourceId: string) => {
-    setSelectedSourceIds([sourceId]);
-    const el = document.getElementById(`veriq-source-${sourceId}`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const handleHighlightSources = (sourceIds: string[]) => {
+    setHighlightedSourceIds(sourceIds);
+    setExpandedSourceIds((prev) => {
+      const next = new Set(prev);
+      sourceIds.forEach((id) => next.add(id));
+      return next;
+    });
+    const firstId = sourceIds[0];
+    if (firstId) {
+      const el = document.getElementById(`veriq-source-${report.id}-${firstId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   };
 
@@ -124,12 +105,11 @@ export const InvestigationReportView: React.FC<InvestigationReportViewProps> = (
     setIsTranslating(true);
     setTranslateError(null);
     try {
-      const res = await fetch(apiUrl('/api/investigate/translate'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ report, targetLanguage: targetLang, uiLanguage }),
+      const translated = await translateVeriqReport({
+        report,
+        targetLanguage: targetLang,
+        uiLanguage,
       });
-      const translated = await parseJsonResponse<InvestigationReport>(res, uiLanguage);
       onReportUpdated(translated);
     } catch (err) {
       setTranslateError(err instanceof Error ? err.message : 'Translation failed');
@@ -145,7 +125,7 @@ export const InvestigationReportView: React.FC<InvestigationReportViewProps> = (
       setCopiedState('copied');
       setTimeout(() => setCopiedState('idle'), 2500);
     } catch {
-      // Fallback ignored
+      // Ignore clipboard failure
     }
   };
 
@@ -159,728 +139,568 @@ export const InvestigationReportView: React.FC<InvestigationReportViewProps> = (
     try {
       window.history.replaceState(null, '', shareUrl);
       await navigator.clipboard.writeText(shareUrl);
-      setShareState('copied');
-      setTimeout(() => setShareState('idle'), 2500);
     } catch {
       window.history.replaceState(null, '', shareUrl);
-      setShareState('copied');
-      setTimeout(() => setShareState('idle'), 2500);
     }
+    setShareState('copied');
+    setTimeout(() => setShareState('idle'), 2500);
   };
 
+  const presentation = mapReportToPresentationModel(report);
+  const {
+    supportingSources,
+    opposingSources,
+    contextSources,
+    unmatchedSources,
+    citedSources,
+    moreSources,
+    uniqueHosts,
+    evidenceIntelligence,
+    isInsufficientEvidence,
+    insufficientReasonCode,
+    totalSourceCount: totalSources,
+  } = presentation;
+
+  const renderSourceCard = (src: VerifiedSource, stanceClass?: 'supports' | 'against' | 'context') => {
+    const safeUrl = toSafeExternalUrl(src.url);
+    const host = safeUrl ? extractHost(safeUrl, src.domain) : src.domain;
+    const isFull = expandedSourceIds.has(src.id);
+    const isHighlighted = highlightedSourceIds.includes(src.id);
+
+    const stanceLabel =
+      stanceClass === 'supports'
+        ? isBn
+          ? 'পক্ষে'
+          : 'Supports'
+        : stanceClass === 'against'
+          ? isBn
+            ? 'বিপক্ষে'
+            : 'Against'
+          : isBn
+            ? 'প্রসঙ্গ'
+            : 'Context';
+
+    return (
+      <article
+        key={src.id}
+        id={`veriq-source-${report.id}-${src.id}`}
+        className={`veriq-card${isFull ? ' full' : ''}${isHighlighted ? ' highlighted' : ''}`}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest('a')) return;
+          toggleSourceCard(src.id);
+        }}
+      >
+        <div className="veriq-card-body">
+          {safeUrl && (
+            <span className={`veriq-stance${stanceClass === 'supports' ? ' supports' : stanceClass === 'against' ? ' against' : ''}`}>
+              {stanceLabel}
+            </span>
+          )}
+          <h3>{src.originalTitle}</h3>
+          <p>{src.relevantFinding}</p>
+
+          {safeUrl ? (
+            <>
+              <small className="veriq-from">
+                {isBn ? 'সূত্র' : 'Source'}: {host}
+              </small>
+              <small className="veriq-from page">{src.publisher || src.domain}</small>
+            </>
+          ) : (
+            <small className="veriq-from missing">
+              {isBn ? 'যাচাই করা কোনো সূত্র পেজ পাওয়া যায়নি।' : 'No verified source page found.'}
+            </small>
+          )}
+
+          <div className="veriq-meta-extra">
+            <div>
+              [{src.id}] {t.categories[src.category] ?? src.category}
+              {src.publicationDate ? ` · ${src.publicationDate}` : ''}
+            </div>
+            {src.authorityAssessment && <div>{src.authorityAssessment}</div>}
+            {src.methodologyNote && <div>{src.methodologyNote}</div>}
+            {src.doi && <div>DOI: {src.doi}</div>}
+            {src.verificationStatus && (
+              <div>{t.verificationStatuses[src.verificationStatus]}</div>
+            )}
+            {src.contentAccessLevel && (
+              <div>{t.accessLevels[src.contentAccessLevel]}</div>
+            )}
+            {src.limitations && src.limitations.length > 0 && (
+              <div>{src.limitations.join(' · ')}</div>
+            )}
+          </div>
+        </div>
+
+        {safeUrl && (
+          <a
+            className="veriq-cite"
+            href={safeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={host}
+            aria-label={`${isBn ? 'সূত্র' : 'Source'}: ${host}`}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 10-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3A4 4 0 1011 18.7l1-1" />
+            </svg>
+          </a>
+        )}
+      </article>
+    );
+  };
+
+  const renderEvidencePoints = (items: EvidenceItem[]) => (
+    <ul className="veriq-evidence-list">
+      {items.map((item) => {
+        const showFinding =
+          item.sourceFinding &&
+          !isDuplicateOrRestatement(item.sourceFinding, item.claim, 0.85);
+        const showInterpretation =
+          item.interpretation &&
+          !isDuplicateOrRestatement(item.interpretation, item.sourceFinding, 0.85) &&
+          !isDuplicateOrRestatement(item.interpretation, item.claim, 0.85);
+        return (
+          <li key={item.id}>
+            <div className="veriq-evidence-claim">{item.claim}</div>
+            {showFinding && <div className="veriq-evidence-detail">{item.sourceFinding}</div>}
+            {showInterpretation && (
+              <div className="veriq-evidence-note">{item.interpretation}</div>
+            )}
+            {item.sourceIds.length > 0 && (
+              <div className="veriq-cite-row">
+                {item.sourceIds.map((sid) => (
+                  <button
+                    key={sid}
+                    type="button"
+                    className="veriq-cite-chip"
+                    onClick={() => handleHighlightSources([sid])}
+                  >
+                    {sid}
+                  </button>
+                ))}
+              </div>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  const verdictClass = getVerdictClass(report.assessment);
+  const assessmentText = reportT.assessments[report.assessment] ?? report.assessment;
+  const directAnswer = report.sections.directAnswer?.trim() || '';
+  const rationale = report.assessmentRationale?.trim() || '';
+
+  // Deduplicate: show rationale inside verdict bar only when it adds new detail beyond directAnswer
+  const showDistinctRationale =
+    Boolean(rationale) && !isDuplicateOrRestatement(rationale, directAnswer, 0.72);
+
+  // Deduplicate: show finalAssessment inside details only when it adds detail beyond directAnswer/rationale
+  const finalAssessment = report.sections.finalAssessment?.trim() || '';
+  const showDistinctFinalAssessment =
+    Boolean(finalAssessment) &&
+    !isDuplicateOrRestatement(finalAssessment, directAnswer, 0.75) &&
+    !isDuplicateOrRestatement(finalAssessment, rationale, 0.75);
+
+  const answerParagraphs = splitIntoParagraphs(directAnswer);
+  const limitationsText = report.sections.evidenceAssessment?.limitations?.trim() || '';
+  const showLimitations =
+    Boolean(limitationsText) && !isDuplicateOrRestatement(limitationsText, directAnswer, 0.8);
+
+  const unresolvedFollowups = (report.sections.evidenceAssessment?.unresolvedQuestions ?? []).slice(0, 3);
+  const loc = isBn ? 'bn-BD' : 'en-GB';
+  const totalSheetSources = citedSources.length + moreSources.length;
+
+  const insufficientCopy =
+    insufficientReasonCode === 'zero_sources'
+      ? isBn
+        ? 'এই অনুসন্ধানে কোনো যাচাইকৃত বহিঃস্থ সূত্র পাওয়া যায়নি। সিদ্ধান্ত নেওয়ার আগে আবার যাচাই করুন।'
+        : 'No verified external source was returned for this query. Re-check before drawing conclusions.'
+      : isBn
+        ? 'এই দাবির পক্ষে এখনো পর্যাপ্ত স্বাধীন প্রমাণ পাওয়া যায়নি। তাই একে নিশ্চিত বা প্রমাণিত হিসেবে ধরা হচ্ছে না।'
+        : 'Sufficient independent evidence is not yet available to confirm this claim.';
+
+  const checkedAtText = (() => {
+    try {
+      return new Date(report.createdAt).toLocaleString(loc, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      });
+    } catch {
+      return '';
+    }
+  })();
+
   return (
-    <article className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-8">
-      {/* Top Action Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-5 border-b border-slate-200">
+    <section className="veriq-turn veriq-answer">
+      {!hideQueryBubble && <div className="veriq-q">{report.query}</div>}
+
+      {/* 1. Crisp VERIQ (4).html monochrome verdict card */}
+      <div className={`veriq-verdict has${verdictClass ? ` ${verdictClass}` : ''}`}>
+        <div className="veriq-vrow">
+          <span className="veriq-vicon" aria-hidden="true">
+            {verdictClass === 'supported' ? '✓' : verdictClass === 'refuted' ? '✕' : '?'}
+          </span>
+          <div>
+            <small>{isBn ? 'যাচাইয়ের ফল' : 'Fact-check result'}</small>
+            <h3>{assessmentText}</h3>
+            {report.evidenceClassification && (
+              <span className="veriq-verdict-meta">{report.evidenceClassification}</span>
+            )}
+          </div>
+        </div>
+        {showDistinctRationale && <p className="veriq-headline">{rationale}</p>}
+        {checkedAtText && (
+          <div className="veriq-trust">
+            {isBn ? 'যাচাই করা হয়েছে: ' : 'Checked: '}
+            {checkedAtText}
+          </div>
+        )}
+      </div>
+
+      {/* Honest insufficient-evidence banner (never overstate unsupported claims) */}
+      {isInsufficientEvidence && (
+        <div className="veriq-insufficient-box" role="note">
+          <strong>
+            {isBn ? 'অপর্যাপ্ত প্রমাণ / অনিশ্চিত' : 'Insufficient evidence / unclear'}
+          </strong>
+          <p>{insufficientCopy}</p>
+        </div>
+      )}
+
+      {/* Real backend Evidence Intelligence structural metadata (NOT calibrated probability) */}
+      {evidenceIntelligence && (
+        <div className="veriq-intel-strip" role="note">
+          <div className="veriq-intel-row">
+            <span>
+              {isBn ? 'স্বাধীন উৎস গুচ্ছ:' : 'Independent clusters:'}{' '}
+              <strong>{evidenceIntelligence.independentClusterCount.toLocaleString(loc)}</strong>
+            </span>
+            <span>
+              {isBn ? 'পক্ষে:' : 'For:'}{' '}
+              <strong>{evidenceIntelligence.supportingIndependentCount.toLocaleString(loc)}</strong>
+            </span>
+            <span>
+              {isBn ? 'বিপক্ষে:' : 'Against:'}{' '}
+              <strong>{evidenceIntelligence.contradictingIndependentCount.toLocaleString(loc)}</strong>
+            </span>
+            {evidenceIntelligence.rejectedCitationCount > 0 && (
+              <span>
+                {isBn ? 'বাদ দেওয়া উদ্ধৃতি:' : 'Rejected citations:'}{' '}
+                <strong>{evidenceIntelligence.rejectedCitationCount.toLocaleString(loc)}</strong>
+              </span>
+            )}
+          </div>
+          {evidenceIntelligence.fallbackUsed && (
+            <div className="veriq-intel-warn">
+              {isBn
+                ? 'সতর্কতা: আংশিক বা ফলব্যাক বিশ্লেষণ ব্যবহৃত হয়েছে।'
+                : 'Notice: Fallback analysis path was used for this report.'}
+            </div>
+          )}
+          <div className="veriq-intel-disclaimer">
+            {isBn
+              ? 'এটি গঠনমূলক উৎস নির্দেশক, কোনো পরিসংখ্যানগত নিশ্চয়তা শতকরা হার নয়।'
+              : 'Structural source indicators only — not a statistically calibrated probability.'}
+          </div>
+        </div>
+      )}
+
+      {/* 2. Open conversational answer prose (flows naturally like ChatGPT/Gemini) */}
+      {answerParagraphs.length > 0 && (
+        <div className="veriq-prose">
+          {answerParagraphs.map((para, idx) => (
+            <p key={idx}>{para}</p>
+          ))}
+        </div>
+      )}
+
+      {/* 3. Supporting & contradicting evidence as clean scannable prose lists */}
+      {report.sections.supportingEvidence.length > 0 && (
+        <div className="veriq-answer-section">
+          <h4 className="veriq-section-head supports">
+            {isBn ? 'পক্ষের মূল প্রমাণ' : 'Supporting evidence'}
+          </h4>
+          {renderEvidencePoints(report.sections.supportingEvidence)}
+        </div>
+      )}
+
+      {report.sections.contradictingEvidence.length > 0 && (
+        <div className="veriq-answer-section">
+          <h4 className="veriq-section-head against">
+            {isBn ? 'ভিন্ন মত ও বিপরীত প্রমাণ' : 'Contradicting evidence'}
+          </h4>
+          {renderEvidencePoints(report.sections.contradictingEvidence)}
+        </div>
+      )}
+
+      {/* 4. Compact limitations & uncertainty note */}
+      {showLimitations && (
+        <div className="veriq-limit-note">
+          <strong>{isBn ? 'সীমাবদ্ধতা ও অনিশ্চয়তা:' : 'Limitations & uncertainty:'}</strong>{' '}
+          {limitationsText}
+        </div>
+      )}
+
+      {/* 5. Evidence Sources — strictly preserved boxed glowing source cards */}
+      {totalSources > 0 && (
+        <div className="veriq-answer-section">
+          <h4 className="veriq-section-head sources">
+            {isBn ? 'যাচাইকৃত সূত্রসমূহ' : 'Evidence sources'} (
+            {totalSources.toLocaleString(isBn ? 'bn-BD' : 'en')})
+          </h4>
+
+          {supportingSources.length > 0 && (
+            <>
+              <div className="veriq-side supports">
+                {isBn ? 'পক্ষে' : 'Supporting'} ({supportingSources.length.toLocaleString(isBn ? 'bn-BD' : 'en')})
+              </div>
+              {supportingSources.map((src) => renderSourceCard(src, 'supports'))}
+            </>
+          )}
+
+          {opposingSources.length > 0 && (
+            <>
+              <div className="veriq-side against">
+                {isBn ? 'বিপক্ষে' : 'Opposing'} ({opposingSources.length.toLocaleString(isBn ? 'bn-BD' : 'en')})
+              </div>
+              {opposingSources.map((src) => renderSourceCard(src, 'against'))}
+            </>
+          )}
+
+          {contextSources.length > 0 && (
+            <>
+              <div className="veriq-side">
+                {isBn ? 'প্রসঙ্গ' : 'Context'} ({contextSources.length.toLocaleString(isBn ? 'bn-BD' : 'en')})
+              </div>
+              {contextSources.map((src) => renderSourceCard(src, 'context'))}
+            </>
+          )}
+
+          {unmatchedSources.length > 0 && (
+            <>
+              <div className="veriq-side unmatched">
+                {isBn ? 'সূত্র মেলানো যায়নি' : 'Without a matched source'} (
+                {unmatchedSources.length.toLocaleString(isBn ? 'bn-BD' : 'en')})
+              </div>
+              {unmatchedSources.map((src) => renderSourceCard(src, 'context'))}
+            </>
+          )}
+        </div>
+      )}
+
+      {totalSources === 0 && (
+        <p className="veriq-none" style={{ marginTop: 12 }}>
+          {isBn
+            ? 'এই অনুসন্ধানে কোনো মেলানো সূত্র পাওয়া যায়নি।'
+            : 'No matched external source was found for this query.'}
+        </p>
+      )}
+
+      {/* VERIQ (4).html stacked source-count pill opening slide-up SourcesBottomSheet */}
+      {totalSheetSources > 0 && onOpenSourcesSheet && (
         <button
           type="button"
-          onClick={onBack}
-          className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-[#101B33] cursor-pointer min-h-[40px]"
+          className="veriq-srcbtn"
+          onClick={() => onOpenSourcesSheet(citedSources, moreSources)}
         >
-          <ArrowLeft className="w-4 h-4" />
-          <span>{t.report.backToHome}</span>
+          <span className="veriq-stack" aria-hidden="true">
+            {uniqueHosts.slice(0, 3).map((host) => (
+              <i key={host} className="veriq-fav">
+                {host.charAt(0).toUpperCase()}
+              </i>
+            ))}
+          </span>
+          <span>
+            {totalSheetSources.toLocaleString(loc)}
+            {isBn ? 'টি সূত্র' : totalSheetSources === 1 ? ' source' : ' sources'}
+          </span>
         </button>
+      )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isTranslating}
-            onClick={handleTranslateReport}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#101B33] bg-[#F2F5F9] hover:bg-slate-200 border border-slate-200 rounded-md transition-colors cursor-pointer disabled:opacity-50 min-h-[40px]"
-          >
-            <Languages className="w-4 h-4 text-[#0D8A7E]" />
-            <span>
+      <button
+        type="button"
+        className="veriq-copyone"
+        onClick={handleCopyReport}
+      >
+        {copiedState === 'copied'
+          ? isBn
+            ? 'উত্তর কপি হয়েছে।'
+            : 'Answer copied.'
+          : isBn
+            ? 'উত্তর কপি করুন'
+            : 'Copy this answer'}
+      </button>
+
+      {onCheckAgain && (
+        <button
+          type="button"
+          className="veriq-copyone veriq-check-again-full"
+          onClick={() => onCheckAgain(report.query)}
+        >
+          {isBn ? 'আবার যাচাই করুন' : 'Check again'}
+        </button>
+      )}
+
+      <details className="veriq-how">
+        <summary>{isBn ? 'VERIQ কীভাবে যাচাই করে?' : 'How does VERIQ check?'}</summary>
+        <ul>
+          <li>
+            {isBn
+              ? 'AI ওয়েবে সার্চ করে দাবির পক্ষে ও বিপক্ষে তথ্য খোঁজে।'
+              : 'Evidence is searched for and against the claim across verified sources.'}
+          </li>
+          <li>
+            {isBn
+              ? 'শুধু সার্চে পাওয়া আসল পেজকেই সূত্র হিসেবে লিংক করা হয়।'
+              : 'Only pages returned by the search are linked as sources.'}
+          </li>
+          <li>
+            {isBn
+              ? 'AI ভুল করতে পারে, তাই গুরুত্বপূর্ণ বিষয়ে সূত্র খুলে দেখুন।'
+              : 'AI can be wrong, so open the sources for anything important.'}
+          </li>
+        </ul>
+      </details>
+
+      <p className="veriq-note">
+        {isBn
+          ? 'প্রতিটি সূত্র খুলে মিলিয়ে দেখুন, কার্ডের কথাটি সেখানে আছে কি না।'
+          : 'Open each source and confirm that it says what the card says.'}
+      </p>
+
+      {/* Follow-up question chips */}
+      {showFollowups && unresolvedFollowups.length > 0 && onFollowupQuery && (
+        <div className="veriq-follow">
+          {unresolvedFollowups.map((q, idx) => (
+            <button
+              key={idx}
+              type="button"
+              className="veriq-fchip"
+              onClick={() => onFollowupQuery(q)}
+            >
+              {q}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Expandable full report details (preserves Evidence Map, Assistant, Trace, Translate, Copy & Share) */}
+      <button
+        type="button"
+        className="veriq-details-toggle"
+        aria-expanded={showDetails}
+        onClick={() => setShowDetails((prev) => !prev)}
+      >
+        <span>
+          {isBn
+            ? 'বিস্তারিত দেখুন (ম্যাপ, মূল্যায়ন, সহকারী ও শেয়ার)'
+            : 'View full details (map, assessment, assistant & share)'}
+        </span>
+        <span>{showDetails ? '−' : '+'}</span>
+      </button>
+
+      {showDetails && (
+        <div style={{ marginTop: 10 }}>
+          <div className="veriq-action-row">
+            <button
+              type="button"
+              className="veriq-action-btn"
+              disabled={isTranslating}
+              onClick={handleTranslateReport}
+            >
               {isTranslating
                 ? t.report.translating
                 : report.reportLanguage === 'bn'
-                  ? 'Read report in English'
-                  : 'বাংলায় প্রতিবেদন পড়ুন'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleCopyReport}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#101B33] bg-white hover:bg-[#F2F5F9] border border-slate-200 rounded-md transition-colors cursor-pointer min-h-[40px]"
-          >
-            {copiedState === 'copied' ? (
-              <Check className="w-4 h-4 text-[#0D8A7E]" />
-            ) : (
-              <Copy className="w-4 h-4" />
-            )}
-            <span>{copiedState === 'copied' ? t.report.copied : t.report.copyReport}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleShareReport}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#101B33] bg-white hover:bg-[#F2F5F9] border border-slate-200 rounded-md transition-colors cursor-pointer min-h-[40px]"
-          >
-            <Share2 className="w-4 h-4" />
-            <span>
+                  ? 'Read in English'
+                  : 'বাংলায় পড়ুন'}
+            </button>
+            <button
+              type="button"
+              className="veriq-action-btn"
+              onClick={handleCopyReport}
+            >
+              {copiedState === 'copied' ? t.report.copied : t.report.copyReport}
+            </button>
+            <button
+              type="button"
+              className="veriq-action-btn"
+              onClick={handleShareReport}
+            >
               {shareState === 'copied'
                 ? t.report.linkCopied
                 : shareState === 'too_large'
                   ? t.report.shareTooLarge
                   : t.report.shareReport}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {translateError && (
-        <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{translateError}</span>
-        </div>
-      )}
-
-      {/* Report Title & Metadata Header */}
-      <header>
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
-          <span className="font-semibold text-[#0D8A7E]">VERIQ EVIDENCE REPORT</span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {t.report.detectedLangLabel}:{' '}
-            {report.detectedLanguage === 'bn' ? t.report.banglaName : t.report.englishName}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {report.sections.sourceAnalysis.length} {t.report.sourcesCountLabel}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>{new Date(report.createdAt).toLocaleString()}</span>
-        </div>
-
-        <h1 className="mt-2 text-2xl sm:text-3xl font-bold text-[#101B33] leading-snug text-balance">
-          {report.query}
-        </h1>
-      </header>
-
-      {/* Qualitative Fact Verification Assessment Ledger */}
-      <section
-        aria-label="Qualitative Fact Verification Assessment"
-        className={`p-5 sm:p-6 rounded-lg border ${assessmentStyle.bg} ${assessmentStyle.border}`}
-      >
-        <div className="flex items-start gap-3.5">
-          <AssessmentIcon className={`w-6 h-6 shrink-0 mt-0.5 ${assessmentStyle.iconColor}`} />
-          <div className="flex-1 min-w-0">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 className="text-lg sm:text-xl font-bold text-[#101B33]">
-                {reportT.assessments[report.assessment]}
-              </h2>
-              <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-600">
-                <span>{report.assessment}</span>
-                {report.evidenceClassification && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-sans font-semibold text-[#0D8A7E]">
-                      {reportT.evidenceClassifications[report.evidenceClassification]}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-            <p className="mt-2 text-sm sm:text-base text-[#101B33] leading-relaxed">
-              {report.assessmentRationale}
-            </p>
-            <p className="mt-2.5 text-xs text-slate-600">{reportT.report.qualitativeNote}</p>
-
-            {report.evidenceIntelligence && (
-              <div
-                aria-label="Evidence Intelligence Summary"
-                className="mt-4 pt-3.5 border-t border-slate-300/60 space-y-2 text-xs text-slate-700"
-              >
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span className="font-semibold text-[#101B33]">
-                    {report.reportLanguage === 'bn'
-                      ? 'প্রমাণ বিশ্লেষণ ফলাফল'
-                      : 'Evidence Verification'}
-                    :{' '}
-                    <span className="font-mono text-[#0D8A7E]">
-                      {report.evidenceIntelligence.verificationStatus}
-                    </span>
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">
-                    {report.reportLanguage === 'bn'
-                      ? `${report.evidenceIntelligence.independentClusterCount}টি স্বাধীন ক্লাস্টার / ${report.evidenceIntelligence.totalEvidenceCount}টি উৎস`
-                      : `${report.evidenceIntelligence.independentClusterCount} independent cluster(s) / ${report.evidenceIntelligence.totalEvidenceCount} source(s)`}
-                  </span>
-                  {report.evidenceIntelligence.contradictionCount > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums text-red-700">
-                        {report.evidenceIntelligence.contradictionCount}{' '}
-                        {report.reportLanguage === 'bn' ? 'টি বিরোধ শনাক্ত' : 'contradiction(s)'}
-                      </span>
-                    </>
-                  )}
-                  {report.evidenceIntelligence.scopeDifferenceCount > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums text-[#9A6700]">
-                        {report.evidenceIntelligence.scopeDifferenceCount}{' '}
-                        {report.reportLanguage === 'bn'
-                          ? 'টি প্রসঙ্গগত পার্থক্য'
-                          : 'scope difference(s)'}
-                      </span>
-                    </>
-                  )}
-                  {report.evidenceIntelligence.rejectedCitationCount > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums text-slate-600">
-                        {report.evidenceIntelligence.rejectedCitationCount}{' '}
-                        {report.reportLanguage === 'bn'
-                          ? 'টি অযাচাইকৃত উদ্ধৃতি বাতিল'
-                          : 'ungrounded citation(s) rejected'}
-                      </span>
-                    </>
-                  )}
-                </div>
-
-                {report.evidenceIntelligence.fallbackUsed && (
-                  <p className="text-[#9A6700]">
-                    {report.reportLanguage === 'bn'
-                      ? 'AI প্রদানকারী অনুপলব্ধ থাকায় নির্ধারিত (deterministic) প্রমাণ বিশ্লেষণ ব্যবহার করা হয়েছে।'
-                      : 'External AI synthesis was unavailable; deterministic Evidence Intelligence analysis was used.'}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* Claim Breakdown & Executed Queries */}
-      <section className="p-5 bg-[#F2F5F9] rounded-lg border border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-5">
-        <div>
-          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            {reportT.report.mainClaimLabel}
-          </h3>
-          <p className="mt-1.5 text-sm text-[#101B33] leading-relaxed">
-            {report.questionAnalysis.mainClaim}
-          </p>
-        </div>
-        <div>
-          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            {reportT.report.contextLabel}
-          </h3>
-          <p className="mt-1.5 text-sm text-[#101B33] leading-relaxed">
-            {report.questionAnalysis.context}
-          </p>
-        </div>
-        <div>
-          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            {reportT.report.subtopicsLabel}
-          </h3>
-          <p className="mt-1.5 text-sm text-[#101B33] leading-relaxed">
-            {report.questionAnalysis.subtopics.join(' · ')}
-          </p>
-        </div>
-      </section>
-
-      {/* SECTION A: DIRECT ANSWER */}
-      <section className="p-6 bg-white rounded-lg border border-slate-200">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-[#0D8A7E]">
-          {reportT.report.sectionA}
-        </h2>
-        <p className="mt-3 text-base sm:text-lg text-[#101B33] leading-relaxed whitespace-pre-line">
-          {report.sections.directAnswer}
-        </p>
-      </section>
-
-      {/* SECTION B & SECTION C: Supporting & Contradicting Evidence */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* SECTION B: Supporting Evidence */}
-        <section className="p-6 bg-white rounded-lg border border-slate-200">
-          <div className="pb-3 border-b border-slate-200 flex items-center justify-between gap-2">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-[#0D8A7E]">
-              {reportT.report.sectionB}
-            </h2>
-            <span className="text-xs text-slate-500 tabular-nums">
-              {report.sections.supportingEvidence.length}
-            </span>
-          </div>
-
-          {report.sections.supportingEvidence.length === 0 ? (
-            <p className="mt-4 text-sm text-slate-600">{reportT.report.noSupportingFound}</p>
-          ) : (
-            <div className="mt-4 space-y-4">
-              {report.sections.supportingEvidence.map((item) => {
-                const isSelected = selectedEvidenceId === item.id;
-                return (
-                  <div
-                    key={item.id}
-                    onClick={() => handleToggleEvidence(item.id, item.sourceIds)}
-                    className={`p-4 rounded-lg border transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#F5B942]/15 border-[#F5B942]'
-                        : 'bg-[#F2F5F9] border-slate-200 hover:border-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="text-sm sm:text-base font-semibold text-[#101B33]">
-                        {item.claim}
-                      </h3>
-                      {item.directness && (
-                        <span className="text-[11px] font-medium text-slate-500 shrink-0">
-                          {item.directness === 'direct'
-                            ? reportT.report.directEvidenceLabel
-                            : reportT.report.indirectEvidenceLabel}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-2 space-y-1.5 text-sm leading-relaxed">
-                      <p className="text-[#101B33]">
-                        <span className="font-semibold text-xs uppercase tracking-wide text-[#0D8A7E] mr-1.5">
-                          {reportT.report.sourceFindingLabel}:
-                        </span>
-                        {item.sourceFinding}
-                      </p>
-                      <p className="text-slate-600">
-                        <span className="font-semibold text-xs uppercase tracking-wide text-slate-500 mr-1.5">
-                          {reportT.report.interpretationLabel}:
-                        </span>
-                        {item.interpretation}
-                      </p>
-                    </div>
-                    {item.sourceIds.length > 0 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
-                        <span className="text-slate-500">{reportT.report.citedSourcesLabel}:</span>
-                        {item.sourceIds.map((sid) => (
-                          <button
-                            key={sid}
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSelectSourceFromBadge(sid);
-                            }}
-                            className="font-mono font-semibold px-2 py-0.5 bg-white border border-slate-300 hover:border-[#101B33] rounded text-[#101B33] cursor-pointer"
-                          >
-                            {sid}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* SECTION C: Contradicting Evidence & Limitations */}
-        <section className="p-6 bg-white rounded-lg border border-slate-200">
-          <div className="pb-3 border-b border-slate-200 flex items-center justify-between gap-2">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-[#9A6700]">
-              {reportT.report.sectionC}
-            </h2>
-            <span className="text-xs text-slate-500 tabular-nums">
-              {report.sections.contradictingEvidence.length}
-            </span>
-          </div>
-
-          {report.sections.contradictingEvidence.length === 0 ? (
-            <p className="mt-4 text-sm text-slate-600">{reportT.report.noContradictingFound}</p>
-          ) : (
-            <div className="mt-4 space-y-4">
-              {report.sections.contradictingEvidence.map((item) => {
-                const isSelected = selectedEvidenceId === item.id;
-                return (
-                  <div
-                    key={item.id}
-                    onClick={() => handleToggleEvidence(item.id, item.sourceIds)}
-                    className={`p-4 rounded-lg border transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#F5B942]/15 border-[#F5B942]'
-                        : 'bg-[#F2F5F9] border-slate-200 hover:border-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="text-sm sm:text-base font-semibold text-[#101B33]">
-                        {item.claim}
-                      </h3>
-                      {item.directness && (
-                        <span className="text-[11px] font-medium text-slate-500 shrink-0">
-                          {item.directness === 'direct'
-                            ? reportT.report.directEvidenceLabel
-                            : reportT.report.indirectEvidenceLabel}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-2 space-y-1.5 text-sm leading-relaxed">
-                      <p className="text-[#101B33]">
-                        <span className="font-semibold text-xs uppercase tracking-wide text-[#9A6700] mr-1.5">
-                          {reportT.report.sourceFindingLabel}:
-                        </span>
-                        {item.sourceFinding}
-                      </p>
-                      <p className="text-slate-600">
-                        <span className="font-semibold text-xs uppercase tracking-wide text-slate-500 mr-1.5">
-                          {reportT.report.interpretationLabel}:
-                        </span>
-                        {item.interpretation}
-                      </p>
-                    </div>
-                    {item.sourceIds.length > 0 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
-                        <span className="text-slate-500">{reportT.report.citedSourcesLabel}:</span>
-                        {item.sourceIds.map((sid) => (
-                          <button
-                            key={sid}
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSelectSourceFromBadge(sid);
-                            }}
-                            className="font-mono font-semibold px-2 py-0.5 bg-white border border-slate-300 hover:border-[#101B33] rounded text-[#101B33] cursor-pointer"
-                          >
-                            {sid}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      </div>
-
-      {/* Visual Evidence Map */}
-      <EvidenceMapView
-        uiLanguage={uiLanguage}
-        nodes={report.evidenceMap.nodes}
-        edges={report.evidenceMap.edges}
-        sources={report.sections.sourceAnalysis}
-        onSelectSourceIds={(ids) => {
-          setSelectedEvidenceId(null);
-          setSelectedSourceIds(ids);
-        }}
-      />
-
-      {/* SECTION D: SOURCE ANALYSIS */}
-      <section className="p-6 bg-white rounded-lg border border-slate-200">
-        <div className="pb-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-xs font-bold uppercase tracking-wider text-[#101B33]">
-            {reportT.report.sectionD}
-          </h2>
-          {selectedSourceIds.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedSourceIds([]);
-                setSelectedEvidenceId(null);
-              }}
-              className="text-xs font-medium text-[#0D8A7E] hover:underline cursor-pointer"
-            >
-              {reportT.report.selectedEvidenceLabel}: {selectedSourceIds.join(', ')} (×)
             </button>
-          )}
-        </div>
-
-        {report.sections.sourceAnalysis.length === 0 ? (
-          <p className="mt-4 text-sm text-slate-600">
-            {uiLanguage === 'bn'
-              ? 'ওয়েব সার্চ থেকে কোনো বাহ্যিক উৎস পাওয়া যায়নি।'
-              : 'No external web sources were returned for this query.'}
-          </p>
-        ) : (
-          <div className="mt-4 space-y-4">
-            {report.sections.sourceAnalysis.map((src) => {
-              const isHighlighted = selectedSourceIds.includes(src.id);
-              return (
-                <div
-                  key={src.id}
-                  id={`veriq-source-${src.id}`}
-                  className={`p-5 rounded-lg border transition-colors ${
-                    isHighlighted
-                      ? 'bg-[#F5B942]/15 border-[#F5B942]'
-                      : 'bg-white border-slate-200'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                    <span className="font-mono font-bold text-[#101B33]">{src.id}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-semibold text-[#0D8A7E]">
-                      {reportT.categories[src.category]}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{src.publisher || src.domain}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{src.publicationDate ?? reportT.report.dateNotSpecified}</span>
-                    {src.doi && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono text-slate-600">DOI: {src.doi}</span>
-                      </>
-                    )}
-                    {src.verificationStatus && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className={`font-medium ${
-                            src.verificationStatus === 'verified_metadata'
-                              ? 'text-[#0D8A7E]'
-                              : src.verificationStatus === 'metadata_mismatch' ||
-                                  src.verificationStatus === 'verification_failed'
-                                ? 'text-red-700'
-                                : 'text-slate-600'
-                          }`}
-                        >
-                          {reportT.verificationStatuses[src.verificationStatus]}
-                        </span>
-                      </>
-                    )}
-                    {src.contentAccessLevel && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-slate-600">
-                          {reportT.accessLevels[src.contentAccessLevel]}
-                        </span>
-                      </>
-                    )}
-                  </div>
-
-                  <h3 className="mt-1.5 text-base font-bold text-[#101B33]">
-                    {src.originalTitle}
-                  </h3>
-
-                  {(src.reliabilityTier || src.studyType || src.authors?.length) && (
-                    <p className="mt-1 text-xs text-slate-500">
-                      {[
-                        src.reliabilityTier ? reportT.priorityTiers[src.reliabilityTier] : null,
-                        src.studyType ? reportT.studyTypes[src.studyType] : null,
-                        src.authors?.length ? src.authors.slice(0, 3).join(', ') : null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </p>
-                  )}
-
-                  <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
-                    <div>
-                      <span className="block text-xs font-semibold text-slate-500">
-                        {reportT.report.findingLabel}
-                      </span>
-                      <p className="mt-0.5 text-[#101B33] leading-relaxed">
-                        {src.relevantFinding}
-                      </p>
-                    </div>
-                    <div>
-                      <span className="block text-xs font-semibold text-slate-500">
-                        {reportT.report.authorityLabel}
-                      </span>
-                      <p className="mt-0.5 text-slate-700 leading-relaxed">
-                        {src.authorityAssessment}
-                      </p>
-                    </div>
-                    <div>
-                      <span className="block text-xs font-semibold text-slate-500">
-                        {reportT.report.methodologyLabel}
-                      </span>
-                      <p className="mt-0.5 text-slate-700 leading-relaxed">
-                        {src.methodologyNote}
-                      </p>
-                    </div>
-                  </div>
-
-                  {(src.verificationNote || (src.limitations && src.limitations.length > 0)) && (
-                    <p className="mt-2.5 text-xs text-amber-800 bg-amber-50/70 border border-amber-200/80 rounded px-2.5 py-1.5">
-                      {[src.verificationNote, ...(src.limitations ?? [])].filter(Boolean).join(' ')}
-                    </p>
-                  )}
-
-                  {(() => {
-                    const safeUrl = toSafeExternalUrl(src.url);
-                    if (!safeUrl) return null;
-                    return (
-                      <div className="mt-3 pt-2.5 border-t border-slate-100">
-                        <a
-                          href={safeUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0D8A7E] hover:text-[#101B33] underline underline-offset-2 break-all"
-                        >
-                          <span>{safeUrl}</span>
-                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                        </a>
-                      </div>
-                    );
-                  })()}
-                </div>
-              );
-            })}
           </div>
-        )}
-      </section>
 
-      {/* SECTION E: EVIDENCE ASSESSMENT */}
-      <section className="p-6 bg-[#F2F5F9] rounded-lg border border-slate-200">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-[#101B33]">
-          {reportT.report.sectionE}
-        </h2>
-
-        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-5 text-sm">
-          <div className="p-4 bg-white rounded-md border border-slate-200">
-            <h3 className="font-semibold text-[#101B33]">{reportT.report.strengthLabel}</h3>
-            <p className="mt-1.5 text-slate-700 leading-relaxed">
-              {report.sections.evidenceAssessment.strength}
-            </p>
-          </div>
-          <div className="p-4 bg-white rounded-md border border-slate-200">
-            <h3 className="font-semibold text-[#101B33]">{reportT.report.limitationsLabel}</h3>
-            <p className="mt-1.5 text-slate-700 leading-relaxed">
-              {report.sections.evidenceAssessment.limitations}
-            </p>
-          </div>
-          <div className="p-4 bg-white rounded-md border border-slate-200">
-            <h3 className="font-semibold text-[#101B33]">{reportT.report.independenceLabel}</h3>
-            <p className="mt-1.5 text-slate-700 leading-relaxed">
-              {report.sections.evidenceAssessment.sourceIndependence}
-            </p>
-          </div>
-          <div className="p-4 bg-white rounded-md border border-slate-200">
-            <h3 className="font-semibold text-[#101B33]">{reportT.report.agreementLabel}</h3>
-            <p className="mt-1.5 text-slate-700 leading-relaxed">
-              {report.sections.evidenceAssessment.agreementAndDisagreement}
-            </p>
-          </div>
-        </div>
-
-        {report.sections.evidenceAssessment.unresolvedQuestions.length > 0 && (
-          <div className="mt-5 p-4 bg-white rounded-md border border-slate-200">
-            <h3 className="text-sm font-semibold text-[#101B33]">
-              {reportT.report.unresolvedLabel}
-            </h3>
-            <ul className="mt-2 space-y-1.5 text-sm text-slate-700">
-              {report.sections.evidenceAssessment.unresolvedQuestions.map((q, idx) => (
-                <li key={idx} className="flex items-start gap-2">
-                  <span className="font-mono text-xs text-slate-400 mt-1 tabular-nums">
-                    {idx + 1}.
-                  </span>
-                  <span>{q}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-      </section>
-
-      {/* SECTION F: FINAL ASSESSMENT */}
-      <section className="p-6 bg-[#101B33] text-white rounded-lg">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-[#16C7B7]">
-          {reportT.report.sectionF}
-        </h2>
-        <p className="mt-3 text-base sm:text-lg text-slate-100 leading-relaxed whitespace-pre-line">
-          {report.sections.finalAssessment}
-        </p>
-      </section>
-
-      {/* SECTION G: REFERENCES */}
-      <section className="p-6 bg-white rounded-lg border border-slate-200">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-[#101B33]">
-          {reportT.report.sectionG}
-        </h2>
-        {report.sections.sourceAnalysis.length === 0 ? (
-          <p className="mt-3 text-sm text-slate-500">—</p>
-        ) : (
-          <ol className="mt-4 space-y-2.5 text-sm">
-            {report.sections.sourceAnalysis.map((src) => (
-              <li key={src.id} className="flex items-start gap-2.5">
-                <span className="font-mono text-xs font-semibold text-[#101B33] mt-0.5 tabular-nums">
-                  [{src.id}]
-                </span>
-                <div className="min-w-0 flex-1">
-                  <span className="font-medium text-[#101B33]">{src.originalTitle}</span>
-                  <span className="text-slate-500"> · {src.domain}</span>
-                  {src.publicationDate && (
-                    <span className="text-slate-500"> · {src.publicationDate}</span>
-                  )}
-                  {(() => {
-                    const safeUrl = toSafeExternalUrl(src.url);
-                    if (!safeUrl) return null;
-                    return (
-                      <div>
-                        <a
-                          href={safeUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-xs text-[#0D8A7E] hover:underline break-all"
-                        >
-                          {safeUrl}
-                        </a>
-                      </div>
-                    );
-                  })()}
-                </div>
-              </li>
-            ))}
-          </ol>
-        )}
-
-        {/* Executed Queries & Collapsible Process Trace */}
-        <div className="mt-6 pt-5 border-t border-slate-200">
-          {report.searchQueriesExecuted.length > 0 && (
-            <div className="mb-4">
-              <p className="text-xs font-semibold text-slate-500">
-                {reportT.report.queriesExecuted}
-              </p>
-              <p className="mt-1 text-xs font-mono text-slate-600">
-                {report.searchQueriesExecuted.join(' | ')}
-              </p>
+          {translateError && (
+            <div className="veriq-err" style={{ marginTop: 10 }}>
+              {translateError}
             </div>
           )}
 
-          {report.processTrace.length > 0 && (
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowTrace((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#101B33] hover:text-[#0D8A7E] cursor-pointer"
-              >
-                {showTrace ? (
-                  <ChevronUp className="w-4 h-4" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" />
-                )}
-                <span>{reportT.report.processTraceHeading}</span>
-              </button>
-              {showTrace && (
-                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {report.processTrace.map((st) => (
-                    <div
-                      key={st.step}
-                      className="p-3 bg-[#F2F5F9] rounded border border-slate-200 text-xs"
-                    >
-                      <span className="font-mono font-semibold text-[#0D8A7E] tabular-nums">
-                        {st.step}. {st.title}
-                      </span>
-                      <p className="mt-1 text-slate-600">{st.summary}</p>
-                    </div>
-                  ))}
+          {/* Evidence Assessment (only non-duplicated fields) */}
+          <div className="veriq-more">
+            <h4>{t.report.sectionE}</h4>
+            <div style={{ marginTop: 8, display: 'grid', gap: 6, fontSize: 13.5, color: 'rgba(255,255,255,0.85)', lineHeight: 1.6 }}>
+              <div><strong>{t.report.strengthLabel}:</strong> {report.sections.evidenceAssessment.strength}</div>
+              <div><strong>{t.report.independenceLabel}:</strong> {report.sections.evidenceAssessment.sourceIndependence}</div>
+              <div><strong>{t.report.agreementLabel}:</strong> {report.sections.evidenceAssessment.agreementAndDisagreement}</div>
+              {showDistinctFinalAssessment && (
+                <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.22)', color: '#fff' }}>
+                  <strong>{t.report.sectionF}:</strong> {finalAssessment}
                 </div>
               )}
             </div>
-          )}
-        </div>
-      </section>
+          </div>
 
-      {/* AI Investigation Assistant */}
-      <InvestigationAssistant
-        uiLanguage={uiLanguage}
-        report={report}
-        onHighlightSources={(ids) => {
-          setSelectedSourceIds(ids);
-          if (ids[0]) {
-            const el = document.getElementById(`veriq-source-${ids[0]}`);
-            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }}
-      />
-    </article>
+          {/* Evidence Map */}
+          <EvidenceMapView
+            uiLanguage={uiLanguage}
+            evidenceMap={report.evidenceMap}
+            onSelectSourceIds={handleHighlightSources}
+          />
+
+          {/* Follow-up Assistant (/api/assistant) */}
+          <InvestigationAssistant
+            uiLanguage={uiLanguage}
+            report={report}
+            onHighlightSources={handleHighlightSources}
+          />
+
+          {/* Process trace & metadata */}
+          <div className="veriq-more">
+            <h4>{isBn ? 'তদন্তের ধাপ ও মেটাডেটা' : 'Investigation trace & metadata'}</h4>
+            <div style={{ marginTop: 8, fontSize: 12.5, color: '#9a9a9a', display: 'grid', gap: 6 }}>
+              {report.evidenceClassification && (
+                <div>
+                  <strong>{isBn ? 'প্রমাণের ধরন:' : 'Classification:'}</strong>{' '}
+                  {report.evidenceClassification}
+                </div>
+              )}
+              <div>
+                <strong>{t.report.detectedLangLabel}:</strong>{' '}
+                {report.detectedLanguage === 'bn' ? t.report.banglaName : t.report.englishName} ·{' '}
+                {new Date(report.createdAt).toLocaleString()}
+              </div>
+              {report.processTrace.map((step) => (
+                <div key={step.step}>
+                  <strong>{step.step}. {step.title}:</strong> {step.summary}
+                </div>
+              ))}
+              {report.searchQueriesExecuted.length > 0 && (
+                <div style={{ marginTop: 4 }}>
+                  <strong>{t.report.queriesExecuted}:</strong>{' '}
+                  {report.searchQueriesExecuted.map((q) => `“${q}”`).join(', ')}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
   );
 };
