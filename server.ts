@@ -147,6 +147,12 @@ export interface CreateVeriqAppOptions {
   unifiedWorkflow?: UnifiedVerificationWorkflow;
   idempotencyStore?: ApiIdempotencyStore;
   apiCredentialStore?: ApiCredentialStore;
+  /** Dedicated least-privilege PostgreSQL adapter for veriq_api_gateway runtime reads & last_used_at updates. */
+  apiGatewayPostgresAdapter?: PostgresNodeAdapter;
+  /** Dedicated PostgreSQL adapter for API organization/consumer/credential control-plane lifecycle operations. */
+  apiControlPlanePostgresAdapter?: PostgresNodeAdapter;
+  /** Override whether gateway role identity verification runs before gateway queries (defaults to true for env-configured DSNs). */
+  enforceApiGatewayRoleVerification?: boolean;
   apiAuthService?: ApiKeyAuthService;
   tenantEvidenceStore?: TenantEvidenceStore;
   tenantRateLimiter?: TenantRateLimiter;
@@ -306,7 +312,10 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
           ? historyStore.getDatabase()
           : undefined,
       sqlitePath: options?.sqlitePath,
-      gatewayAdapter: options?.postgresAdapter,
+      // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL).
+      gatewayAdapter: options?.apiGatewayPostgresAdapter,
+      adminAdapter: options?.apiControlPlanePostgresAdapter,
+      enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
       getEnv,
     });
 
@@ -318,7 +327,9 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
           ? historyStore.getDatabase()
           : undefined,
       sqlitePath: options?.sqlitePath,
-      postgresAdapter: options?.postgresAdapter,
+      // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL).
+      postgresAdapter: options?.apiGatewayPostgresAdapter,
+      enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
       getEnv,
     });
 

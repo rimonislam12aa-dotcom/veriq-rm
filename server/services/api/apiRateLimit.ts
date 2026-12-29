@@ -23,11 +23,44 @@ export interface TenantEnvironmentPolicyOverrides {
   maxDailyQuota?: number;
 }
 
+export interface EffectiveTenantLimits {
+  rpm: number;
+  burst: number;
+  concurrency: number;
+  dailyQuota: number;
+}
+
+export interface TenantRateLimitBackendInfo {
+  kind: 'memory' | 'external';
+  distributed: boolean;
+  distributedEnforcementStatus: 'ACTIVE_SHARED_BACKEND' | 'PENDING_SHARED_BACKEND';
+}
+
+/**
+ * Contract for atomic tenant/environment rate-limit enforcement backends.
+ *
+ * A future shared backend (e.g., PostgreSQL advisory/counter table or approved Redis/Lua
+ * script) MUST implement `checkAndAcquire` atomically across all app instances keyed by
+ * `${organizationId}:${environment}`. Until a shared backend is approved, configured, and
+ * integration-tested across multiple instances, the default in-memory backend reports
+ * `distributed: false` and `distributedEnforcementStatus: 'PENDING_SHARED_BACKEND'`.
+ */
+export interface TenantRateLimitBackend {
+  getBackendInfo(): TenantRateLimitBackendInfo;
+  checkAndAcquire(
+    bucketKey: string,
+    limits: EffectiveTenantLimits,
+    nowMs: number
+  ): TenantRateLimitDecision | Promise<TenantRateLimitDecision>;
+}
+
 export interface TenantRateLimiterOptions {
   clock?: () => number;
   maxTrackedBuckets?: number;
   liveOverrides?: TenantEnvironmentPolicyOverrides;
   testOverrides?: TenantEnvironmentPolicyOverrides;
+  /** Optional custom shared backend implementing atomic quota enforcement. */
+  backend?: TenantRateLimitBackend;
 }
 
 interface TenantBucket {
@@ -88,16 +121,29 @@ function nextUtcMidnightMs(nowMs: number): number {
  */
 export class TenantRateLimiter {
   private readonly buckets = new Map<string, TenantBucket>();
+  private readonly backend: TenantRateLimitBackend | null;
   private readonly clock: () => number;
   private readonly maxTrackedBuckets: number;
   private readonly liveOverrides?: TenantEnvironmentPolicyOverrides;
   private readonly testOverrides?: TenantEnvironmentPolicyOverrides;
 
   constructor(options?: TenantRateLimiterOptions) {
+    this.backend = options?.backend ?? null;
     this.clock = options?.clock ?? (() => Date.now());
     this.maxTrackedBuckets = Math.max(100, options?.maxTrackedBuckets ?? 10_000);
     this.liveOverrides = options?.liveOverrides;
     this.testOverrides = options?.testOverrides;
+  }
+
+  public getBackendInfo(): TenantRateLimitBackendInfo {
+    if (this.backend) {
+      return this.backend.getBackendInfo();
+    }
+    return {
+      kind: 'memory',
+      distributed: false,
+      distributedEnforcementStatus: 'PENDING_SHARED_BACKEND',
+    };
   }
 
   private evictIfNeeded(): void {
@@ -113,6 +159,20 @@ export class TenantRateLimiter {
     if (oldestKey) {
       this.buckets.delete(oldestKey);
     }
+  }
+
+  public async checkAndAcquireAsync(
+    principal: ApiCredentialPrincipal
+  ): Promise<TenantRateLimitDecision> {
+    if (this.backend) {
+      const nowMs = this.clock();
+      const bucketKey = `${principal.organizationId}:${principal.environment}`;
+      const overrides =
+        principal.environment === 'test' ? this.testOverrides : this.liveOverrides;
+      const limits = resolveEffectiveLimits(principal, overrides);
+      return await this.backend.checkAndAcquire(bucketKey, limits, nowMs);
+    }
+    return this.checkAndAcquire(principal);
   }
 
   public checkAndAcquire(principal: ApiCredentialPrincipal): TenantRateLimitDecision {
@@ -243,40 +303,50 @@ export class TenantRateLimiter {
         return;
       }
 
-      const decision = this.checkAndAcquire(principal);
-      res.setHeader('X-VERIQ-RateLimit-Limit', String(decision.limit));
-      res.setHeader('X-VERIQ-RateLimit-Remaining', String(decision.remaining));
-      res.setHeader('X-VERIQ-RateLimit-Reset', decision.resetAtIso);
+      const handleDecision = (decision: TenantRateLimitDecision): void => {
+        res.setHeader('X-VERIQ-RateLimit-Limit', String(decision.limit));
+        res.setHeader('X-VERIQ-RateLimit-Remaining', String(decision.remaining));
+        res.setHeader('X-VERIQ-RateLimit-Reset', decision.resetAtIso);
 
-      if (!decision.allowed) {
-        const message =
-          decision.reason === 'daily_quota_exceeded'
-            ? 'Organization daily API quota exceeded.'
-            : decision.reason === 'concurrency_exceeded'
-              ? 'Organization concurrent request limit exceeded.'
-              : decision.reason === 'burst_exceeded'
-                ? 'Organization burst rate limit exceeded.'
-                : 'Organization requests-per-minute rate limit exceeded.';
-        sendError(
-          res,
-          new RateLimitError(message, {
-            code:
-              decision.reason === 'daily_quota_exceeded'
-                ? 'API_DAILY_QUOTA_EXCEEDED'
-                : decision.reason === 'concurrency_exceeded'
-                  ? 'API_CONCURRENCY_LIMIT_EXCEEDED'
-                  : 'API_RATE_LIMIT_EXCEEDED',
-            retryAfterSec: decision.retryAfterSec,
-          }),
-          { ctx }
-        );
+        if (!decision.allowed) {
+          const message =
+            decision.reason === 'daily_quota_exceeded'
+              ? 'Organization daily API quota exceeded.'
+              : decision.reason === 'concurrency_exceeded'
+                ? 'Organization concurrent request limit exceeded.'
+                : decision.reason === 'burst_exceeded'
+                  ? 'Organization burst rate limit exceeded.'
+                  : 'Organization requests-per-minute rate limit exceeded.';
+          sendError(
+            res,
+            new RateLimitError(message, {
+              code:
+                decision.reason === 'daily_quota_exceeded'
+                  ? 'API_DAILY_QUOTA_EXCEEDED'
+                  : decision.reason === 'concurrency_exceeded'
+                    ? 'API_CONCURRENCY_LIMIT_EXCEEDED'
+                    : 'API_RATE_LIMIT_EXCEEDED',
+              retryAfterSec: decision.retryAfterSec,
+            }),
+            { ctx }
+          );
+          return;
+        }
+
+        const cleanup = () => decision.release();
+        res.once('finish', cleanup);
+        res.once('close', cleanup);
+        next();
+      };
+
+      if (this.backend) {
+        void this.checkAndAcquireAsync(principal).then(handleDecision, (err) => {
+          sendError(res, err, { ctx });
+        });
         return;
       }
 
-      const cleanup = () => decision.release();
-      res.once('finish', cleanup);
-      res.once('close', cleanup);
-      next();
+      handleDecision(this.checkAndAcquire(principal));
     };
   }
 }
@@ -305,9 +375,23 @@ export interface ApiUsageSummary {
   billingStatus: 'PENDING';
 }
 
+/**
+ * Contract for future shared/persistent usage aggregation backends.
+ * Implementers MUST store only sanitized operational counters (never secrets or raw claims).
+ */
+export interface ApiUsageMeterBackend {
+  getBackendInfo(): TenantRateLimitBackendInfo;
+  record(event: ApiUsageEvent): void | Promise<void>;
+  getSummary(
+    organizationId: string,
+    environment?: ApiEnvironment
+  ): ApiUsageSummary | Promise<ApiUsageSummary>;
+}
+
 export interface ApiUsageMeterOptions {
   maxEventsPerTenant?: number;
   onUsageEvent?: (event: ApiUsageEvent) => void | Promise<void>;
+  backend?: ApiUsageMeterBackend;
 }
 
 /**
@@ -333,9 +417,22 @@ export class ApiUsageMeter {
     }
   >();
   private readonly onUsageEvent?: (event: ApiUsageEvent) => void | Promise<void>;
+  private readonly backend: ApiUsageMeterBackend | null;
 
   constructor(options?: ApiUsageMeterOptions) {
     this.onUsageEvent = options?.onUsageEvent;
+    this.backend = options?.backend ?? null;
+  }
+
+  public getBackendInfo(): TenantRateLimitBackendInfo {
+    if (this.backend) {
+      return this.backend.getBackendInfo();
+    }
+    return {
+      kind: 'memory',
+      distributed: false,
+      distributedEnforcementStatus: 'PENDING_SHARED_BACKEND',
+    };
   }
 
   public record(input: {
@@ -388,7 +485,7 @@ export class ApiUsageMeter {
     }
     bucket.byEndpoint.set(cleanEndpoint, epEntry);
 
-    if (this.onUsageEvent) {
+    if (this.backend || this.onUsageEvent) {
       const event: ApiUsageEvent = {
         organizationId: input.principal.organizationId,
         consumerId: input.principal.consumerId,
@@ -401,12 +498,23 @@ export class ApiUsageMeter {
         durationMs: Math.max(0, Math.floor(input.durationMs)),
         timestamp,
       };
-      try {
-        void Promise.resolve(this.onUsageEvent(event)).catch(() => {
-          // Never break API responses on usage hook errors
-        });
-      } catch {
-        // Never break API responses on synchronous usage hook errors
+      if (this.backend) {
+        try {
+          void Promise.resolve(this.backend.record(event)).catch(() => {
+            // Never break API responses on usage backend errors
+          });
+        } catch {
+          // Never break API responses on synchronous usage backend errors
+        }
+      }
+      if (this.onUsageEvent) {
+        try {
+          void Promise.resolve(this.onUsageEvent(event)).catch(() => {
+            // Never break API responses on usage hook errors
+          });
+        } catch {
+          // Never break API responses on synchronous usage hook errors
+        }
       }
     }
   }

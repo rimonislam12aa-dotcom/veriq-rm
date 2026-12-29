@@ -7,7 +7,6 @@ import {
 } from '../../phase2Db.js';
 import {
   PostgresNodeAdapter,
-  resolvePostgresConnectionString,
 } from '../../postgresAdapter.js';
 import { redactSensitiveText } from '../../redaction.js';
 import { assertValidUuid, generateUuidV7, isValidUuid } from '../idGenerator.js';
@@ -235,6 +234,220 @@ export const DEFAULT_ROTATION_GRACE_SEC = 3600;
 export const MAX_ROTATION_GRACE_SEC = 7 * 24 * 3600;
 const ORG_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
 const SAFE_ENTRY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export const API_GATEWAY_DEFAULT_REQUIRED_DB_ROLE = 'veriq_api_gateway';
+
+export const FORBIDDEN_API_GATEWAY_DB_ROLES = new Set<string>([
+  'postgres',
+  'neondb_owner',
+  'veriq_admin',
+  'veriq_api_admin',
+  'veriq_crawler_rw',
+  'veriq_api_history',
+  'veriq_api_ro',
+  'veriq_backup_ro',
+]);
+
+const SAFE_PG_ROLE_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+
+export class ApiGatewayRoleError extends Error {
+  public readonly code = 'API_GATEWAY_ROLE_MISMATCH';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApiGatewayRoleError';
+  }
+}
+
+export interface GatewayRoleVerificationResult {
+  verified: true;
+  currentUser: string;
+  sessionUser: string;
+  expectedRole: string;
+}
+
+function validatePostgresDsnFormat(dsn: string, envVarName: string): string {
+  const trimmed = dsn.trim();
+  if (!trimmed || trimmed.includes('CHANGE_ME')) {
+    throw new DatabaseNotConfiguredError(
+      `${envVarName} is missing or uses a placeholder value.`
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new DatabaseNotConfiguredError(
+      `${envVarName} is not a valid PostgreSQL connection URL.`
+    );
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new DatabaseNotConfiguredError(
+      `${envVarName} must use the postgresql:// or postgres:// scheme.`
+    );
+  }
+  return trimmed;
+}
+
+function extractDsnUsernameSafe(dsn: string): string | null {
+  try {
+    const parsed = new URL(dsn);
+    const user = decodeURIComponent(parsed.username || '').trim();
+    return user || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the explicit least-privilege API gateway DSN.
+ * NEVER falls back to DATABASE_URL, PGHOST, or VERIQ_API_CONTROL_PLANE_DATABASE_URL.
+ */
+export function resolveApiGatewayDsn(
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const explicit = (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim();
+  if (!explicit) return null;
+  const validated = validatePostgresDsnFormat(explicit, 'VERIQ_API_GATEWAY_DATABASE_URL');
+  const controlPlane = (env.VERIQ_API_CONTROL_PLANE_DATABASE_URL ?? '').trim();
+  if (controlPlane && controlPlane === validated) {
+    throw new DatabaseNotConfiguredError(
+      'VERIQ_API_GATEWAY_DATABASE_URL must be distinct from VERIQ_API_CONTROL_PLANE_DATABASE_URL.'
+    );
+  }
+  return validated;
+}
+
+/**
+ * Resolves the explicit API control-plane (admin/lifecycle) DSN.
+ * NEVER falls back to DATABASE_URL, PGHOST, or VERIQ_API_GATEWAY_DATABASE_URL.
+ */
+export function resolveApiControlPlaneDsn(
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const explicit = (env.VERIQ_API_CONTROL_PLANE_DATABASE_URL ?? '').trim();
+  if (!explicit) return null;
+  const validated = validatePostgresDsnFormat(
+    explicit,
+    'VERIQ_API_CONTROL_PLANE_DATABASE_URL'
+  );
+  const gateway = (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim();
+  if (gateway && gateway === validated) {
+    throw new DatabaseNotConfiguredError(
+      'VERIQ_API_CONTROL_PLANE_DATABASE_URL must be distinct from VERIQ_API_GATEWAY_DATABASE_URL.'
+    );
+  }
+  if (gateway) {
+    const gwUser = extractDsnUsernameSafe(gateway);
+    const cpUser = extractDsnUsernameSafe(validated);
+    if (gwUser && cpUser && gwUser === cpUser) {
+      throw new DatabaseNotConfiguredError(
+        'VERIQ_API_CONTROL_PLANE_DATABASE_URL must use a separate database role from VERIQ_API_GATEWAY_DATABASE_URL.'
+      );
+    }
+  }
+  return validated;
+}
+
+/**
+ * Resolves and validates the required database role for the external API gateway adapter.
+ * Defaults to `veriq_api_gateway` and forbids privileged or unrelated roles.
+ */
+export function resolveApiGatewayRequiredDbRole(
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const raw = (env.VERIQ_API_GATEWAY_REQUIRED_DB_ROLE ?? '').trim();
+  const role = raw || API_GATEWAY_DEFAULT_REQUIRED_DB_ROLE;
+  if (!SAFE_PG_ROLE_RE.test(role)) {
+    throw new DatabaseNotConfiguredError(
+      'VERIQ_API_GATEWAY_REQUIRED_DB_ROLE contains an invalid PostgreSQL role identifier.'
+    );
+  }
+  if (FORBIDDEN_API_GATEWAY_DB_ROLES.has(role)) {
+    throw new DatabaseNotConfiguredError(
+      'VERIQ_API_GATEWAY_REQUIRED_DB_ROLE must not be set to a privileged or unrelated database role.'
+    );
+  }
+  return role;
+}
+
+/**
+ * Verifies the active PostgreSQL role identity of a gateway adapter using a read-only
+ * metadata query. Fails closed on role mismatch or forbidden roles without leaking DSNs.
+ */
+export async function verifyPostgresGatewayRoleIdentity(
+  adapter: Pick<PostgresNodeAdapter, 'query'>,
+  expectedRole: string = API_GATEWAY_DEFAULT_REQUIRED_DB_ROLE
+): Promise<GatewayRoleVerificationResult> {
+  if (!SAFE_PG_ROLE_RE.test(expectedRole) || FORBIDDEN_API_GATEWAY_DB_ROLES.has(expectedRole)) {
+    throw new ApiGatewayRoleError(
+      'Configured API gateway role is invalid or forbidden.'
+    );
+  }
+  const res = await adapter.query(
+    'SELECT current_user AS current_user, session_user AS session_user;'
+  );
+  const row = res.rows[0] as { current_user?: unknown; session_user?: unknown } | undefined;
+  const currentUser = String(row?.current_user ?? '').trim();
+  const sessionUser = String(row?.session_user ?? '').trim();
+  if (!currentUser) {
+    throw new ApiGatewayRoleError(
+      'Unable to verify PostgreSQL role identity for API gateway adapter.'
+    );
+  }
+  if (FORBIDDEN_API_GATEWAY_DB_ROLES.has(currentUser)) {
+    throw new ApiGatewayRoleError(
+      `API gateway connection rejected: role "${currentUser}" is forbidden for gateway operations (expected "${expectedRole}").`
+    );
+  }
+  if (sessionUser && FORBIDDEN_API_GATEWAY_DB_ROLES.has(sessionUser)) {
+    throw new ApiGatewayRoleError(
+      `API gateway connection rejected: session role "${sessionUser}" is forbidden for gateway operations (expected "${expectedRole}").`
+    );
+  }
+  if (currentUser !== expectedRole) {
+    throw new ApiGatewayRoleError(
+      `API gateway role mismatch: expected "${expectedRole}" but connected as "${currentUser}".`
+    );
+  }
+  return {
+    verified: true,
+    currentUser,
+    sessionUser: sessionUser || currentUser,
+    expectedRole,
+  };
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === '23505';
+}
+
+function sanitizeControlPlaneError(err: unknown, fallbackMessage: string): Error {
+  if (
+    err instanceof DatabaseNotConfiguredError ||
+    err instanceof ApiGatewayRoleError ||
+    err instanceof ValidationError ||
+    err instanceof ConflictError ||
+    err instanceof ForbiddenError ||
+    err instanceof NotFoundError
+  ) {
+    return err;
+  }
+  const rawCode =
+    err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+  const safeCode =
+    typeof rawCode === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(rawCode)
+      ? rawCode
+      : undefined;
+  const sanitized = new Error(
+    safeCode ? `${fallbackMessage} (code: ${safeCode})` : fallbackMessage
+  );
+  if (safeCode) {
+    (sanitized as { code?: string }).code = safeCode;
+  }
+  return sanitized;
+}
 
 export function toPublicCredentialSummary(
   credential: ApiCredentialRecord
@@ -1131,8 +1344,16 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
 export interface PostgresApiCredentialStoreOptions {
   /** Gateway-role adapter (SELECT on org/consumer/credential + UPDATE(last_used_at) only). */
   gatewayAdapter?: PostgresNodeAdapter;
-  /** Admin/control-plane adapter used for organization/consumer/credential lifecycle writes. */
+  /** Admin/control-plane adapter used for organization/consumer/credential lifecycle operations. */
   adminAdapter?: PostgresNodeAdapter;
+  /**
+   * Explicitly enforce `SELECT current_user, session_user` role check before gateway queries.
+   * Defaults to `true` when constructed from VERIQ_API_GATEWAY_DATABASE_URL env config,
+   * and `false` when a pre-built mock gatewayAdapter is injected directly.
+   */
+  enforceGatewayRoleVerification?: boolean;
+  /** Override expected gateway PostgreSQL role (defaults to VERIQ_API_GATEWAY_REQUIRED_DB_ROLE or 'veriq_api_gateway'). */
+  expectedGatewayRole?: string;
   getEnv?: () => NodeJS.ProcessEnv;
 }
 
@@ -1140,39 +1361,75 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   public readonly backend: 'postgres' = 'postgres';
   private readonly injectedGatewayAdapter: PostgresNodeAdapter | null;
   private readonly injectedAdminAdapter: PostgresNodeAdapter | null;
+  private readonly enforceGatewayRoleVerification: boolean;
+  private readonly explicitExpectedGatewayRole: string | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
   private ownedGatewayAdapter: PostgresNodeAdapter | null = null;
   private ownedGatewayDsn: string | null = null;
+  private ownedAdminAdapter: PostgresNodeAdapter | null = null;
+  private ownedAdminDsn: string | null = null;
+  private verifiedGatewayAdapterRef: PostgresNodeAdapter | null = null;
 
   constructor(options?: PostgresApiCredentialStoreOptions) {
     this.injectedGatewayAdapter = options?.gatewayAdapter ?? null;
     this.injectedAdminAdapter = options?.adminAdapter ?? null;
+    this.enforceGatewayRoleVerification =
+      options?.enforceGatewayRoleVerification ?? !options?.gatewayAdapter;
+    this.explicitExpectedGatewayRole = options?.expectedGatewayRole?.trim() || null;
     this.getEnv = options?.getEnv ?? (() => process.env);
   }
 
   private resolveGatewayDsn(): string | null {
-    const env = this.getEnv();
-    const explicit = (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim();
-    if (explicit) return explicit;
-    return resolvePostgresConnectionString(env);
+    return resolveApiGatewayDsn(this.getEnv());
   }
 
-  public isConfigured(): boolean {
+  private resolveControlPlaneDsn(): string | null {
+    return resolveApiControlPlaneDsn(this.getEnv());
+  }
+
+  private resolveExpectedGatewayRole(): string {
+    if (this.explicitExpectedGatewayRole) {
+      if (
+        !SAFE_PG_ROLE_RE.test(this.explicitExpectedGatewayRole) ||
+        FORBIDDEN_API_GATEWAY_DB_ROLES.has(this.explicitExpectedGatewayRole)
+      ) {
+        throw new DatabaseNotConfiguredError(
+          'Expected API gateway role is invalid or forbidden.'
+        );
+      }
+      return this.explicitExpectedGatewayRole;
+    }
+    return resolveApiGatewayRequiredDbRole(this.getEnv());
+  }
+
+  public isGatewayConfigured(): boolean {
     if (this.injectedGatewayAdapter) return true;
     try {
-      const dsn = this.resolveGatewayDsn();
-      return Boolean(dsn && !dsn.includes('CHANGE_ME'));
+      return Boolean(this.resolveGatewayDsn());
     } catch {
       return false;
     }
   }
 
+  public isAdminConfigured(): boolean {
+    if (this.injectedAdminAdapter) return true;
+    try {
+      return Boolean(this.resolveControlPlaneDsn());
+    } catch {
+      return false;
+    }
+  }
+
+  public isConfigured(): boolean {
+    return this.isGatewayConfigured();
+  }
+
   private getGatewayAdapter(): PostgresNodeAdapter {
     if (this.injectedGatewayAdapter) return this.injectedGatewayAdapter;
     const dsn = this.resolveGatewayDsn();
-    if (!dsn || dsn.includes('CHANGE_ME')) {
+    if (!dsn) {
       throw new DatabaseNotConfiguredError(
-        'PostgreSQL gateway database is not configured for API authentication.'
+        'VERIQ_API_GATEWAY_DATABASE_URL is required for PostgreSQL external API authentication (no fallback to DATABASE_URL).'
       );
     }
     if (this.ownedGatewayAdapter && this.ownedGatewayDsn === dsn) {
@@ -1181,20 +1438,58 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
     this.ownedGatewayAdapter = adapter;
     this.ownedGatewayDsn = dsn;
+    this.verifiedGatewayAdapterRef = null;
     return adapter;
   }
 
   private getAdminAdapter(): PostgresNodeAdapter {
     if (this.injectedAdminAdapter) return this.injectedAdminAdapter;
-    throw new DatabaseNotConfiguredError(
-      'An administrative PostgreSQL connection is required for API credential lifecycle mutations.'
-    );
+    const dsn = this.resolveControlPlaneDsn();
+    if (!dsn) {
+      throw new DatabaseNotConfiguredError(
+        'VERIQ_API_CONTROL_PLANE_DATABASE_URL is required for PostgreSQL API organization/consumer/credential lifecycle operations (no fallback to DATABASE_URL or gateway adapter).'
+      );
+    }
+    if (this.ownedAdminAdapter && this.ownedAdminDsn === dsn) {
+      return this.ownedAdminAdapter;
+    }
+    const adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
+    this.ownedAdminAdapter = adapter;
+    this.ownedAdminDsn = dsn;
+    return adapter;
+  }
+
+  /**
+   * Explicitly verifies that the gateway connection operates under the least-privilege
+   * `veriq_api_gateway` role (or VERIQ_API_GATEWAY_REQUIRED_DB_ROLE).
+   */
+  public async verifyGatewayRoleIdentity(options?: {
+    force?: boolean;
+  }): Promise<GatewayRoleVerificationResult> {
+    const adapter = this.getGatewayAdapter();
+    const expectedRole = this.resolveExpectedGatewayRole();
+    const result = await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
+    if (options?.force || this.verifiedGatewayAdapterRef !== adapter) {
+      this.verifiedGatewayAdapterRef = adapter;
+    }
+    return result;
+  }
+
+  private async ensureGatewayAdapterReady(): Promise<PostgresNodeAdapter> {
+    const adapter = this.getGatewayAdapter();
+    if (this.enforceGatewayRoleVerification && this.verifiedGatewayAdapterRef !== adapter) {
+      const expectedRole = this.resolveExpectedGatewayRole();
+      await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
+      this.verifiedGatewayAdapterRef = adapter;
+    }
+    return adapter;
   }
 
   public async healthCheck(): Promise<boolean> {
-    if (!this.isConfigured()) return false;
+    if (!this.isGatewayConfigured()) return false;
     try {
-      const res = await this.getGatewayAdapter().query('SELECT 1 AS ok;');
+      const adapter = await this.ensureGatewayAdapterReady();
+      const res = await adapter.query('SELECT 1 AS ok;');
       return res.rows[0]?.ok === 1;
     } catch {
       return false;
@@ -1204,7 +1499,8 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   public async findAuthRecordByPublicKeyId(
     publicKeyId: string
   ): Promise<ApiAuthLookupResult | null> {
-    const res = await this.getGatewayAdapter().query(
+    const adapter = await this.ensureGatewayAdapterReady();
+    const res = await adapter.query(
       `
       SELECT
         c.id AS cred_id,
@@ -1306,7 +1602,8 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   public async touchCredentialLastUsedAt(credentialId: string, usedAtIso: string): Promise<void> {
     if (!isValidUuid(credentialId)) return;
     // Column-scoped UPDATE matches veriq_api_gateway least-privilege grant in role 006.
-    await this.getGatewayAdapter().query(
+    const adapter = await this.ensureGatewayAdapterReady();
+    await adapter.query(
       'UPDATE public.api_credentials SET last_used_at = $2::timestamptz WHERE id = $1::uuid;',
       [credentialId.trim().toLowerCase(), usedAtIso]
     );
@@ -1315,36 +1612,49 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   public async createOrganization(input: CreateOrganizationInput): Promise<ApiOrganizationRecord> {
     const valid = validateOrganizationInput(input);
     const id = generateUuidV7();
-    const res = await this.getAdminAdapter().query(
-      `
-      INSERT INTO public.organizations (
-        id, slug, name, status, plan_tier,
-        rate_limit_rpm, burst_limit, concurrency_limit, daily_quota, monthly_unit_quota
-      ) VALUES ($1::uuid, $2, $3, 'active', $4, $5, $6, $7, $8, $9)
-      RETURNING *;
-      `,
-      [
-        id,
-        valid.slug,
-        valid.name,
-        valid.planTier,
-        valid.rateLimitRpm,
-        valid.burstLimit,
-        valid.concurrencyLimit,
-        valid.dailyQuota,
-        valid.monthlyUnitQuota,
-      ]
-    );
-    return mapOrganizationRow(res.rows[0]);
+    try {
+      const res = await this.getAdminAdapter().query(
+        `
+        INSERT INTO public.organizations (
+          id, slug, name, status, plan_tier,
+          rate_limit_rpm, burst_limit, concurrency_limit, daily_quota, monthly_unit_quota
+        ) VALUES ($1::uuid, $2, $3, 'active', $4, $5, $6, $7, $8, $9)
+        RETURNING *;
+        `,
+        [
+          id,
+          valid.slug,
+          valid.name,
+          valid.planTier,
+          valid.rateLimitRpm,
+          valid.burstLimit,
+          valid.concurrencyLimit,
+          valid.dailyQuota,
+          valid.monthlyUnitQuota,
+        ]
+      );
+      return mapOrganizationRow(res.rows[0]);
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new ConflictError('An organization with this slug already exists.', {
+          code: 'ORGANIZATION_SLUG_CONFLICT',
+        });
+      }
+      throw sanitizeControlPlaneError(err, 'Failed to create API organization.');
+    }
   }
 
   public async getOrganizationById(organizationId: string): Promise<ApiOrganizationRecord | null> {
     if (!isValidUuid(organizationId)) return null;
-    const res = await this.getGatewayAdapter().query(
-      'SELECT * FROM public.organizations WHERE id = $1::uuid LIMIT 1;',
-      [organizationId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapOrganizationRow(res.rows[0]) : null;
+    try {
+      const res = await this.getAdminAdapter().query(
+        'SELECT * FROM public.organizations WHERE id = $1::uuid LIMIT 1;',
+        [organizationId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapOrganizationRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to read API organization.');
+    }
   }
 
   public async createConsumer(input: CreateConsumerInput): Promise<ApiConsumerRecord> {
@@ -1355,20 +1665,34 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
         code: 'INVALID_CONSUMER_NAME',
       });
     }
+    if (input.environment !== 'live' && input.environment !== 'test') {
+      throw new ValidationError('Consumer environment must be "live" or "test".', {
+        code: 'INVALID_CONSUMER_ENVIRONMENT',
+      });
+    }
     const id = generateUuidV7();
     const description =
       typeof input.description === 'string' && input.description.trim()
         ? redactSensitiveText(input.description.trim(), { maxLength: 300 })
         : null;
-    const res = await this.getAdminAdapter().query(
-      `
-      INSERT INTO public.api_consumers (id, organization_id, name, environment, status, description)
-      VALUES ($1::uuid, $2::uuid, $3, $4, 'active', $5)
-      RETURNING *;
-      `,
-      [id, organizationId, name, input.environment, description]
-    );
-    return mapConsumerRow(res.rows[0]);
+    try {
+      const res = await this.getAdminAdapter().query(
+        `
+        INSERT INTO public.api_consumers (id, organization_id, name, environment, status, description)
+        VALUES ($1::uuid, $2::uuid, $3, $4, 'active', $5)
+        RETURNING *;
+        `,
+        [id, organizationId, name, input.environment, description]
+      );
+      return mapConsumerRow(res.rows[0]);
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new ConflictError('A consumer with this name already exists in this environment.', {
+          code: 'CONSUMER_NAME_CONFLICT',
+        });
+      }
+      throw sanitizeControlPlaneError(err, 'Failed to create API consumer.');
+    }
   }
 
   public async getConsumerById(
@@ -1376,61 +1700,80 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
     consumerId: string
   ): Promise<ApiConsumerRecord | null> {
     if (!isValidUuid(organizationId) || !isValidUuid(consumerId)) return null;
-    const res = await this.getGatewayAdapter().query(
-      'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
-      [organizationId.trim().toLowerCase(), consumerId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapConsumerRow(res.rows[0]) : null;
+    try {
+      const res = await this.getAdminAdapter().query(
+        'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
+        [organizationId.trim().toLowerCase(), consumerId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapConsumerRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to read API consumer.');
+    }
   }
 
   public async issueCredential(input: CreateCredentialInput): Promise<IssuedCredentialResult> {
     const organizationId = assertValidUuid(input.organizationId, 'organizationId');
     const consumerId = assertValidUuid(input.consumerId, 'consumerId');
-    const consumer = await this.getConsumerById(organizationId, consumerId);
-    if (!consumer) {
-      throw new NotFoundError('API consumer not found for this organization.', {
-        code: 'CONSUMER_NOT_FOUND',
+    const admin = this.getAdminAdapter();
+    try {
+      const consumerRes = await admin.query(
+        'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
+        [organizationId, consumerId]
+      );
+      const consumerRow = consumerRes.rows[0];
+      if (!consumerRow) {
+        throw new NotFoundError('API consumer not found for this organization.', {
+          code: 'CONSUMER_NOT_FOUND',
+        });
+      }
+      const consumer = mapConsumerRow(consumerRow);
+      if (consumer.status !== 'active') {
+        throw new ForbiddenError('Cannot issue credentials for a disabled API consumer.', {
+          code: 'API_CONSUMER_DISABLED',
+        });
+      }
+      const scopes = normalizeApiScopes(input.scopes);
+      const expiresAt = normalizeOptionalFutureIso(input.expiresAt, Date.now());
+      const keyMaterial = generateApiKey({
+        environment: consumer.environment,
+        env: input.env,
+        pepperVersion: input.pepperVersion,
       });
+      const id = generateUuidV7();
+      const res = await admin.query(
+        `
+        INSERT INTO public.api_credentials (
+          id, organization_id, consumer_id, environment,
+          public_key_id, key_prefix, secret_hmac_sha256, pepper_version,
+          scopes, status, expires_at
+        ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9::text[], 'active', $10::timestamptz)
+        RETURNING *;
+        `,
+        [
+          id,
+          organizationId,
+          consumerId,
+          consumer.environment,
+          keyMaterial.publicKeyId,
+          keyMaterial.keyPrefix,
+          keyMaterial.secretHmacSha256,
+          keyMaterial.pepperVersion,
+          scopes,
+          expiresAt,
+        ]
+      );
+      return {
+        apiKey: keyMaterial.plaintextKey,
+        credential: toPublicCredentialSummary(mapCredentialRow(res.rows[0])),
+      };
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new ConflictError('Credential identifier collision; retry issuance.', {
+          code: 'API_CREDENTIAL_CONFLICT',
+        });
+      }
+      throw sanitizeControlPlaneError(err, 'Failed to issue API credential.');
     }
-    if (consumer.status !== 'active') {
-      throw new ForbiddenError('Cannot issue credentials for a disabled API consumer.', {
-        code: 'API_CONSUMER_DISABLED',
-      });
-    }
-    const scopes = normalizeApiScopes(input.scopes);
-    const expiresAt = normalizeOptionalFutureIso(input.expiresAt, Date.now());
-    const keyMaterial = generateApiKey({
-      environment: consumer.environment,
-      env: input.env,
-      pepperVersion: input.pepperVersion,
-    });
-    const id = generateUuidV7();
-    const res = await this.getAdminAdapter().query(
-      `
-      INSERT INTO public.api_credentials (
-        id, organization_id, consumer_id, environment,
-        public_key_id, key_prefix, secret_hmac_sha256, pepper_version,
-        scopes, status, expires_at
-      ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9::text[], 'active', $10::timestamptz)
-      RETURNING *;
-      `,
-      [
-        id,
-        organizationId,
-        consumerId,
-        consumer.environment,
-        keyMaterial.publicKeyId,
-        keyMaterial.keyPrefix,
-        keyMaterial.secretHmacSha256,
-        keyMaterial.pepperVersion,
-        scopes,
-        expiresAt,
-      ]
-    );
-    return {
-      apiKey: keyMaterial.plaintextKey,
-      credential: toPublicCredentialSummary(mapCredentialRow(res.rows[0])),
-    };
   }
 
   public async rotateCredential(input: RotateCredentialInput): Promise<{
@@ -1447,92 +1790,114 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
       );
     }
     const admin = this.getAdminAdapter();
-    const existingRes = await admin.query(
-      'SELECT * FROM public.api_credentials WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
-      [organizationId, credentialId]
-    );
-    const existingRow = existingRes.rows[0];
-    if (!existingRow) {
-      throw new NotFoundError('API credential not found for this organization.', {
-        code: 'API_CREDENTIAL_NOT_FOUND',
-      });
-    }
-    const existing = mapCredentialRow(existingRow);
-    if (existing.status === 'revoked' || existing.revokedAt !== null) {
-      throw new ConflictError('Revoked API credentials cannot be rotated.', {
-        code: 'API_KEY_REVOKED',
-      });
-    }
-    if (existing.status === 'expired') {
-      throw new ConflictError('Expired API credentials cannot be rotated.', {
-        code: 'API_KEY_EXPIRED',
-      });
-    }
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const scopes = input.scopes ? normalizeApiScopes(input.scopes) : existing.scopes;
-    const expiresAt = normalizeOptionalFutureIso(input.expiresAt, nowMs);
-    const graceExpiresAt =
-      gracePeriodSec > 0 ? new Date(nowMs + gracePeriodSec * 1000).toISOString() : null;
-    const keyMaterial = generateApiKey({
-      environment: existing.environment,
-      env: input.env,
-      pepperVersion: input.pepperVersion,
-    });
-    const newId = generateUuidV7();
 
-    const prevRes =
-      gracePeriodSec === 0
-        ? await admin.query(
-            `
-            UPDATE public.api_credentials
-            SET status = 'revoked', revoked_at = $3::timestamptz, revocation_reason = 'rotated_immediate',
-                grace_expires_at = NULL, updated_at = $3::timestamptz
-            WHERE organization_id = $1::uuid AND id = $2::uuid
-            RETURNING *;
-            `,
-            [organizationId, credentialId, nowIso]
-          )
-        : await admin.query(
-            `
-            UPDATE public.api_credentials
-            SET status = 'rotating', grace_expires_at = $3::timestamptz, updated_at = $4::timestamptz
-            WHERE organization_id = $1::uuid AND id = $2::uuid
-            RETURNING *;
-            `,
-            [organizationId, credentialId, graceExpiresAt, nowIso]
-          );
+    const runRotation = async (
+      client: Pick<PostgresNodeAdapter, 'query'>
+    ): Promise<{
+      previous: PublicApiCredentialSummary;
+      issued: IssuedCredentialResult;
+    }> => {
+      const existingRes = await client.query(
+        'SELECT * FROM public.api_credentials WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
+        [organizationId, credentialId]
+      );
+      const existingRow = existingRes.rows[0];
+      if (!existingRow) {
+        throw new NotFoundError('API credential not found for this organization.', {
+          code: 'API_CREDENTIAL_NOT_FOUND',
+        });
+      }
+      const existing = mapCredentialRow(existingRow);
+      if (existing.status === 'revoked' || existing.revokedAt !== null) {
+        throw new ConflictError('Revoked API credentials cannot be rotated.', {
+          code: 'API_KEY_REVOKED',
+        });
+      }
+      if (existing.status === 'expired') {
+        throw new ConflictError('Expired API credentials cannot be rotated.', {
+          code: 'API_KEY_EXPIRED',
+        });
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const scopes = input.scopes ? normalizeApiScopes(input.scopes) : existing.scopes;
+      const expiresAt = normalizeOptionalFutureIso(input.expiresAt, nowMs);
+      const graceExpiresAt =
+        gracePeriodSec > 0 ? new Date(nowMs + gracePeriodSec * 1000).toISOString() : null;
+      const keyMaterial = generateApiKey({
+        environment: existing.environment,
+        env: input.env,
+        pepperVersion: input.pepperVersion,
+      });
+      const newId = generateUuidV7();
 
-    const newRes = await admin.query(
-      `
-      INSERT INTO public.api_credentials (
-        id, organization_id, consumer_id, environment,
-        public_key_id, key_prefix, secret_hmac_sha256, pepper_version,
-        scopes, status, rotated_from_id, expires_at
-      ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9::text[], 'active', $10::uuid, $11::timestamptz)
-      RETURNING *;
-      `,
-      [
-        newId,
-        organizationId,
-        existing.consumerId,
-        existing.environment,
-        keyMaterial.publicKeyId,
-        keyMaterial.keyPrefix,
-        keyMaterial.secretHmacSha256,
-        keyMaterial.pepperVersion,
-        scopes,
-        existing.id,
-        expiresAt,
-      ]
-    );
-    return {
-      previous: toPublicCredentialSummary(mapCredentialRow(prevRes.rows[0])),
-      issued: {
-        apiKey: keyMaterial.plaintextKey,
-        credential: toPublicCredentialSummary(mapCredentialRow(newRes.rows[0])),
-      },
+      const prevRes =
+        gracePeriodSec === 0
+          ? await client.query(
+              `
+              UPDATE public.api_credentials
+              SET status = 'revoked', revoked_at = $3::timestamptz, revocation_reason = 'rotated_immediate',
+                  grace_expires_at = NULL, updated_at = $3::timestamptz
+              WHERE organization_id = $1::uuid AND id = $2::uuid
+              RETURNING *;
+              `,
+              [organizationId, credentialId, nowIso]
+            )
+          : await client.query(
+              `
+              UPDATE public.api_credentials
+              SET status = 'rotating', grace_expires_at = $3::timestamptz, updated_at = $4::timestamptz
+              WHERE organization_id = $1::uuid AND id = $2::uuid
+              RETURNING *;
+              `,
+              [organizationId, credentialId, graceExpiresAt, nowIso]
+            );
+
+      const newRes = await client.query(
+        `
+        INSERT INTO public.api_credentials (
+          id, organization_id, consumer_id, environment,
+          public_key_id, key_prefix, secret_hmac_sha256, pepper_version,
+          scopes, status, rotated_from_id, expires_at
+        ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9::text[], 'active', $10::uuid, $11::timestamptz)
+        RETURNING *;
+        `,
+        [
+          newId,
+          organizationId,
+          existing.consumerId,
+          existing.environment,
+          keyMaterial.publicKeyId,
+          keyMaterial.keyPrefix,
+          keyMaterial.secretHmacSha256,
+          keyMaterial.pepperVersion,
+          scopes,
+          existing.id,
+          expiresAt,
+        ]
+      );
+      return {
+        previous: toPublicCredentialSummary(mapCredentialRow(prevRes.rows[0])),
+        issued: {
+          apiKey: keyMaterial.plaintextKey,
+          credential: toPublicCredentialSummary(mapCredentialRow(newRes.rows[0])),
+        },
+      };
     };
+
+    try {
+      if (typeof admin.transaction === 'function') {
+        return await admin.transaction(async (client) => runRotation(client));
+      }
+      return await runRotation(admin);
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new ConflictError('Credential rotation conflict; retry operation.', {
+          code: 'API_CREDENTIAL_CONFLICT',
+        });
+      }
+      throw sanitizeControlPlaneError(err, 'Failed to rotate API credential.');
+    }
   }
 
   public async revokeCredential(
@@ -1545,25 +1910,29 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
         ? redactSensitiveText(input.reason.trim(), { maxLength: 240 })
         : 'revoked_by_admin';
     const nowIso = new Date().toISOString();
-    const res = await this.getAdminAdapter().query(
-      `
-      UPDATE public.api_credentials
-      SET status = 'revoked',
-          revoked_at = COALESCE(revoked_at, $3::timestamptz),
-          revocation_reason = COALESCE(revocation_reason, $4),
-          grace_expires_at = NULL,
-          updated_at = $3::timestamptz
-      WHERE organization_id = $1::uuid AND id = $2::uuid
-      RETURNING *;
-      `,
-      [organizationId, credentialId, nowIso, reason]
-    );
-    if (!res.rows[0]) {
-      throw new NotFoundError('API credential not found for this organization.', {
-        code: 'API_CREDENTIAL_NOT_FOUND',
-      });
+    try {
+      const res = await this.getAdminAdapter().query(
+        `
+        UPDATE public.api_credentials
+        SET status = 'revoked',
+            revoked_at = COALESCE(revoked_at, $3::timestamptz),
+            revocation_reason = COALESCE(revocation_reason, $4),
+            grace_expires_at = NULL,
+            updated_at = $3::timestamptz
+        WHERE organization_id = $1::uuid AND id = $2::uuid
+        RETURNING *;
+        `,
+        [organizationId, credentialId, nowIso, reason]
+      );
+      if (!res.rows[0]) {
+        throw new NotFoundError('API credential not found for this organization.', {
+          code: 'API_CREDENTIAL_NOT_FOUND',
+        });
+      }
+      return toPublicCredentialSummary(mapCredentialRow(res.rows[0]));
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to revoke API credential.');
     }
-    return toPublicCredentialSummary(mapCredentialRow(res.rows[0]));
   }
 
   public async getCredentialById(
@@ -1571,11 +1940,15 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
     credentialId: string
   ): Promise<PublicApiCredentialSummary | null> {
     if (!isValidUuid(organizationId) || !isValidUuid(credentialId)) return null;
-    const res = await this.getGatewayAdapter().query(
-      'SELECT * FROM public.api_credentials WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
-      [organizationId.trim().toLowerCase(), credentialId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? toPublicCredentialSummary(mapCredentialRow(res.rows[0])) : null;
+    try {
+      const res = await this.getAdminAdapter().query(
+        'SELECT * FROM public.api_credentials WHERE organization_id = $1::uuid AND id = $2::uuid LIMIT 1;',
+        [organizationId.trim().toLowerCase(), credentialId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? toPublicCredentialSummary(mapCredentialRow(res.rows[0])) : null;
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to read API credential.');
+    }
   }
 
   public async listCredentials(
@@ -1605,11 +1978,15 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
       clauses.push(`status = $${idx}`);
       params.push(options.status);
     }
-    const res = await this.getGatewayAdapter().query(
-      `SELECT * FROM public.api_credentials WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC;`,
-      params
-    );
-    return res.rows.map((row) => toPublicCredentialSummary(mapCredentialRow(row)));
+    try {
+      const res = await this.getAdminAdapter().query(
+        `SELECT * FROM public.api_credentials WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC;`,
+        params
+      );
+      return res.rows.map((row) => toPublicCredentialSummary(mapCredentialRow(row)));
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to list API credentials.');
+    }
   }
 }
 
@@ -1749,59 +2126,100 @@ export class SqliteTenantEvidenceStore implements TenantEvidenceStore {
   }
 }
 
+export interface PostgresTenantEvidenceStoreOptions {
+  adapter?: PostgresNodeAdapter;
+  enforceGatewayRoleVerification?: boolean;
+  expectedGatewayRole?: string;
+  getEnv?: () => NodeJS.ProcessEnv;
+}
+
 export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
   public readonly backend: 'postgres' = 'postgres';
   private readonly injectedAdapter: PostgresNodeAdapter | null;
+  private readonly enforceGatewayRoleVerification: boolean;
+  private readonly explicitExpectedGatewayRole: string | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
+  private verifiedAdapterRef: PostgresNodeAdapter | null = null;
 
-  constructor(options?: {
-    adapter?: PostgresNodeAdapter;
-    getEnv?: () => NodeJS.ProcessEnv;
-  }) {
+  constructor(options?: PostgresTenantEvidenceStoreOptions) {
     this.injectedAdapter = options?.adapter ?? null;
+    this.enforceGatewayRoleVerification =
+      options?.enforceGatewayRoleVerification ?? !options?.adapter;
+    this.explicitExpectedGatewayRole = options?.expectedGatewayRole?.trim() || null;
     this.getEnv = options?.getEnv ?? (() => process.env);
   }
 
   private resolveDsn(): string | null {
-    const env = this.getEnv();
-    const explicit = (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim();
-    if (explicit) return explicit;
-    return resolvePostgresConnectionString(env);
+    return resolveApiGatewayDsn(this.getEnv());
+  }
+
+  private resolveExpectedGatewayRole(): string {
+    if (this.explicitExpectedGatewayRole) {
+      if (
+        !SAFE_PG_ROLE_RE.test(this.explicitExpectedGatewayRole) ||
+        FORBIDDEN_API_GATEWAY_DB_ROLES.has(this.explicitExpectedGatewayRole)
+      ) {
+        throw new DatabaseNotConfiguredError(
+          'Expected API gateway role is invalid or forbidden.'
+        );
+      }
+      return this.explicitExpectedGatewayRole;
+    }
+    return resolveApiGatewayRequiredDbRole(this.getEnv());
   }
 
   public isConfigured(): boolean {
     if (this.injectedAdapter) return true;
     try {
-      const dsn = this.resolveDsn();
-      return Boolean(dsn && !dsn.includes('CHANGE_ME'));
+      return Boolean(this.resolveDsn());
     } catch {
       return false;
     }
   }
 
-  private resolveAdapter(): PostgresNodeAdapter {
-    if (this.injectedAdapter) return this.injectedAdapter;
-    const dsn = this.resolveDsn();
-    if (!dsn || dsn.includes('CHANGE_ME')) {
-      throw new DatabaseNotConfiguredError(
-        'PostgreSQL database is not configured for tenant evidence storage.'
-      );
+  private async resolveAdapter(): Promise<PostgresNodeAdapter> {
+    let adapter: PostgresNodeAdapter;
+    if (this.injectedAdapter) {
+      adapter = this.injectedAdapter;
+    } else {
+      const dsn = this.resolveDsn();
+      if (!dsn) {
+        throw new DatabaseNotConfiguredError(
+          'VERIQ_API_GATEWAY_DATABASE_URL is required for PostgreSQL tenant evidence storage (no fallback to DATABASE_URL).'
+        );
+      }
+      if (this.ownedAdapter && this.ownedDsn === dsn) {
+        adapter = this.ownedAdapter;
+      } else {
+        adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
+        this.ownedAdapter = adapter;
+        this.ownedDsn = dsn;
+        this.verifiedAdapterRef = null;
+      }
     }
-    if (this.ownedAdapter && this.ownedDsn === dsn) {
-      return this.ownedAdapter;
+    if (this.enforceGatewayRoleVerification && this.verifiedAdapterRef !== adapter) {
+      const expectedRole = this.resolveExpectedGatewayRole();
+      await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
+      this.verifiedAdapterRef = adapter;
     }
-    const adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
-    this.ownedAdapter = adapter;
-    this.ownedDsn = dsn;
     return adapter;
+  }
+
+  public async verifyGatewayRoleIdentity(): Promise<GatewayRoleVerificationResult> {
+    const adapter = await this.resolveAdapter();
+    const expectedRole = this.resolveExpectedGatewayRole();
+    const result = await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
+    this.verifiedAdapterRef = adapter;
+    return result;
   }
 
   public async healthCheck(): Promise<boolean> {
     if (!this.isConfigured()) return false;
     try {
-      const res = await this.resolveAdapter().query('SELECT 1 AS ok;');
+      const adapter = await this.resolveAdapter();
+      const res = await adapter.query('SELECT 1 AS ok;');
       return res.rows[0]?.ok === 1;
     } catch {
       return false;
@@ -1811,7 +2229,8 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
   public async upsertRecord(input: UpsertTenantEvidenceInput): Promise<TenantEvidenceRecord> {
     const valid = validateEvidenceRecordInput(input);
     const nowIso = new Date().toISOString();
-    const res = await this.resolveAdapter().query(
+    const adapter = await this.resolveAdapter();
+    const res = await adapter.query(
       `
       INSERT INTO public.tenant_evidence_records (
         organization_id, entry_id, consumer_id, credential_id,
@@ -1851,7 +2270,8 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
     if (!isValidUuid(organizationId)) return null;
     const cleanEntryId = String(entryId ?? '').trim();
     if (!SAFE_ENTRY_ID_RE.test(cleanEntryId)) return null;
-    const res = await this.resolveAdapter().query(
+    const adapter = await this.resolveAdapter();
+    const res = await adapter.query(
       `
       SELECT * FROM public.tenant_evidence_records
       WHERE organization_id = $1::uuid AND entry_id = $2
@@ -1868,7 +2288,8 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
   ): Promise<TenantEvidenceRecord[]> {
     const cleanOrgId = assertValidUuid(organizationId, 'organizationId');
     const limit = Math.min(Math.max(1, Math.floor(options?.limit ?? 50)), 200);
-    const res = await this.resolveAdapter().query(
+    const adapter = await this.resolveAdapter();
+    const res = await adapter.query(
       `
       SELECT * FROM public.tenant_evidence_records
       WHERE organization_id = $1::uuid
@@ -1886,6 +2307,8 @@ export function createApiCredentialStore(options?: {
   sqliteDb?: DatabaseSync;
   gatewayAdapter?: PostgresNodeAdapter;
   adminAdapter?: PostgresNodeAdapter;
+  enforceGatewayRoleVerification?: boolean;
+  expectedGatewayRole?: string;
   getEnv?: () => NodeJS.ProcessEnv;
 }): ApiCredentialStore {
   const getEnv = options?.getEnv ?? (() => process.env);
@@ -1894,12 +2317,18 @@ export function createApiCredentialStore(options?: {
     return new PostgresApiCredentialStore({
       gatewayAdapter: options.gatewayAdapter,
       adminAdapter: options.adminAdapter,
+      enforceGatewayRoleVerification: options.enforceGatewayRoleVerification,
+      expectedGatewayRole: options.expectedGatewayRole,
       getEnv,
     });
   }
   const explicit = (env.VERIQ_STORAGE_BACKEND ?? '').trim().toLowerCase();
   if (explicit === 'postgres') {
-    return new PostgresApiCredentialStore({ getEnv });
+    return new PostgresApiCredentialStore({
+      enforceGatewayRoleVerification: options?.enforceGatewayRoleVerification,
+      expectedGatewayRole: options?.expectedGatewayRole,
+      getEnv,
+    });
   }
   if (options?.sqliteDb) {
     return new SqliteApiCredentialStore(options.sqliteDb);
@@ -1907,8 +2336,16 @@ export function createApiCredentialStore(options?: {
   if (options?.sqlitePath || explicit === 'sqlite') {
     return new SqliteApiCredentialStore(options?.sqlitePath);
   }
-  if (env.NODE_ENV === 'production' || Boolean(resolvePostgresConnectionString(env))) {
-    return new PostgresApiCredentialStore({ getEnv });
+  const hasDedicatedPgEnv = Boolean(
+    (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim() ||
+      (env.VERIQ_API_CONTROL_PLANE_DATABASE_URL ?? '').trim()
+  );
+  if (env.NODE_ENV === 'production' || hasDedicatedPgEnv) {
+    return new PostgresApiCredentialStore({
+      enforceGatewayRoleVerification: options?.enforceGatewayRoleVerification,
+      expectedGatewayRole: options?.expectedGatewayRole,
+      getEnv,
+    });
   }
   return new SqliteApiCredentialStore(options?.sqlitePath);
 }
@@ -1917,16 +2354,27 @@ export function createTenantEvidenceStore(options?: {
   sqlitePath?: string;
   sqliteDb?: DatabaseSync;
   postgresAdapter?: PostgresNodeAdapter;
+  enforceGatewayRoleVerification?: boolean;
+  expectedGatewayRole?: string;
   getEnv?: () => NodeJS.ProcessEnv;
 }): TenantEvidenceStore {
   const getEnv = options?.getEnv ?? (() => process.env);
   const env = getEnv();
   if (options?.postgresAdapter) {
-    return new PostgresTenantEvidenceStore({ adapter: options.postgresAdapter, getEnv });
+    return new PostgresTenantEvidenceStore({
+      adapter: options.postgresAdapter,
+      enforceGatewayRoleVerification: options.enforceGatewayRoleVerification,
+      expectedGatewayRole: options.expectedGatewayRole,
+      getEnv,
+    });
   }
   const explicit = (env.VERIQ_STORAGE_BACKEND ?? '').trim().toLowerCase();
   if (explicit === 'postgres') {
-    return new PostgresTenantEvidenceStore({ getEnv });
+    return new PostgresTenantEvidenceStore({
+      enforceGatewayRoleVerification: options?.enforceGatewayRoleVerification,
+      expectedGatewayRole: options?.expectedGatewayRole,
+      getEnv,
+    });
   }
   if (options?.sqliteDb) {
     return new SqliteTenantEvidenceStore(options.sqliteDb);
@@ -1934,8 +2382,15 @@ export function createTenantEvidenceStore(options?: {
   if (options?.sqlitePath || explicit === 'sqlite') {
     return new SqliteTenantEvidenceStore(options?.sqlitePath);
   }
-  if (env.NODE_ENV === 'production' || Boolean(resolvePostgresConnectionString(env))) {
-    return new PostgresTenantEvidenceStore({ getEnv });
+  const hasDedicatedGatewayEnv = Boolean(
+    (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim()
+  );
+  if (env.NODE_ENV === 'production' || hasDedicatedGatewayEnv) {
+    return new PostgresTenantEvidenceStore({
+      enforceGatewayRoleVerification: options?.enforceGatewayRoleVerification,
+      expectedGatewayRole: options?.expectedGatewayRole,
+      getEnv,
+    });
   }
   return new SqliteTenantEvidenceStore(options?.sqlitePath);
 }

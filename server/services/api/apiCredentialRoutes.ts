@@ -7,7 +7,7 @@ import type { AuditService } from '../auditService.js';
 import type { EventService } from '../eventService.js';
 import { isValidUuid } from '../idGenerator.js';
 import { API_SCOPES } from './apiAuth.js';
-import { ValidationError } from './apiError.js';
+import { ForbiddenError, ValidationError } from './apiError.js';
 import { sendError, sendSuccess } from './apiResponse.js';
 import type { ApiUsageMeter } from './apiRateLimit.js';
 import {
@@ -51,12 +51,40 @@ const RevokeCredentialSchema = z.object({
   reason: z.string().trim().min(1).max(240).optional(),
 }).strict();
 
+/**
+ * Granular permission identifiers for the external API control plane.
+ *
+ * RBAC NOTE: VERIQ's existing JWT auth (`server/adminAuth.ts`) currently defines
+ * a single `AdminRole` (`'crawler_admin'`). Until a dedicated `api_admin` role
+ * and backing auth schema/claim migration are approved and implemented, these
+ * permissions act as an additive authorization boundary layered on top of
+ * `authenticateAdmin + requireRole('crawler_admin')` (status: PENDING dedicated role).
+ */
+export type ApiControlPlanePermission =
+  | 'api:organizations:create'
+  | 'api:consumers:create'
+  | 'api:credentials:read'
+  | 'api:credentials:issue'
+  | 'api:credentials:rotate'
+  | 'api:credentials:revoke'
+  | 'api:usage:read';
+
+export const API_CONTROL_PLANE_RBAC_STATUS = 'PENDING_DEDICATED_API_ADMIN_ROLE' as const;
+
 export interface CreateApiCredentialRoutesOptions {
   adminStore: Phase2Store;
   credentialStore: ApiCredentialStore;
   usageMeter?: ApiUsageMeter | null;
   auditService?: AuditService | null;
   eventService?: EventService | null;
+  /**
+   * Optional fine-grained authorization hook evaluated AFTER `authenticateAdmin`
+   * and `requireRole('crawler_admin')` pass. Return `false` to fail closed with 403.
+   */
+  authorizePermission?: (
+    req: Request,
+    permission: ApiControlPlanePermission
+  ) => boolean | Promise<boolean>;
   getEnv?: () => NodeJS.ProcessEnv;
 }
 
@@ -121,7 +149,43 @@ export function createApiCredentialAdminRouter(
   });
   router.use(authenticateAdmin, requireRole('crawler_admin'));
 
-  router.post('/organizations', async (req: Request, res: Response) => {
+  const requireControlPlanePermission = (permission: ApiControlPlanePermission) => {
+    return async (req: Request, res: Response, next: express.NextFunction): Promise<void> => {
+      const ctx = getRequestContext(req);
+      if (!options.authorizePermission) {
+        next();
+        return;
+      }
+      try {
+        const allowed = await options.authorizePermission(req, permission);
+        if (!allowed) {
+          await auditLifecycle(req, {
+            eventType: 'api_control_plane_forbidden',
+            targetType: 'route',
+            targetId: req.originalUrl,
+            status: 'blocked',
+            detail: `Control-plane permission denied: ${permission}.`,
+          });
+          sendError(
+            res,
+            new ForbiddenError(`Insufficient control-plane permission: ${permission}.`, {
+              code: 'API_CONTROL_PLANE_PERMISSION_DENIED',
+            }),
+            { ctx }
+          );
+          return;
+        }
+        next();
+      } catch (err) {
+        sendError(res, err, { ctx });
+      }
+    };
+  };
+
+  router.post(
+    '/organizations',
+    requireControlPlanePermission('api:organizations:create'),
+    async (req: Request, res: Response) => {
     const ctx = getRequestContext(req);
     const parsed = CreateOrganizationSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -148,7 +212,10 @@ export function createApiCredentialAdminRouter(
     }
   });
 
-  router.post('/organizations/:organizationId/consumers', async (req: Request, res: Response) => {
+  router.post(
+    '/organizations/:organizationId/consumers',
+    requireControlPlanePermission('api:consumers:create'),
+    async (req: Request, res: Response) => {
     const ctx = getRequestContext(req);
     if (!UuidParamSchema.safeParse(req.params.organizationId).success) {
       return sendError(
@@ -183,7 +250,10 @@ export function createApiCredentialAdminRouter(
     }
   });
 
-  router.get('/organizations/:organizationId/credentials', async (req: Request, res: Response) => {
+  router.get(
+    '/organizations/:organizationId/credentials',
+    requireControlPlanePermission('api:credentials:read'),
+    async (req: Request, res: Response) => {
     const ctx = getRequestContext(req);
     if (!UuidParamSchema.safeParse(req.params.organizationId).success) {
       return sendError(
@@ -211,7 +281,10 @@ export function createApiCredentialAdminRouter(
     }
   });
 
-  router.post('/organizations/:organizationId/credentials', async (req: Request, res: Response) => {
+  router.post(
+    '/organizations/:organizationId/credentials',
+    requireControlPlanePermission('api:credentials:issue'),
+    async (req: Request, res: Response) => {
     const ctx = getRequestContext(req);
     if (!UuidParamSchema.safeParse(req.params.organizationId).success) {
       return sendError(
@@ -263,6 +336,7 @@ export function createApiCredentialAdminRouter(
 
   router.post(
     '/organizations/:organizationId/credentials/:credentialId/rotate',
+    requireControlPlanePermission('api:credentials:rotate'),
     async (req: Request, res: Response) => {
       const ctx = getRequestContext(req);
       if (
@@ -321,6 +395,7 @@ export function createApiCredentialAdminRouter(
 
   router.post(
     '/organizations/:organizationId/credentials/:credentialId/revoke',
+    requireControlPlanePermission('api:credentials:revoke'),
     async (req: Request, res: Response) => {
       const ctx = getRequestContext(req);
       if (
@@ -363,7 +438,10 @@ export function createApiCredentialAdminRouter(
     }
   );
 
-  router.get('/organizations/:organizationId/usage', async (req: Request, res: Response) => {
+  router.get(
+    '/organizations/:organizationId/usage',
+    requireControlPlanePermission('api:usage:read'),
+    async (req: Request, res: Response) => {
     const ctx = getRequestContext(req);
     if (!UuidParamSchema.safeParse(req.params.organizationId).success) {
       return sendError(
