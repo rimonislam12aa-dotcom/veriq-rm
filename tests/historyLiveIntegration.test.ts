@@ -272,6 +272,7 @@ async function startHistoryTestServer(store: HistoryPostgresStore) {
         RENDER_EXTERNAL_URL: 'https://veriq-test.onrender.com',
       }),
       sessionCreateRateLimitMax: 50,
+      writeRateLimitMax: 200,
     })
   );
   const server = http.createServer(app);
@@ -639,7 +640,7 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
           new Date(Date.UTC(2026, 11, 1, 0, idx)).toISOString()
         )
       );
-      await Promise.all(
+      const capResponses = await Promise.all(
         capEntries.map((entry) =>
           srv.request({
             method: 'POST',
@@ -653,7 +654,16 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
           })
         )
       );
+      assert.equal(capResponses.length, capEntries.length);
+      for (const [idx, capRes] of capResponses.entries()) {
+        assert.equal(
+          capRes.status,
+          201,
+          `Expected HTTP 201 for synthetic cap-test write #${idx}, got ${capRes.status}`
+        );
+      }
       const capList = await srv.request({ method: 'GET', path: '/api/history', headers: { Cookie: cookieB } });
+      assert.equal(capList.status, 200);
       const capBody = JSON.parse(capList.body) as { entries: HistoryEntry[] };
       assert.equal(capBody.entries.length, HISTORY_DEFAULT_MAX_ENTRIES);
 

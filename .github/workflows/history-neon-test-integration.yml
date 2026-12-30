@@ -1,0 +1,251 @@
+name: VERIQ Phase 3F History Neon Migration-Test Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (preflight-only opens zero live DB connections)'
+        type: choice
+        required: true
+        default: 'preflight-only'
+        options:
+          - preflight-only
+          - live-integration
+      confirm_live_integration:
+        description: 'Required ONLY for live-integration mode: type RUN_HISTORY_NEON_TEST'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-neon-test-integration-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  offline-tests:
+    name: Offline History Tests & Build Verification (Zero DB Connections)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: 'npm'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Production build verification
+        run: npm run build
+
+      - name: Verify release readiness & bundle hygiene
+        run: npm run release:check -- --require-dist
+
+      - name: Run offline history test suite (zero DB connections)
+        run: |
+          set -euo pipefail
+          env -i PATH="$PATH" HOME="$HOME" VERIQ_HISTORY_LIVE_TESTS=0 \
+            node --import tsx --test \
+            tests/historyPersistence.test.ts \
+            tests/historyLiveIntegration.test.ts
+
+  neon-migration-test-history:
+    name: Neon Migration-Test History Integration (veriq_api_history)
+    needs: offline-tests
+    runs-on: ubuntu-latest
+    environment: migration-test
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate explicit live-integration confirmation
+        env:
+          MODE_INPUT: ${{ inputs.mode }}
+          CONFIRM_INPUT: ${{ inputs.confirm_live_integration }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE_INPUT" = "live-integration" ] && [ "${CONFIRM_INPUT:-}" != "RUN_HISTORY_NEON_TEST" ]; then
+            echo "::error::BLOCKED: live-integration mode requires confirm_live_integration=RUN_HISTORY_NEON_TEST."
+            {
+              echo "### VERIQ Phase 3F History Neon Migration-Test Integration"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Reason:** Explicit confirmation input did not match \`RUN_HISTORY_NEON_TEST\`."
+              echo "- **Connections opened:** \`0\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: 'npm'
+
+      - name: Verify workspace secret hygiene (no .env present)
+        run: |
+          if [ -f .env ]; then
+            echo "ERROR: Forbidden .env file present in workspace!" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate required Neon migration-test guards & preflight (zero DB connections)
+        env:
+          RAW_HISTORY_SECRET: ${{ secrets.DATABASE_URL_HISTORY }}
+          VERIQ_HISTORY_LIVE_ALLOWED_HOST: ${{ vars.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
+          VERIQ_HISTORY_LIVE_BLOCKED_HOSTS: ${{ vars.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
+          VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
+          VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
+          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
+          PGSSLMODE: 'verify-full'
+        run: |
+          set -euo pipefail
+          MISSING=""
+          for VAR_NAME in \
+            RAW_HISTORY_SECRET \
+            VERIQ_HISTORY_LIVE_ALLOWED_HOST \
+            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS \
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID \
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              MISSING="${MISSING} ${VAR_NAME}"
+            fi
+          done
+
+          if [ -n "$MISSING" ]; then
+            echo "::error::BLOCKED: Missing required migration-test configuration:${MISSING}. Zero database connections opened."
+            {
+              echo "### VERIQ Phase 3F History Neon Migration-Test Integration"
+              echo "- **Status:** \`BLOCKED\`"
+              echo "- **Missing guards/secrets:** \`${MISSING# }\`"
+              echo "- **Connections opened:** \`0\`"
+              echo "- **DATABASE_URL fallback:** Disabled"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          printf '::add-mask::%s\n' "$RAW_HISTORY_SECRET"
+
+          env \
+            -u DATABASE_URL \
+            -u ALLOW_SHARED_HISTORY_DATABASE_URL \
+            -u DATABASE_URL_READONLY \
+            -u DATABASE_URL_HISTORY \
+            -u ADMIN_DIRECT_DATABASE_URL \
+            -u VERIQ_HISTORY_LIVE_ADMIN_URL \
+            -u VERIQ_HISTORY_LIVE_BASE_URL \
+            -u RENDER_EXTERNAL_URL \
+            -u PGHOST \
+            -u PGHOSTADDR \
+            -u PGPORT \
+            -u PGUSER \
+            -u PGPASSWORD \
+            -u PGDATABASE \
+            -u PGSSLROOTCERT \
+            -u PGSSLCERT \
+            -u PGSSLKEY \
+            -u PGSERVICE \
+            -u PGSERVICEFILE \
+            VERIQ_HISTORY_LIVE_DB_URL="$RAW_HISTORY_SECRET" \
+            VERIQ_HISTORY_LIVE_TESTS=0 \
+            node --import tsx -e "
+              import { assertSafeTestDsn } from './tests/historyLiveIntegration.test.js';
+              import { redactSensitiveText } from './server/redaction.js';
+              try {
+                const url = assertSafeTestDsn(
+                  process.env.VERIQ_HISTORY_LIVE_DB_URL ?? '',
+                  'VERIQ_HISTORY_LIVE_DB_URL',
+                  false
+                );
+                console.log('Preflight PASS: role=' + (url.username || 'unknown') + ', ssl=verify-full, host_match=true, prod_blocked=true.');
+              } catch (err) {
+                console.error('Preflight BLOCKED:', redactSensitiveText(err instanceof Error ? err.message : String(err)));
+                process.exit(1);
+              }
+            "
+
+      - name: Run live Phase 3F History integration tests on Neon migration-test
+        if: inputs.mode == 'live-integration'
+        env:
+          RAW_HISTORY_SECRET: ${{ secrets.DATABASE_URL_HISTORY }}
+          VERIQ_HISTORY_LIVE_ALLOWED_HOST: ${{ vars.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
+          VERIQ_HISTORY_LIVE_BLOCKED_HOSTS: ${{ vars.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
+          VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
+          VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
+          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
+          PGSSLMODE: 'verify-full'
+          NODE_ENV: 'production'
+        run: |
+          set -euo pipefail
+          printf '::add-mask::%s\n' "$RAW_HISTORY_SECRET"
+
+          set +e
+          TEST_OUTPUT="$(
+            env \
+              -u DATABASE_URL \
+              -u ALLOW_SHARED_HISTORY_DATABASE_URL \
+              -u DATABASE_URL_READONLY \
+              -u DATABASE_URL_HISTORY \
+              -u ADMIN_DIRECT_DATABASE_URL \
+              -u VERIQ_HISTORY_LIVE_ADMIN_URL \
+              -u VERIQ_HISTORY_LIVE_BASE_URL \
+              -u RENDER_EXTERNAL_URL \
+              -u PGHOST \
+              -u PGHOSTADDR \
+              -u PGPORT \
+              -u PGUSER \
+              -u PGPASSWORD \
+              -u PGDATABASE \
+              -u PGSSLROOTCERT \
+              -u PGSSLCERT \
+              -u PGSSLKEY \
+              -u PGSERVICE \
+              -u PGSERVICEFILE \
+              VERIQ_HISTORY_LIVE_DB_URL="$RAW_HISTORY_SECRET" \
+              VERIQ_HISTORY_LIVE_TESTS=1 \
+              node --import tsx --test tests/historyLiveIntegration.test.ts 2>&1
+          )"
+          TEST_RC=$?
+          set -e
+
+          echo "$TEST_OUTPUT"
+          {
+            echo "### VERIQ Phase 3F History Neon Migration-Test Integration"
+            if [ "$TEST_RC" -eq 0 ]; then
+              echo "- **Status:** \`PASS\`"
+            else
+              echo "- **Status:** \`FAIL\` (exit code \`$TEST_RC\`)"
+            fi
+            echo "- **Target Environment:** \`migration-test\`"
+            echo "- **Expected Role:** \`veriq_api_history\`"
+            echo "- **Render Smoke Test:** Disabled"
+            echo "- **DATABASE_URL Fallback:** Disabled"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$TEST_RC"
