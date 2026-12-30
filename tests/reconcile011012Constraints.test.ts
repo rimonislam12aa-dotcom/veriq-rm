@@ -103,7 +103,7 @@ interface SimState {
   constraints: SimConstraint[];
   indexes: SimIndex[];
   rows: {
-    api_credentials: Array<{ id: string; organization_id: string }>;
+    api_credentials: Array<{ id: string | null; organization_id: string | null }>;
     api_idempotency_keys: Array<{ id: string; owner_organization_id: string | null; credential_id: string | null }>;
     background_jobs: Array<{ id: string; owner_organization_id: string | null; credential_id: string | null }>;
     tenant_evidence_records: Array<{ entry_id: string; organization_id: string; credential_id: string | null }>;
@@ -188,6 +188,20 @@ function simulateReconciliation(state: SimState): { actions: string[] } {
       (c) => c.table === 'api_credentials' && c.name === 'uq_api_credentials_org_id'
     );
     if (conflict) throw new Error('Constraint name conflict: uq_api_credentials_org_id');
+    // Explicit row-level NULL & duplicate (organization_id, id) preflight
+    for (const row of state.rows.api_credentials) {
+      if (row.organization_id === null || row.id === null) {
+        throw new Error('null_credential_key:api_credentials');
+      }
+    }
+    const seenPairs = new Set<string>();
+    for (const row of state.rows.api_credentials) {
+      const pairKey = `${row.organization_id}\u0000${row.id}`;
+      if (seenPairs.has(pairKey)) {
+        throw new Error('duplicate_credential_pair:api_credentials');
+      }
+      seenPairs.add(pairKey);
+    }
     const reusable = findReusableUniqueIndex(state, 'api_credentials', ['organization_id', 'id']);
     if (reusable) {
       reusable.ownedByConstraint = true;
@@ -213,7 +227,12 @@ function simulateReconciliation(state: SimState): { actions: string[] } {
     }
   }
 
-  const credMap = new Map(state.rows.api_credentials.map((c) => [c.id, c.organization_id]));
+  const credMap = new Map<string, string>();
+  for (const c of state.rows.api_credentials) {
+    if (c.id !== null && c.organization_id !== null) {
+      credMap.set(c.id, c.organization_id);
+    }
+  }
   const specs: Array<{
     table: 'api_idempotency_keys' | 'background_jobs' | 'tenant_evidence_records';
     orgCol: 'owner_organization_id' | 'organization_id';
@@ -560,9 +579,142 @@ describe('VERIQ Batch 4C.3.11-R3 — Migration 013/014/015 Compatibility', () =>
     assert.match(sql013, /REFERENCES public\.api_credentials\(organization_id,\s*id\)/i);
     assert.match(sql013, /REFERENCES public\.api_consumers\(organization_id,\s*id\)/i);
     assert.match(sqlReconcile, /uq_api_credentials_org_id/);
+    assert.match(sqlReconcile, /organization_id IS NULL OR id IS NULL/i);
+    assert.match(sqlReconcile, /GROUP BY organization_id,\s*id\s+HAVING COUNT\(\*\)\s*>\s*1/i);
     assert.match(sqlReconcile, /api_consumers/);
     assert.doesNotMatch(sqlReconcile, /owner_user_id|created_by_user_id|created_by_actor_kind|user_sessions/);
     assert.match(sql015, /'013'/);
     assert.doesNotMatch(sql015, /VALUES[\s\S]*'014'[\s\S]*AS v\(ver\)/i);
+  });
+
+  it('rejects duplicate (organization_id, id) pairs, NULL organization_id, reversed column order, and incompatible schemas', () => {
+    const dupState = makeBaseDriftedState();
+    dupState.rows.api_credentials.push({ id: 'cred-a', organization_id: 'org-a' });
+    assert.throws(() => simulateReconciliation(dupState), /duplicate_credential_pair:api_credentials/);
+
+    const nullOrgState = makeBaseDriftedState();
+    nullOrgState.rows.api_credentials.push({ id: 'cred-null-org', organization_id: null });
+    assert.throws(() => simulateReconciliation(nullOrgState), /null_credential_key:api_credentials/);
+
+    const nullIdState = makeBaseDriftedState();
+    nullIdState.rows.api_credentials.push({ id: null, organization_id: 'org-a' });
+    assert.throws(() => simulateReconciliation(nullIdState), /null_credential_key:api_credentials/);
+
+    // Reversed column order (id, organization_id) must NOT satisfy (organization_id, id)
+    const reversedOrderState = makeBaseDriftedState();
+    reversedOrderState.constraints.push({
+      table: 'api_credentials',
+      name: 'uq_wrong_order_id_org',
+      type: 'u',
+      columns: ['id', 'organization_id'],
+      validated: true,
+      backingIndexValid: true,
+    });
+    reversedOrderState.indexes.push({
+      table: 'api_credentials',
+      name: 'idx_wrong_order_id_org',
+      columns: ['id', 'organization_id'],
+      isUnique: true,
+      isValid: true,
+      isReady: true,
+      isLive: true,
+      isPartial: false,
+      isExpression: false,
+      amname: 'btree',
+      totalAtts: 2,
+      keyAtts: 2,
+      ownedByConstraint: false,
+      defaultOptions: true,
+    });
+    const revRes = simulateReconciliation(reversedOrderState);
+    assert.ok(revRes.actions.includes('add_uq:uq_api_credentials_org_id'));
+    assert.equal(reversedOrderState.indexes[0].ownedByConstraint, false);
+
+    // Missing PK(id) fails closed
+    const missingPkState = makeBaseDriftedState();
+    missingPkState.constraints = missingPkState.constraints.filter(
+      (c) => !(c.table === 'api_credentials' && c.type === 'p')
+    );
+    assert.throws(() => simulateReconciliation(missingPkState), /api_credentials PK\(id\) missing/);
+
+    // Invalid existing UNIQUE constraint fails closed
+    const invalidUqState = makeBaseDriftedState();
+    invalidUqState.constraints.push({
+      table: 'api_credentials',
+      name: 'uq_api_credentials_org_id',
+      type: 'u',
+      columns: ['organization_id', 'id'],
+      validated: false,
+      backingIndexValid: false,
+    });
+    assert.throws(() => simulateReconciliation(invalidUqState), /Existing api_credentials UNIQUE\(organization_id, id\) is invalid/);
+
+    // Name collision with incompatible constraint fails closed
+    const conflictState = makeBaseDriftedState();
+    conflictState.constraints.push({
+      table: 'api_credentials',
+      name: 'uq_api_credentials_org_id',
+      type: 'u',
+      columns: ['id', 'organization_id'],
+      validated: true,
+      backingIndexValid: true,
+    });
+    assert.throws(() => simulateReconciliation(conflictState), /Constraint name conflict: uq_api_credentials_org_id/);
+  });
+
+  it('models Migration 013 composite FK enforcement once (organization_id, id) exists (offline SQLite check)', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec(`
+      CREATE TABLE organizations (id TEXT PRIMARY KEY);
+      CREATE TABLE api_consumers (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        UNIQUE (organization_id, id)
+      );
+      CREATE TABLE api_credentials (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        UNIQUE (organization_id, id)
+      );
+      CREATE TABLE api_concurrency_leases (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        credential_id TEXT NOT NULL,
+        FOREIGN KEY (organization_id, credential_id)
+          REFERENCES api_credentials(organization_id, id) ON DELETE CASCADE
+      );
+      CREATE TABLE api_usage_events (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        consumer_id TEXT,
+        credential_id TEXT,
+        FOREIGN KEY (organization_id, consumer_id)
+          REFERENCES api_consumers(organization_id, id) ON DELETE NO ACTION,
+        FOREIGN KEY (organization_id, credential_id)
+          REFERENCES api_credentials(organization_id, id) ON DELETE NO ACTION
+      );
+      INSERT INTO organizations VALUES ('org-a'), ('org-b');
+      INSERT INTO api_consumers VALUES ('cons-a', 'org-a');
+      INSERT INTO api_credentials VALUES ('cred-a', 'org-a');
+    `);
+    db.prepare('INSERT INTO api_concurrency_leases VALUES (?, ?, ?)').run('lease-1', 'org-a', 'cred-a');
+    db.prepare('INSERT INTO api_usage_events VALUES (?, ?, ?, ?)').run('evt-1', 'org-a', 'cons-a', 'cred-a');
+    assert.throws(() => {
+      db.prepare('INSERT INTO api_concurrency_leases VALUES (?, ?, ?)').run('lease-cross', 'org-b', 'cred-a');
+    });
+    assert.throws(() => {
+      db.prepare('INSERT INTO api_usage_events VALUES (?, ?, ?, ?)').run('evt-cross', 'org-b', 'cons-a', 'cred-a');
+    });
+    // SQLite lacks PG 15+ column-list ON DELETE SET NULL (credential_id); confirm 013 SQL enforces it directly
+    const sql013 = readRepoFile('db/migrations/013_distributed_api_runtime_storage.sql');
+    assert.match(sql013, /ON DELETE SET NULL\s*\(\s*credential_id\s*\)/i);
+    assert.match(sql013, /ON DELETE SET NULL\s*\(\s*consumer_id\s*\)/i);
+    // Clear usage event before deleting credential to exercise api_concurrency_leases ON DELETE CASCADE
+    db.prepare('DELETE FROM api_usage_events WHERE id = ?').run('evt-1');
+    db.prepare('DELETE FROM api_credentials WHERE id = ?').run('cred-a');
+    const leaseCount = (db.prepare('SELECT COUNT(*) AS n FROM api_concurrency_leases').get() as { n: number }).n;
+    assert.equal(leaseCount, 0);
+    db.close();
   });
 });
