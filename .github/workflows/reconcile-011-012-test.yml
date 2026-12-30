@@ -1,0 +1,142 @@
+name: VERIQ Reconcile 011/012 Tenant Constraints (TEST)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type RECONCILE_TEST_011_012 to reconcile 011/012 tenant constraints on migration-test'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veriq-test-database-migration
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    name: Guarded Tenant Constraint Reconciliation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'RECONCILE_TEST_011_012'
+
+    env:
+      NODE_ENV: production
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      VERIQ_MIGRATION_CONFIRM: RUN_MIGRATIONS
+      VERIQ_MIGRATION_ALLOWED_HOST: ${{ secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
+      VERIQ_MIGRATION_BLOCKED_HOSTS: ${{ secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
+      VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
+      VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Validate required configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REQUIRED_VARS=(
+            DATABASE_URL
+            VERIQ_MIGRATION_ALLOWED_HOST
+            VERIQ_MIGRATION_BLOCKED_HOSTS
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID
+          )
+
+          for VAR_NAME in "${REQUIRED_VARS[@]}"; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              echo "::error::Required reconciliation configuration is missing: $VAR_NAME"
+              exit 1
+            fi
+          done
+
+          if [ ! -f db/maintenance/reconcile_011_012_tenant_constraints.sql ]; then
+            echo "::error::Missing db/maintenance/reconcile_011_012_tenant_constraints.sql"
+            exit 1
+          fi
+
+          echo "Required configuration and reconciliation SQL are present."
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Ensure psql client is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          psql --version
+
+      - name: Verify target host and Neon migration-test identity (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsx -e "
+          import fs from 'node:fs';
+          import { PostgresNodeAdapter } from './server/postgresAdapter.js';
+          import { validateMigrationTarget, verifyConnectedDatabaseIdentity } from './scripts/run-migrations.js';
+          import { redactSensitiveText } from './server/redaction.js';
+          (async () => {
+            const target = validateMigrationTarget(process.env);
+            if (!target.databaseName || /[\r\n]/.test(target.databaseName)) {
+              throw new Error('Invalid target database name.');
+            }
+            const adapter = new PostgresNodeAdapter({
+              connectionString: target.connectionString,
+              nodeEnv: 'production',
+              env: process.env,
+            });
+            try {
+              const client = await adapter.getPool().connect();
+              try {
+                const identity = await verifyConnectedDatabaseIdentity(client, target, process.env);
+                console.log('Verified target database:', identity.databaseName, 'schema:', identity.schemaName);
+              } finally {
+                client.release();
+              }
+            } finally {
+              await adapter.close();
+            }
+            if (process.env.GITHUB_ENV) {
+              fs.appendFileSync(process.env.GITHUB_ENV, 'TARGET_DB_NAME=' + target.databaseName + '\n');
+            }
+          })().catch((err) => {
+            console.error(redactSensitiveText(err instanceof Error ? err.message : 'Target verification failed.'));
+            process.exit(1);
+          });
+          "
+
+      - name: Execute guarded 011/012 tenant constraint reconciliation
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v expected_db="$TARGET_DB_NAME" \
+            -v expected_neon_branch_id="$VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID" \
+            -v confirm_reconcile="RECONCILE_011_012_TENANT_CONSTRAINTS" \
+            -f db/maintenance/reconcile_011_012_tenant_constraints.sql
+
+      - name: Reconciliation completed
+        if: success()
+        run: |
+          echo "VERIQ 011/012 tenant constraint reconciliation completed cleanly."
+          echo "Next step: run VERIQ Database Migration workflow to apply 013 and 015."
