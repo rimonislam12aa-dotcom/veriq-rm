@@ -22,6 +22,7 @@ import {
   translateInvestigationReport,
 } from './server/investigator.js';
 import { createHistoryRouter } from './server/historyRoutes.js';
+import { logStructured } from './server/logger.js';
 import {
   createHistoryStore,
   HistorySqliteStore,
@@ -91,6 +92,22 @@ import {
   createUnifiedVerificationWorkflow,
   type UnifiedVerificationWorkflow,
 } from './server/services/unifiedWorkflow.js';
+import {
+  createOrganizationMembershipService,
+  type OrganizationMembershipService,
+} from './server/services/organizationMembershipService.js';
+import {
+  createUserAuthService,
+  type UserAuthService,
+} from './server/services/userAuthService.js';
+import {
+  createUserIdentityStore,
+  type UserIdentityStore,
+} from './server/services/userIdentityStore.js';
+import {
+  createUserApiKeysRouter,
+  createUserAuthRouter,
+} from './server/services/api/userApiKeyRoutes.js';
 import { createSessionRouter } from './server/sessionRoutes.js';
 import { createThreadRouter } from './server/threadRoutes.js';
 import { createThreadStore, type ThreadStore } from './server/threadStore.js';
@@ -155,6 +172,12 @@ export interface CreateVeriqAppOptions {
   apiControlPlanePostgresAdapter?: PostgresNodeAdapter;
   /** Override whether gateway role identity verification runs before gateway queries (defaults to true for env-configured DSNs). */
   enforceApiGatewayRoleVerification?: boolean;
+  /** Override whether control-plane role identity verification runs before queries (defaults to true for env-configured DSNs). */
+  enforceControlPlaneRoleVerification?: boolean;
+  userIdentityStore?: UserIdentityStore;
+  userAuthService?: UserAuthService;
+  organizationMembershipService?: OrganizationMembershipService;
+  allowAdminCredentialManagement?: boolean;
   apiAuthService?: ApiKeyAuthService;
   tenantEvidenceStore?: TenantEvidenceStore;
   tenantRateLimiter?: TenantRateLimiter;
@@ -338,6 +361,37 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       getEnv,
     });
 
+  const userIdentityStore =
+    options?.userIdentityStore ??
+    createUserIdentityStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
+      // or options.apiGatewayPostgresAdapter (VERIQ_API_GATEWAY_DATABASE_URL).
+      controlPlaneAdapter: options?.apiControlPlanePostgresAdapter,
+      enforceControlPlaneRoleVerification: options?.enforceControlPlaneRoleVerification,
+      getEnv,
+    });
+
+  const userAuthService =
+    options?.userAuthService ??
+    createUserAuthService({
+      store: userIdentityStore,
+      getEnv,
+      loginRateLimitMax: options?.loginRateLimitMax,
+      lockoutMaxAttempts: options?.lockoutMaxAttempts,
+    });
+
+  const organizationMembershipService =
+    options?.organizationMembershipService ??
+    createOrganizationMembershipService({
+      store: userIdentityStore,
+      allowAdminCredentialManagement: options?.allowAdminCredentialManagement ?? false,
+    });
+
   const usePostgresApiRuntime = Boolean(
     options?.apiGatewayPostgresAdapter ||
       (env.VERIQ_API_GATEWAY_DATABASE_URL ?? '').trim()
@@ -404,24 +458,78 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         : undefined
     );
 
+  let usedGlobalPostgresAdapter = false;
   let runtimeClosePromise: Promise<void> | null = null;
   const closeRuntimeResources = (): Promise<void> => {
     if (runtimeClosePromise) {
       return runtimeClosePromise;
     }
     runtimeClosePromise = (async () => {
-      const closers: Array<Promise<unknown>> = [];
+      const errors: unknown[] = [];
+      const phase1Closers: Array<Promise<unknown>> = [];
+
       if (!options?.tenantRateLimiter) {
-        closers.push(Promise.resolve(tenantRateLimiter.close()).catch(() => {}));
-      } else if (pgRateLimitBackend) {
-        closers.push(Promise.resolve(pgRateLimitBackend.close()).catch(() => {}));
+        phase1Closers.push(Promise.resolve().then(() => tenantRateLimiter.close()));
       }
+
       if (!options?.usageMeter) {
-        closers.push(Promise.resolve(usageMeter.close()).catch(() => {}));
-      } else if (pgUsageMeterBackend) {
-        closers.push(Promise.resolve(pgUsageMeterBackend.close()).catch(() => {}));
+        phase1Closers.push(Promise.resolve().then(() => usageMeter.close()));
       }
-      await Promise.all(closers);
+
+      if (!options?.idempotencyStore && typeof idempotencyStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => idempotencyStore.close!()));
+      }
+      if (!options?.jobStore && typeof jobStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => jobStore.close!()));
+      }
+      if (!options?.durableEventStore && typeof durableEventStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => durableEventStore.close!()));
+      }
+      if (!options?.threadStore && typeof threadStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => threadStore.close!()));
+      }
+      if (!options?.apiCredentialStore && typeof apiCredentialStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => apiCredentialStore.close!()));
+      }
+      if (!options?.tenantEvidenceStore && typeof tenantEvidenceStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => tenantEvidenceStore.close!()));
+      }
+      if (!options?.userIdentityStore && typeof userIdentityStore.close === 'function') {
+        phase1Closers.push(Promise.resolve().then(() => userIdentityStore.close!()));
+      }
+
+      const phase1Results = await Promise.allSettled(phase1Closers);
+      for (const res of phase1Results) {
+        if (res.status === 'rejected') {
+          errors.push(res.reason);
+        }
+      }
+
+      // Close primary backing stores after dependent stores sharing SQLite/pools finish draining
+      const phase2Closers: Array<Promise<unknown>> = [
+        Promise.resolve().then(() => store.close()),
+      ];
+      if (!options?.historyStore) {
+        phase2Closers.push(Promise.resolve().then(() => historyStore.close()));
+      }
+      if (usedGlobalPostgresAdapter && !options?.postgresAdapter) {
+        phase2Closers.push(
+          import('./server/postgresAdapter.js').then((mod) =>
+            mod.closeGlobalPostgresAdapter()
+          )
+        );
+      }
+
+      const phase2Results = await Promise.allSettled(phase2Closers);
+      for (const res of phase2Results) {
+        if (res.status === 'rejected') {
+          errors.push(res.reason);
+        }
+      }
+
+      if (errors.length > 0) {
+        throw new Error(`One or more runtime resources failed to close cleanly (${errors.length}).`);
+      }
     })();
     return runtimeClosePromise;
   };
@@ -506,6 +614,9 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       usageMeter,
       runSearch: runSearchFn,
       runInvestigate: runInvestigateFn,
+      onBeforeDrain: () => {
+        pgRateLimitBackend?.stopBucketCleanupLoop();
+      },
       onShutdownCleanup: closeRuntimeResources,
       getEnv,
     });
@@ -515,6 +626,9 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   app.set('trust proxy', resolveTrustProxySetting(env));
 
   app.use(createHelmetMiddleware(getEnv));
+  if (typeof apiOrchestrator.createShutdownGateMiddleware === 'function') {
+    app.use(apiOrchestrator.createShutdownGateMiddleware());
+  }
 
   const apiRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
   const heavyEndpointLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
@@ -531,10 +645,51 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   );
   app.use('/api', (req, res, next) => apiRateLimiter.middleware(req, res, next));
   app.use('/api/admin', express.json({ limit: '64kb' }));
+  app.use('/api/auth', express.json({ limit: '64kb' }));
+  app.use('/api/me', express.json({ limit: '64kb' }));
   app.use(express.json({ limit: '2mb' }));
 
-  // Authoritative operational health & non-secret configuration status endpoint
-  app.get('/api/health', async (_req, res) => {
+  const runBoundedProbe = async (
+    fn: () => boolean | Promise<boolean>,
+    timeoutMs = 2500
+  ): Promise<boolean> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve()
+          .then(fn)
+          .then(Boolean)
+          .catch(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  // Liveness endpoint: fast, never touches database dependencies
+  app.get('/api/health/live', (_req, res) => {
+    if (typeof apiOrchestrator.isTerminating === 'function' && apiOrchestrator.isTerminating()) {
+      res.setHeader('Connection', 'close');
+      res.status(503).json({
+        ok: false,
+        status: 'shutting_down',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+    res.status(200).json({
+      ok: true,
+      status: 'alive',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Shared bounded readiness evaluator (zero secrets, DSNs, or stack traces)
+  const evaluateHealthSnapshot = async () => {
     const liveEnv = getEnv();
     const liveStatus = validateSecurityEnvironment({ ...liveEnv, STRICT_ENV_VALIDATION: 'false' });
     const corpusConfig = resolveCorpusBackendConfiguration(liveEnv);
@@ -547,12 +702,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     }
     const postgresConfigured = Boolean(options?.postgresAdapter) || (Boolean(pgDsn) && !pgDsn.includes('CHANGE_ME'));
 
-    let adminStoreHealthy = false;
-    try {
-      adminStoreHealthy = await store.healthCheck();
-    } catch {
-      adminStoreHealthy = false;
-    }
+    const adminStoreHealthy = await runBoundedProbe(() => store.healthCheck());
 
     let postgresHealthy: boolean | null = null;
     let corpusHealthy = corpusConfig.valid;
@@ -571,17 +721,11 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
         corpusHealthy = false;
         dbMessage = 'PostgreSQL backend selected but DATABASE_URL (or PGHOST/PGDATABASE) is not configured';
       } else if (options?.postgresAdapter) {
-        try {
-          const healthy = await options.postgresAdapter.healthCheck();
-          postgresHealthy = healthy;
-          corpusHealthy = healthy;
-          if (!healthy) {
-            dbMessage = 'PostgreSQL health check query failed';
-          }
-        } catch {
-          postgresHealthy = false;
-          corpusHealthy = false;
-          dbMessage = 'PostgreSQL configuration or connection error';
+        const healthy = await runBoundedProbe(() => options.postgresAdapter!.healthCheck());
+        postgresHealthy = healthy;
+        corpusHealthy = healthy;
+        if (!healthy) {
+          dbMessage = 'PostgreSQL health check query failed';
         }
       } else {
         try {
@@ -592,8 +736,11 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
           const pgAdapter = usesDefaultPrimaryEnv
             ? getPostgresAdapter()
             : new PostgresNodeAdapter({ connectionString: pgDsn, env: liveEnv });
+          if (usesDefaultPrimaryEnv) {
+            usedGlobalPostgresAdapter = true;
+          }
           try {
-            const healthy = await pgAdapter.healthCheck();
+            const healthy = await runBoundedProbe(() => pgAdapter.healthCheck());
             postgresHealthy = healthy;
             corpusHealthy = healthy;
             if (!healthy) {
@@ -632,6 +779,55 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     }
 
     const overallHealthy = corpusConfig.valid && adminStoreHealthy && corpusHealthy;
+    return { liveEnv, liveStatus, corpusConfig, postgresConfigured, postgresHealthy, corpusHealthy, adminStoreHealthy, overallHealthy, dbMessage };
+  };
+
+  // Readiness endpoint: bounded dependency probe with minimal redacted response
+  app.get('/api/health/ready', async (_req, res) => {
+    try {
+      const snap = await apiOrchestrator.trackBackgroundWork(evaluateHealthSnapshot());
+      res.status(snap.overallHealthy ? 200 : 503).json({
+        ok: snap.overallHealthy,
+        status: snap.overallHealthy ? 'ready' : 'not_ready',
+        corpusHealthy: snap.corpusHealthy,
+        adminStoreHealthy: snap.adminStoreHealthy,
+        postgresHealthy: snap.postgresHealthy,
+        timestamp: new Date().toISOString(),
+      });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        status: 'not_ready',
+        timestamp: new Date().toISOString(),
+      });
+    }
+  });
+
+  // Authoritative operational health & non-secret configuration status endpoint
+  app.get('/api/health', async (_req, res) => {
+    let snap: Awaited<ReturnType<typeof evaluateHealthSnapshot>>;
+    try {
+      snap = await apiOrchestrator.trackBackgroundWork(evaluateHealthSnapshot());
+    } catch {
+      res.status(503).json({
+        ok: false,
+        status: 'degraded',
+        message: 'Health check failed.',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+    const {
+      liveEnv,
+      liveStatus,
+      corpusConfig,
+      postgresConfigured,
+      postgresHealthy,
+      corpusHealthy,
+      adminStoreHealthy,
+      overallHealthy,
+      dbMessage,
+    } = snap;
 
     const searchConfigured =
       liveEnv === process.env
@@ -704,6 +900,24 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       auditService,
       eventService,
       ...options?.adminRouteOptions,
+    })
+  );
+
+  // Batch 4C.3.10: End-user authentication & self-service API key ownership routes
+  // Strictly separate from /api/admin/* (crawler_admin JWT) and anonymous /api/sessions/*.
+  app.use(
+    '/api/auth',
+    createUserAuthRouter({
+      authService: userAuthService,
+    })
+  );
+  app.use(
+    '/api/me',
+    createUserApiKeysRouter({
+      authService: userAuthService,
+      membershipService: organizationMembershipService,
+      store: userIdentityStore,
+      getEnv,
     })
   );
 
@@ -1063,6 +1277,19 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     }
   }
 
+  // Guard unexpected non-API errors so stack traces or internals never leak
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    logStructured('error', 'http.unhandled_error', 'Unhandled HTTP middleware error.', { error: err });
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    res.status(500).json({
+      code: 'INTERNAL_SERVER_ERROR',
+      message: 'An unexpected error occurred.',
+    });
+  });
+
   void secStatus;
   return {
     app,
@@ -1095,20 +1322,84 @@ let signalShutdownRegistered = false;
 async function startServer() {
   const { app, apiOrchestrator, close } = await createVeriqApp({ autoStartJobWorker: true });
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`VERIQ server running on http://0.0.0.0:${PORT}`);
+    logStructured('info', 'server.started', `VERIQ server listening on port ${PORT}.`);
   });
   const shutdown = apiOrchestrator.registerGracefulShutdown(httpServer, {
     onShutdown: close,
   });
   if (!signalShutdownRegistered) {
     signalShutdownRegistered = true;
-    const onSignal = () => {
-      void shutdown().finally(() => {
-        process.exit(0);
+    const rawForceExitMs = Number(process.env.SHUTDOWN_FORCE_EXIT_MS ?? 15_000);
+    const forceExitCapMs = Number.isFinite(rawForceExitMs)
+      ? Math.max(1_000, Math.min(Math.floor(rawForceExitMs), 120_000))
+      : 15_000;
+    let shutdownInFlight: Promise<void> | null = null;
+
+    const executeBoundedShutdown = (reason: string, forceFailureExit: boolean): Promise<void> => {
+      if (shutdownInFlight) {
+        logStructured('warn', 'server.shutdown_repeat', `Ignoring duplicate shutdown trigger (${reason}).`);
+        return shutdownInFlight;
+      }
+      logStructured('info', 'server.shutdown_start', `Starting graceful shutdown (${reason}).`, {
+        context: { forceExitCapMs },
       });
+      shutdownInFlight = (async () => {
+        let capTimer: NodeJS.Timeout | undefined;
+        try {
+          const initialStatus = await shutdown();
+          const finalStatus =
+            initialStatus.state === 'blocked_drain_timeout'
+              ? await Promise.race([
+                  apiOrchestrator.waitForDrainCompletion(),
+                  new Promise<typeof initialStatus>((resolve) => {
+                    capTimer = setTimeout(() => resolve(apiOrchestrator.getShutdownStatus()), forceExitCapMs);
+                    capTimer.unref?.();
+                  }),
+                ])
+              : initialStatus;
+          if (!finalStatus.poolsClosed || finalStatus.state === 'failed' || forceFailureExit) {
+            logStructured('error', 'server.shutdown_incomplete', 'Graceful shutdown ended with incomplete or failed state.', {
+              context: {
+                state: finalStatus.state,
+                poolsClosed: finalStatus.poolsClosed,
+                timedOut: finalStatus.timedOut,
+              },
+            });
+            process.exit(1);
+            return;
+          }
+          logStructured('info', 'server.shutdown_complete', 'Graceful shutdown completed cleanly.', {
+            context: { state: finalStatus.state, timedOut: finalStatus.timedOut },
+          });
+          process.exit(0);
+        } catch (err) {
+          logStructured('error', 'server.shutdown_error', 'Graceful shutdown threw an error.', { error: err });
+          process.exit(1);
+        } finally {
+          if (capTimer) clearTimeout(capTimer);
+        }
+      })();
+      return shutdownInFlight;
     };
-    process.once('SIGTERM', onSignal);
-    process.once('SIGINT', onSignal);
+
+    process.on('SIGTERM', () => {
+      void executeBoundedShutdown('SIGTERM', false);
+    });
+    process.on('SIGINT', () => {
+      void executeBoundedShutdown('SIGINT', false);
+    });
+    process.on('uncaughtException', (err) => {
+      logStructured('error', 'process.uncaught_exception', 'Uncaught exception detected; terminating safely.', {
+        error: err,
+      });
+      void executeBoundedShutdown('uncaughtException', true);
+    });
+    process.on('unhandledRejection', (reason) => {
+      logStructured('error', 'process.unhandled_rejection', 'Unhandled promise rejection detected; terminating safely.', {
+        error: reason,
+      });
+      void executeBoundedShutdown('unhandledRejection', true);
+    });
   }
 }
 

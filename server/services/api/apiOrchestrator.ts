@@ -125,6 +125,24 @@ import {
   type RequestContext,
 } from './requestContext.js';
 
+export interface ShutdownStatus {
+  state:
+    | 'idle'
+    | 'draining'
+    | 'completed'
+    | 'completed_after_timeout'
+    | 'blocked_drain_timeout'
+    | 'failed';
+  shuttingDown: boolean;
+  timedOut: boolean;
+  poolsClosed: boolean;
+  remainingInFlightAtTimeout: number;
+  activeRequests: number;
+  activeHttpResponses: number;
+  pendingBackgroundWork: number;
+  cleanupError: string | null;
+}
+
 export interface ApiOrchestratorDependencies {
   identityService: IdentityService;
   sessionLifecycle: SessionLifecycleService;
@@ -142,6 +160,7 @@ export interface ApiOrchestratorDependencies {
   usageMeter?: ApiUsageMeter | null;
   runSearch?: typeof runIntelligentWebSearchWithMeta;
   runInvestigate?: typeof runEvidenceInvestigationWithMeta;
+  onBeforeDrain?: () => void | Promise<void>;
   onShutdownCleanup?: () => void | Promise<void>;
   getEnv?: () => NodeJS.ProcessEnv;
 }
@@ -184,11 +203,28 @@ export class ApiOrchestrator {
   public readonly usageMeter: ApiUsageMeter | null;
   private readonly runSearchFn: typeof runIntelligentWebSearchWithMeta;
   private readonly runInvestigateFn: typeof runEvidenceInvestigationWithMeta;
+  private readonly onBeforeDrain?: () => void | Promise<void>;
   private readonly onShutdownCleanup?: () => void | Promise<void>;
   private readonly getEnv: () => NodeJS.ProcessEnv;
   private inFlightRequests = 0;
+  private pendingBackgroundWork = 0;
+  private readonly activeHttpResponses = new Set<Response>();
   private isShuttingDown = false;
-  private shutdownPromise: Promise<void> | null = null;
+  private shutdownPromise: Promise<ShutdownStatus> | null = null;
+  private drainCompletionPromise: Promise<ShutdownStatus> | null = null;
+  private drainWaiters: Array<() => void> = [];
+  private triggerDeferredCleanup: (() => void) | null = null;
+  private shutdownStatus: ShutdownStatus = {
+    state: 'idle',
+    shuttingDown: false,
+    timedOut: false,
+    poolsClosed: false,
+    remainingInFlightAtTimeout: 0,
+    activeRequests: 0,
+    activeHttpResponses: 0,
+    pendingBackgroundWork: 0,
+    cleanupError: null,
+  };
 
   constructor(deps: ApiOrchestratorDependencies) {
     this.identityService = deps.identityService;
@@ -221,16 +257,120 @@ export class ApiOrchestrator {
     this.tenantEvidenceStore = deps.tenantEvidenceStore ?? null;
     this.tenantRateLimiter = deps.tenantRateLimiter ?? null;
     this.usageMeter = deps.usageMeter ?? null;
+    this.onBeforeDrain = deps.onBeforeDrain;
     this.onShutdownCleanup = deps.onShutdownCleanup;
     this.getEnv = deps.getEnv ?? (() => process.env);
   }
 
   public getInFlightCount(): number {
-    return this.inFlightRequests;
+    return this.inFlightRequests + this.activeHttpResponses.size;
+  }
+
+  private getTotalActiveWorkCount(): number {
+    return (
+      this.inFlightRequests +
+      this.activeHttpResponses.size +
+      this.pendingBackgroundWork +
+      (this.tenantRateLimiter?.getPendingWorkCount() ?? 0) +
+      (this.usageMeter?.getPendingWriteCount() ?? 0)
+    );
+  }
+
+  private refreshStatusCounts(): ShutdownStatus {
+    this.shutdownStatus = {
+      ...this.shutdownStatus,
+      activeRequests: this.inFlightRequests,
+      activeHttpResponses: this.activeHttpResponses.size,
+      pendingBackgroundWork:
+        this.pendingBackgroundWork +
+        (this.tenantRateLimiter?.getPendingWorkCount() ?? 0) +
+        (this.usageMeter?.getPendingWriteCount() ?? 0),
+    };
+    return { ...this.shutdownStatus };
+  }
+
+  public notifyDrainProgress(): void {
+    const waiters = this.drainWaiters.splice(0, this.drainWaiters.length);
+    for (const wake of waiters) {
+      wake();
+    }
+    if (this.getTotalActiveWorkCount() === 0 && this.triggerDeferredCleanup) {
+      const trigger = this.triggerDeferredCleanup;
+      this.triggerDeferredCleanup = null;
+      trigger();
+    }
+  }
+
+  public getShutdownStatus(): ShutdownStatus {
+    return this.refreshStatusCounts();
+  }
+
+  public async waitForDrainCompletion(): Promise<ShutdownStatus> {
+    if (this.drainCompletionPromise) {
+      return this.drainCompletionPromise;
+    }
+    if (this.shutdownPromise) {
+      const status = await this.shutdownPromise;
+      if (this.drainCompletionPromise) {
+        return this.drainCompletionPromise;
+      }
+      return status;
+    }
+    return this.getShutdownStatus();
+  }
+
+  public trackBackgroundWork<T>(promise: Promise<T>): Promise<T> {
+    this.pendingBackgroundWork += 1;
+    return promise.finally(() => {
+      this.pendingBackgroundWork = Math.max(0, this.pendingBackgroundWork - 1);
+      this.notifyDrainProgress();
+    });
   }
 
   public isTerminating(): boolean {
     return this.isShuttingDown;
+  }
+
+  /**
+   * Express middleware mounted before DB-backed routes/middleware.
+   * When shutdown is active, immediately rejects new requests with HTTP 503 and
+   * `Connection: close` without invoking downstream handlers or counting rejected
+   * requests as in-flight.
+   */
+  public createShutdownGateMiddleware() {
+    return (_req: Request, res: Response, next: NextFunction): void => {
+      if (this.isShuttingDown) {
+        res.setHeader('Connection', 'close');
+        sendError(
+          res,
+          new ServiceUnavailableError(
+            'Server is shutting down and cannot accept new requests.',
+            {
+              code: 'SERVER_SHUTTING_DOWN',
+              retryAfterSec: 5,
+            }
+          )
+        );
+        return;
+      }
+
+      if (!this.activeHttpResponses.has(res)) {
+        this.activeHttpResponses.add(res);
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          queueMicrotask(() => {
+            this.activeHttpResponses.delete(res);
+            this.notifyDrainProgress();
+          });
+        };
+        res.once('finish', release);
+        res.once('close', release);
+      }
+
+      next();
+    };
   }
 
   public getEnvProvider(): () => NodeJS.ProcessEnv {
@@ -243,6 +383,7 @@ export class ApiOrchestrator {
 
   private decrementInFlight(): void {
     this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+    this.notifyDrainProgress();
   }
 
   /**
@@ -1589,57 +1730,215 @@ export class ApiOrchestrator {
   }
 
   /**
-   * Registers a graceful shutdown hook that halts job queues, drains active requests,
-   * flushes events, and closes listeners safely.
+   * Registers an idempotent graceful shutdown hook enforcing strict ordering:
+   * 1. Atomically mark `isShuttingDown = true` (middleware immediately returns 503 + Connection: close).
+   * 2. Immediately call `server.close()` to stop accepting new HTTP connections.
+   * 3. Stop recurring bucket cleanup scheduling before draining begins.
+   * 4. Stop background job workers & close only idle keep-alive sockets.
+   * 5. Drain accepted in-flight requests and pending lease-release / usage-meter work up to `timeoutMs`.
+   *    - NEVER closes owned PostgreSQL pools while active accepted requests or transactions remain.
+   *    - If `timeoutMs` expires with active work still running, retains all owned pools open,
+   *      reports `state: 'blocked_drain_timeout'` (`poolsClosed: false`), and closes owned pools
+   *      automatically only once the remaining active work finishes (`waitForDrainCompletion()`).
+   * 6. Await active cleanup & close only owned PostgreSQL adapters/pools (`onShutdownCleanup` / `onShutdown`).
+   * 7. Close remaining idle keep-alive connections and await HTTP server closure.
    */
   public registerGracefulShutdown(
-    server: { close: (cb?: (err?: Error) => void) => void },
+    server: {
+      close: (cb?: (err?: Error) => void) => void;
+      closeIdleConnections?: () => void;
+    },
     options?: {
       timeoutMs?: number;
       onShutdown?: () => Promise<void>;
     }
-  ): () => Promise<void> {
-    const timeoutMs = options?.timeoutMs ?? 10_000;
+  ): () => Promise<ShutdownStatus> {
+    const timeoutMs = Math.max(0, options?.timeoutMs ?? 10_000);
 
-    return (): Promise<void> => {
+    return (): Promise<ShutdownStatus> => {
       if (this.shutdownPromise) {
         return this.shutdownPromise;
       }
-      this.isShuttingDown = true;
 
-      this.shutdownPromise = (async () => {
+      // 1. Atomically mark shutting down before yielding to the event loop
+      this.isShuttingDown = true;
+      this.shutdownStatus = {
+        ...this.shutdownStatus,
+        state: 'draining',
+        shuttingDown: true,
+        timedOut: false,
+        poolsClosed: false,
+        remainingInFlightAtTimeout: 0,
+        cleanupError: null,
+      };
+
+      // 2. Immediately stop accepting new HTTP connections (awaited after drain)
+      const serverClosePromise = new Promise<void>((resolve) => {
         try {
-          await this.jobService.stopWorker();
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+
+      let finalizeCleanupPromise: Promise<ShutdownStatus> | null = null;
+      const runFinalCleanupOnce = (timedOut: boolean): Promise<ShutdownStatus> => {
+        if (finalizeCleanupPromise) {
+          return finalizeCleanupPromise;
+        }
+        finalizeCleanupPromise = (async (): Promise<ShutdownStatus> => {
+          let cleanupError: string | null = null;
+
+          if (this.onShutdownCleanup) {
+            try {
+              await this.onShutdownCleanup();
+            } catch (err) {
+              cleanupError = err instanceof Error ? err.message : 'Shutdown cleanup failed.';
+            }
+          }
+
+          if (options?.onShutdown) {
+            try {
+              await options.onShutdown();
+            } catch (err) {
+              cleanupError =
+                cleanupError ??
+                (err instanceof Error ? err.message : 'Shutdown hook failed.');
+            }
+          }
+
+          // Close any now-idle keep-alive sockets safely after accepted requests complete
+          try {
+            server.closeIdleConnections?.();
+          } catch {
+            // Ignore if unsupported
+          }
+
+          if (this.getTotalActiveWorkCount() === 0) {
+            await serverClosePromise;
+          } else {
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              await Promise.race([
+                serverClosePromise,
+                new Promise<void>((r) => {
+                  timer = setTimeout(r, 25);
+                  timer.unref?.();
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+
+          this.shutdownStatus = {
+            ...this.shutdownStatus,
+            state: cleanupError
+              ? 'failed'
+              : timedOut
+                ? 'completed_after_timeout'
+                : 'completed',
+            shuttingDown: true,
+            timedOut,
+            poolsClosed: cleanupError === null,
+            cleanupError,
+          };
+          return this.refreshStatusCounts();
+        })();
+        return finalizeCleanupPromise;
+      };
+
+      let resolveCompletion!: (status: ShutdownStatus) => void;
+      this.drainCompletionPromise = new Promise<ShutdownStatus>((resolve) => {
+        resolveCompletion = resolve;
+      });
+
+      this.shutdownPromise = (async (): Promise<ShutdownStatus> => {
+        // 3. Stop recurring bucket cleanup scheduling before draining begins
+        try {
+          this.tenantRateLimiter?.stopCleanupLoop();
+        } catch {
+          // Ignore cleanup loop stop errors
+        }
+        if (this.onBeforeDrain) {
+          try {
+            await this.onBeforeDrain();
+          } catch {
+            // Suppress pre-drain hook errors
+          }
+        }
+
+        // 4. Stop background worker polling immediately and track active job drain under bounded deadline
+        try {
+          if (
+            typeof this.jobService.stopWorkerPolling === 'function' &&
+            typeof this.jobService.getActiveWorkerTaskCount === 'function' &&
+            this.jobService.getActiveWorkerTaskCount() > 0 &&
+            typeof this.jobService.drainWorker === 'function'
+          ) {
+            this.jobService.stopWorkerPolling();
+            void this.trackBackgroundWork(this.jobService.drainWorker());
+          } else {
+            await this.jobService.stopWorker();
+          }
         } catch {
           // Ignore job worker stop failures
         }
+        try {
+          server.closeIdleConnections?.();
+        } catch {
+          // Ignore if unsupported
+        }
 
-        // Allow in-flight requests to complete up to timeoutMs
+        // 5. Drain already accepted in-flight requests + tracked DB cleanup within bounded timeout
         const deadline = Date.now() + timeoutMs;
-        while (this.inFlightRequests > 0 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-
-        // Release owned distributed runtime loops and DB pools after requests drain
-        if (this.onShutdownCleanup) {
-          try {
-            await this.onShutdownCleanup();
-          } catch {
-            // Suppress runtime cleanup errors
+        while (this.getTotalActiveWorkCount() > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            break;
           }
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              this.drainWaiters.push(resolve);
+            }),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, Math.min(25, remaining));
+            }),
+          ]);
         }
 
-        if (options?.onShutdown) {
-          try {
-            await options.onShutdown();
-          } catch {
-            // Suppress onShutdown errors
-          }
+        // If all active requests & tracked subsystem work finished cleanly, close owned pools now
+        if (this.getTotalActiveWorkCount() === 0) {
+          const finalStatus = await runFinalCleanupOnce(false);
+          resolveCompletion(finalStatus);
+          return finalStatus;
         }
 
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        });
+        // Bounded drain timeout expired while active requests/DB work remain open.
+        // CRITICAL: Retain all required owned pools open until active requests finish!
+        const remainingCount = this.getTotalActiveWorkCount();
+        this.shutdownStatus = {
+          ...this.shutdownStatus,
+          state: 'blocked_drain_timeout',
+          shuttingDown: true,
+          timedOut: true,
+          poolsClosed: false,
+          remainingInFlightAtTimeout: remainingCount,
+          cleanupError: null,
+        };
+
+        this.triggerDeferredCleanup = () => {
+          void runFinalCleanupOnce(true).then(resolveCompletion);
+        };
+        // Re-check immediately in case final work settled between check and hook installation
+        if (this.getTotalActiveWorkCount() === 0 && this.triggerDeferredCleanup) {
+          const trigger = this.triggerDeferredCleanup;
+          this.triggerDeferredCleanup = null;
+          trigger();
+          return this.drainCompletionPromise!;
+        }
+
+        return this.refreshStatusCounts();
       })();
 
       return this.shutdownPromise;
@@ -1648,13 +1947,16 @@ export class ApiOrchestrator {
 }
 
 export function registerGracefulShutdown(
-  server: { close: (cb?: (err?: Error) => void) => void },
+  server: {
+    close: (cb?: (err?: Error) => void) => void;
+    closeIdleConnections?: () => void;
+  },
   options: {
     orchestrator: ApiOrchestrator;
     timeoutMs?: number;
     onShutdown?: () => Promise<void>;
   }
-): () => Promise<void> {
+): () => Promise<ShutdownStatus> {
   return options.orchestrator.registerGracefulShutdown(server, options);
 }
 
@@ -1676,6 +1978,9 @@ export function createOrchestratedApiRouter(
   const getEnv = options?.getEnv ?? orchestrator.getEnvProvider();
   const heavyLimiter =
     options?.heavyLimiter ?? createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
+
+  // 0. Shutdown gate MUST execute before session/auth/DB-backed middleware
+  router.use(orchestrator.createShutdownGateMiddleware());
 
   // 1. Mount RequestContext middleware
   router.use(
@@ -1719,6 +2024,9 @@ export function createOrchestratedApiRouter(
           durationMs: ctx.getDurationMs(),
           ...(eventIdempotencyKey ? { eventIdempotencyKey } : {}),
         });
+        if (meter.getPendingWriteCount() > 0) {
+          void orchestrator.trackBackgroundWork(meter.waitForPendingWrites());
+        }
       });
       next();
     });
@@ -1727,7 +2035,16 @@ export function createOrchestratedApiRouter(
   const heavyOrTenantLimiter = (req: Request, res: Response, next: NextFunction): void => {
     const ctx = getRequestContext(req);
     if (ctx?.apiPrincipal && orchestrator.tenantRateLimiter) {
-      orchestrator.tenantRateLimiter.middleware()(req, res, next);
+      const limiter = orchestrator.tenantRateLimiter;
+      limiter.middleware(undefined, {
+        onReleaseTriggered: () => {
+          if (limiter.getPendingWorkCount() > 0) {
+            void orchestrator.trackBackgroundWork(limiter.waitForPendingWork());
+          } else {
+            orchestrator.notifyDrainProgress();
+          }
+        },
+      })(req, res, next);
       return;
     }
     heavyLimiter.middleware(req, res, next);

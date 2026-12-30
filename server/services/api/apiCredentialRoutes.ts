@@ -7,7 +7,7 @@ import type { AuditService } from '../auditService.js';
 import type { EventService } from '../eventService.js';
 import { isValidUuid } from '../idGenerator.js';
 import { API_SCOPES } from './apiAuth.js';
-import { ForbiddenError, ValidationError } from './apiError.js';
+import { ForbiddenError, NotFoundError, ServiceUnavailableError, ValidationError } from './apiError.js';
 import { sendError, sendSuccess } from './apiResponse.js';
 import type { ApiUsageMeter } from './apiRateLimit.js';
 import {
@@ -61,7 +61,9 @@ const RevokeCredentialSchema = z.object({
  * `authenticateAdmin + requireRole('crawler_admin')` (status: PENDING dedicated role).
  */
 export type ApiControlPlanePermission =
+  | 'api:organizations:read'
   | 'api:organizations:create'
+  | 'api:consumers:read'
   | 'api:consumers:create'
   | 'api:credentials:read'
   | 'api:credentials:issue'
@@ -182,6 +184,35 @@ export function createApiCredentialAdminRouter(
     };
   };
 
+  router.get(
+    '/organizations',
+    requireControlPlanePermission('api:organizations:read'),
+    async (req: Request, res: Response) => {
+      const ctx = getRequestContext(req);
+      if (typeof options.credentialStore.listOrganizations !== 'function') {
+        return sendError(
+          res,
+          new ServiceUnavailableError('Listing organizations is not supported by this store.', {
+            code: 'ORGANIZATION_LIST_UNSUPPORTED',
+          }),
+          { ctx }
+        );
+      }
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const limit =
+        rawLimit !== undefined && Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(Math.floor(rawLimit), 200))
+          : 100;
+      try {
+        const organizations = await options.credentialStore.listOrganizations({ limit });
+        res.setHeader('Cache-Control', 'no-store');
+        return sendSuccess(res, { organizations }, { ctx });
+      } catch (err) {
+        return sendError(res, err, { ctx });
+      }
+    }
+  );
+
   router.post(
     '/organizations',
     requireControlPlanePermission('api:organizations:create'),
@@ -211,6 +242,49 @@ export function createApiCredentialAdminRouter(
       return sendError(res, err, { ctx });
     }
   });
+
+  router.get(
+    '/organizations/:organizationId/consumers',
+    requireControlPlanePermission('api:consumers:read'),
+    async (req: Request, res: Response) => {
+      const ctx = getRequestContext(req);
+      if (!UuidParamSchema.safeParse(req.params.organizationId).success) {
+        return sendError(
+          res,
+          new ValidationError('Invalid organizationId.', { code: 'INVALID_ORGANIZATION_ID' }),
+          { ctx }
+        );
+      }
+      if (typeof options.credentialStore.listConsumers !== 'function') {
+        return sendError(
+          res,
+          new ServiceUnavailableError('Listing consumers is not supported by this store.', {
+            code: 'CONSUMER_LIST_UNSUPPORTED',
+          }),
+          { ctx }
+        );
+      }
+      const environment =
+        req.query.environment === 'live' || req.query.environment === 'test'
+          ? req.query.environment
+          : undefined;
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const limit =
+        rawLimit !== undefined && Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(Math.floor(rawLimit), 200))
+          : 100;
+      try {
+        const consumers = await options.credentialStore.listConsumers(req.params.organizationId, {
+          environment,
+          limit,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        return sendSuccess(res, { consumers }, { ctx });
+      } catch (err) {
+        return sendError(res, err, { ctx });
+      }
+    }
+  );
 
   router.post(
     '/organizations/:organizationId/consumers',
@@ -275,11 +349,51 @@ export function createApiCredentialAdminRouter(
         req.params.organizationId,
         { consumerId, environment }
       );
+      res.setHeader('Cache-Control', 'no-store');
       return sendSuccess(res, { credentials }, { ctx });
     } catch (err) {
       return sendError(res, err, { ctx });
     }
   });
+
+  router.get(
+    '/organizations/:organizationId/credentials/:credentialId',
+    requireControlPlanePermission('api:credentials:read'),
+    async (req: Request, res: Response) => {
+      const ctx = getRequestContext(req);
+      if (
+        !UuidParamSchema.safeParse(req.params.organizationId).success ||
+        !UuidParamSchema.safeParse(req.params.credentialId).success
+      ) {
+        return sendError(
+          res,
+          new ValidationError('Invalid organizationId or credentialId.', {
+            code: 'INVALID_IDENTIFIER',
+          }),
+          { ctx }
+        );
+      }
+      try {
+        const credential = await options.credentialStore.getCredentialById(
+          req.params.organizationId,
+          req.params.credentialId
+        );
+        if (!credential) {
+          return sendError(
+            res,
+            new NotFoundError('API credential not found for this organization.', {
+              code: 'CREDENTIAL_NOT_FOUND',
+            }),
+            { ctx }
+          );
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        return sendSuccess(res, { credential }, { ctx });
+      } catch (err) {
+        return sendError(res, err, { ctx });
+      }
+    }
+  );
 
   router.post(
     '/organizations/:organizationId/credentials',
@@ -467,6 +581,7 @@ export function createApiCredentialAdminRouter(
             lastRequestAt: null,
             billingStatus: 'PENDING' as const,
           };
+      res.setHeader('Cache-Control', 'no-store');
       return sendSuccess(res, summary, { ctx });
     } catch (err) {
       return sendError(res, err, { ctx });

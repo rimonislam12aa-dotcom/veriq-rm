@@ -244,6 +244,7 @@ EXPECTED_MIGRATIONS=(
   "db/migrations/011_external_api_tenants_credentials.sql"
   "db/migrations/012_tenant_scoped_evidence_idempotency_jobs.sql"
   "db/migrations/013_distributed_api_runtime_storage.sql"
+  "db/migrations/015_end_user_identity_and_api_key_ownership.sql"
 )
 for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   if [ ! -f "$expected_mig" ]; then
@@ -260,7 +261,8 @@ for mig in "${MIGRATION_FILES[@]}"; do
   pg_super -d veriq_verify_fresh -f "$mig"
 done
 
-EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012,013"
+# Migration 014 remains reserved/deferred per docs/MIGRATION_014_IDEMPOTENCY_ENVIRONMENT_SPEC.md
+EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012,013,015"
 MIG_VERSIONS="$(pg_super -d veriq_verify_fresh -tAc "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations;")"
 if [ "$MIG_VERSIONS" != "$EXPECTED_MIG_VERSIONS" ]; then
   echo "FAIL: Expected schema_migrations versions '${EXPECTED_MIG_VERSIONS}', got '${MIG_VERSIONS}'" >&2

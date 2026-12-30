@@ -11,6 +11,7 @@ import {
   resolvePhase2SqlitePath,
 } from '../phase2Db.js';
 import {
+  ManagedPostgresStoreLifecycle,
   PostgresConfigurationError,
   PostgresNodeAdapter,
 } from '../postgresAdapter.js';
@@ -79,6 +80,7 @@ export interface BackgroundJobStore {
   readonly backend: HistoryBackend;
   isConfigured(): boolean;
   healthCheck(): Promise<boolean>;
+  close?(): void | Promise<void>;
   enqueueJob(
     input: EnqueueBackgroundJobInput
   ): Promise<{ job: BackgroundJobRecord; deduplicated: boolean }>;
@@ -272,11 +274,14 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
   public readonly backend: 'sqlite' = 'sqlite';
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
 
   constructor(sqlitePathOrDb?: string | DatabaseSync) {
     if (sqlitePathOrDb instanceof DatabaseSync) {
       this.dbPath = ':shared:';
       this.db = sqlitePathOrDb;
+      this.ownsDb = false;
     } else {
       this.dbPath = resolvePhase2SqlitePath(sqlitePathOrDb);
       if (this.dbPath !== ':memory:') {
@@ -286,6 +291,7 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
         timeout: 5000,
         enableForeignKeyConstraints: true,
       });
+      this.ownsDb = true;
       if (this.dbPath !== ':memory:') {
         this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
       }
@@ -294,7 +300,7 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
   }
 
   public isConfigured(): boolean {
-    return true;
+    return !this.closed;
   }
 
   public initialize(): void {
@@ -1129,6 +1135,18 @@ export class SqliteBackgroundJobStore implements BackgroundJobStore {
       .run(ownerOrganizationId.trim().toLowerCase());
     return Number(res.changes ?? 0);
   }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.ownsDb) {
+      try {
+        this.db.close();
+      } catch {
+        // Suppress repeated close errors
+      }
+    }
+  }
 }
 
 export interface PostgresBackgroundJobStoreOptions {
@@ -1140,6 +1158,7 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
   public readonly backend: 'postgres' = 'postgres';
   private readonly injectedAdapter: PostgresNodeAdapter | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
 
@@ -1153,6 +1172,7 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
   }
 
   public isConfigured(): boolean {
+    if (this.lifecycle.isClosed()) return false;
     if (this.injectedAdapter) return true;
     try {
       const env = this.getEnv();
@@ -1168,7 +1188,10 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
   }
 
   private resolveAdapter(): PostgresNodeAdapter {
-    if (this.injectedAdapter) return this.injectedAdapter;
+    this.lifecycle.assertOpen('PostgreSQL background job store has been shut down.');
+    if (this.injectedAdapter) {
+      return this.lifecycle.wrapAdapter(this.injectedAdapter);
+    }
     const env = this.getEnv();
     let dsn: string | null;
     try {
@@ -1187,22 +1210,33 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
     }
     assertHistoryRuntimeDsnRole(dsn, env);
     if (this.ownedAdapter && this.ownedDsn === dsn) {
-      return this.ownedAdapter;
+      return this.lifecycle.wrapAdapter(this.ownedAdapter);
     }
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env });
     this.ownedAdapter = adapter;
     this.ownedDsn = dsn;
-    return adapter;
+    return this.lifecycle.wrapAdapter(adapter);
   }
 
   public async healthCheck(): Promise<boolean> {
-    if (!this.isConfigured()) return false;
+    if (this.lifecycle.isClosed() || !this.isConfigured()) return false;
     try {
       const res = await this.resolveAdapter().query('SELECT 1 AS health;');
       return res.rows[0]?.health === 1;
     } catch {
       return false;
     }
+  }
+
+  public async close(): Promise<void> {
+    return this.lifecycle.drainAndClose(async () => {
+      const adapter = this.ownedAdapter;
+      this.ownedAdapter = null;
+      this.ownedDsn = null;
+      if (adapter) {
+        await adapter.close();
+      }
+    });
   }
 
   public async enqueueJob(
@@ -1936,13 +1970,21 @@ export class InProcessBackgroundJobQueue {
     void this.runSafeBackgroundTick(true);
   }
 
-  public async stop(): Promise<void> {
+  public stopPolling(): void {
     this.running = false;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+  }
+
+  public async stop(): Promise<void> {
+    this.stopPolling();
     await this.drain();
+  }
+
+  public getActiveTaskCount(): number {
+    return this.activeTasks.size;
   }
 
   public async drain(): Promise<void> {

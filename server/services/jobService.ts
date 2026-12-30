@@ -197,6 +197,14 @@ export class BackgroundJobService {
     this.queue.start();
   }
 
+  public stopWorkerPolling(): void {
+    this.queue.stopPolling();
+  }
+
+  public getActiveWorkerTaskCount(): number {
+    return this.queue.getActiveTaskCount();
+  }
+
   public async stopWorker(): Promise<void> {
     await this.queue.stop();
   }

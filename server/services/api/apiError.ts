@@ -4,6 +4,7 @@ import { classifyGeminiError } from '../../gemini.js';
 import { HistoryValidationError } from '../../historyStore.js';
 import { DatabaseNotConfiguredError, JobConflictError } from '../../phase2Db.js';
 import {
+  PostgresAdapterClosedError,
   redactPostgresErrorText,
   SAFE_DOMAIN_TRANSACTION_ERROR,
 } from '../../postgresAdapter.js';
@@ -180,6 +181,17 @@ export function classifyError(err: unknown, uiLanguage: Language = 'en'): ApiErr
     return new ValidationError(err.message, {
       code: err.code || 'HISTORY_VALIDATION_ERROR',
       statusCode: err.status || 400,
+    });
+  }
+
+  // Closed database adapter (shutdown / fail-closed lifecycle boundary)
+  if (err instanceof PostgresAdapterClosedError) {
+    const message =
+      uiLanguage === 'bn'
+        ? 'সার্ভার বন্ধ হচ্ছে বা ডেটাবেজ সংযোগ বন্ধ রয়েছে।'
+        : 'Database connection is closed; request rejected to fail closed.';
+    return new ServiceUnavailableError(message, {
+      code: 'POSTGRES_ADAPTER_CLOSED',
     });
   }
 

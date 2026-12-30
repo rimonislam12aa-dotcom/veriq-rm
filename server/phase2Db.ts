@@ -4,6 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  ManagedPostgresStoreLifecycle,
   PostgresConfigurationError,
   PostgresNodeAdapter,
   isPostgresConfigured,
@@ -316,9 +317,10 @@ export class Phase2SqliteStore {
   public readonly backend: 'sqlite' = 'sqlite';
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private closed = false;
 
   public isConfigured(): boolean {
-    return true;
+    return !this.closed;
   }
 
   constructor(dbPath?: string) {
@@ -865,7 +867,15 @@ export class Phase2SqliteStore {
   }
 
   public close(): void {
-    this.db.close();
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    try {
+      this.db.close();
+    } catch {
+      // Suppress repeated close errors
+    }
   }
 }
 
@@ -935,6 +945,7 @@ export class Phase2PostgresStore {
   public readonly backend: 'postgres' = 'postgres';
   private readonly injectedAdapter: PostgresNodeAdapter | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
 
@@ -944,6 +955,9 @@ export class Phase2PostgresStore {
   }
 
   public isConfigured(): boolean {
+    if (this.lifecycle.isClosed()) {
+      return false;
+    }
     if (this.injectedAdapter) {
       return true;
     }
@@ -951,8 +965,9 @@ export class Phase2PostgresStore {
   }
 
   private resolveAdapter(): PostgresNodeAdapter {
+    this.lifecycle.assertOpen('PostgreSQL store has been shut down.');
     if (this.injectedAdapter) {
-      return this.injectedAdapter;
+      return this.lifecycle.wrapAdapter(this.injectedAdapter);
     }
     const env = this.getEnv();
     let dsn: string | null;
@@ -969,12 +984,12 @@ export class Phase2PostgresStore {
       throw new DatabaseNotConfiguredError();
     }
     if (this.ownedAdapter && this.ownedDsn === dsn) {
-      return this.ownedAdapter;
+      return this.lifecycle.wrapAdapter(this.ownedAdapter);
     }
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env });
     this.ownedAdapter = adapter;
     this.ownedDsn = dsn;
-    return adapter;
+    return this.lifecycle.wrapAdapter(adapter);
   }
 
   public initialize(): void {
@@ -984,7 +999,7 @@ export class Phase2PostgresStore {
   }
 
   public async healthCheck(): Promise<boolean> {
-    if (!this.isConfigured()) {
+    if (this.lifecycle.isClosed() || !this.isConfigured()) {
       return false;
     }
     try {
@@ -1397,11 +1412,14 @@ export class Phase2PostgresStore {
   }
 
   public async close(): Promise<void> {
-    if (this.ownedAdapter) {
-      await this.ownedAdapter.close();
+    return this.lifecycle.drainAndClose(async () => {
+      const adapter = this.ownedAdapter;
       this.ownedAdapter = null;
       this.ownedDsn = null;
-    }
+      if (adapter) {
+        await adapter.close();
+      }
+    });
   }
 }
 

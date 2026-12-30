@@ -8,20 +8,26 @@
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createVeriqApp } from '../server.js';
-import { PostgresNodeAdapter } from '../server/postgresAdapter.js';
+import { PostgresAdapterClosedError, PostgresNodeAdapter } from '../server/postgresAdapter.js';
 import {
   ConflictError,
   createApiCredentialStore,
   createApiIdempotencyStore,
+  createApiKeyAuthService,
   createApiUsageMeter,
+  createPostgresApiUsageMeterBackend,
   createPostgresTenantRateLimitBackend,
   createTenantRateLimiter,
   normalizeUsageEventIdempotencyKey,
   NotFoundError,
+  PostgresApiCredentialStore,
   PostgresApiIdempotencyStore,
+  PostgresApiUsageMeterBackend,
+  PostgresTenantEvidenceStore,
   PostgresTenantRateLimitBackend,
   scopeIdempotencyEndpointForStorage,
   ServiceUnavailableError,
@@ -32,6 +38,9 @@ import {
   SQL_INSERT_CONCURRENCY_LEASE,
   SQL_RELEASE_CONCURRENCY_LEASE,
   SQL_UPSERT_RATE_LIMIT_BUCKET,
+  SqliteApiCredentialStore,
+  SqliteApiIdempotencyStore,
+  SqliteTenantEvidenceStore,
   unscopeIdempotencyEndpoint,
   type ApiCredentialPrincipal,
   type ApiUsageSummary,
@@ -40,7 +49,11 @@ import {
 import { generateUuidV7 } from '../server/services/idGenerator.js';
 import { signAdminToken } from '../server/adminAuth.js';
 import { createApiCredentialAdminRouter } from '../server/services/api/apiCredentialRoutes.js';
-import { Phase2SqliteStore } from '../server/phase2Db.js';
+import { Phase2PostgresStore, Phase2SqliteStore } from '../server/phase2Db.js';
+import { HistoryPostgresStore, HistorySqliteStore } from '../server/historyStore.js';
+import { PostgresThreadStore, SqliteThreadStore } from '../server/threadStore.js';
+import { PostgresBackgroundJobStore, SqliteBackgroundJobStore } from '../server/services/jobQueue.js';
+import { PostgresDurableEventStore, SqliteDurableEventStore } from '../server/services/eventService.js';
 import express from 'express';
 
 const TEST_PEPPER = 'b4c3-test-pepper-at-least-32-chars-long-xxxx!!';
@@ -1321,4 +1334,1772 @@ test('R: PostgresApiIdempotencyStore replays matching-credential legacy row, fai
   assert.equal(pgFresh.outcome, 'acquired');
   assert.equal(insertCalled, true);
 });
+
+async function httpJsonRequest(options: {
+  port: number;
+  method: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+  agent?: http.Agent;
+}): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const payload = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        agent: options.agent,
+        headers: payload
+          ? {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(payload),
+            }
+          : undefined,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (payload) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+const SHUTDOWN_TEST_ENV: NodeJS.ProcessEnv = {
+  ...TEST_ENV,
+  VERIQ_STORAGE_BACKEND: 'sqlite',
+  VERIQ_SQLITE_PATH: ':memory:',
+  GEMINI_API_KEY: 'test-gemini-key',
+  STRICT_ENV_VALIDATION: 'false',
+};
+
+function makeFakeSearchResult(query: string) {
+  return {
+    data: {
+      id: generateUuidV7(),
+      query,
+      responseLanguage: 'en' as const,
+      summary: 'ok',
+      sources: [],
+      searchQueries: [query],
+      createdAt: new Date().toISOString(),
+    },
+    modelUsed: 'gemini-2.5-flash',
+    cacheHit: false,
+    ageSeconds: 0,
+    ttlRemainingSeconds: 300,
+    usedFallback: false,
+  };
+}
+
+function sendHttpOverSocket(options: {
+  socket: net.Socket;
+  method: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+}): Promise<{ statusCode: number; headers: Record<string, string>; body: string }> {
+  return new Promise((resolve, reject) => {
+    const payload = options.body !== undefined ? JSON.stringify(options.body) : '';
+    const headers = [
+      `${options.method} ${options.path} HTTP/1.1`,
+      'Host: 127.0.0.1',
+      'Connection: keep-alive',
+      ...(payload
+        ? ['Content-Type: application/json', `Content-Length: ${Buffer.byteLength(payload)}`]
+        : []),
+      '',
+      payload,
+    ].join('\r\n');
+
+    let buffer = Buffer.alloc(0);
+    const cleanup = () => {
+      options.socket.off('data', onData);
+      options.socket.off('error', onError);
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const tryParse = (): boolean => {
+      const headerEnd = buffer.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return false;
+      const rawHeaders = buffer.subarray(0, headerEnd).toString('utf8');
+      const lines = rawHeaders.split('\r\n');
+      const statusMatch = lines[0]?.match(/^HTTP\/\d\.\d\s+(\d+)/);
+      const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+      const parsedHeaders: Record<string, string> = {};
+      for (const line of lines.slice(1)) {
+        const sep = line.indexOf(':');
+        if (sep > 0) {
+          parsedHeaders[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim();
+        }
+      }
+
+      const rest = buffer.subarray(headerEnd + 4);
+      const contentLen = parsedHeaders['content-length']
+        ? Number(parsedHeaders['content-length'])
+        : undefined;
+      if (contentLen !== undefined && Number.isFinite(contentLen)) {
+        if (rest.length < contentLen) return false;
+        const body = rest.subarray(0, contentLen).toString('utf8');
+        cleanup();
+        resolve({ statusCode, headers: parsedHeaders, body });
+        return true;
+      }
+
+      if (parsedHeaders['transfer-encoding']?.toLowerCase().includes('chunked')) {
+        const decoded: Buffer[] = [];
+        let cursor = 0;
+        while (cursor < rest.length) {
+          const lineEnd = rest.indexOf('\r\n', cursor);
+          if (lineEnd === -1) return false;
+          const sizeHex = rest.subarray(cursor, lineEnd).toString('utf8').split(';')[0]?.trim();
+          const chunkSize = Number.parseInt(sizeHex || '', 16);
+          if (!Number.isFinite(chunkSize)) return false;
+          cursor = lineEnd + 2;
+          if (chunkSize === 0) {
+            if (rest.length < cursor + 2) return false;
+            cleanup();
+            resolve({ statusCode, headers: parsedHeaders, body: Buffer.concat(decoded).toString('utf8') });
+            return true;
+          }
+          if (rest.length < cursor + chunkSize + 2) return false;
+          decoded.push(rest.subarray(cursor, cursor + chunkSize));
+          cursor += chunkSize + 2;
+        }
+        return false;
+      }
+
+      return false;
+    };
+    const onData = (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      tryParse();
+    };
+    options.socket.on('data', onData);
+    options.socket.on('error', onError);
+    options.socket.write(headers);
+  });
+}
+
+function beginHalfSentHttpOverSocket(options: {
+  socket: net.Socket;
+  method: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+}): () => Promise<{ statusCode: number; headers: Record<string, string>; body: string }> {
+  const payload = options.body !== undefined ? JSON.stringify(options.body) : '';
+  const headPart = `${options.method} ${options.path} HTTP/1.1\r\n`;
+  const restPart = [
+    'Host: 127.0.0.1',
+    'Connection: close',
+    ...(payload
+      ? ['Content-Type: application/json', `Content-Length: ${Buffer.byteLength(payload)}`]
+      : []),
+    '',
+    payload,
+  ].join('\r\n');
+
+  // Sending the request line marks the socket as actively in-flight at TCP/HTTP parser level
+  options.socket.write(headPart);
+
+  return () =>
+    new Promise((resolve, reject) => {
+      let buffer = Buffer.alloc(0);
+      const cleanup = () => {
+        options.socket.off('data', onData);
+        options.socket.off('error', onError);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const tryParse = (): boolean => {
+        const headerEnd = buffer.indexOf('\r\n\r\n');
+        if (headerEnd === -1) return false;
+        const rawHeaders = buffer.subarray(0, headerEnd).toString('utf8');
+        const lines = rawHeaders.split('\r\n');
+        const statusMatch = lines[0]?.match(/^HTTP\/\d\.\d\s+(\d+)/);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+        const parsedHeaders: Record<string, string> = {};
+        for (const line of lines.slice(1)) {
+          const sep = line.indexOf(':');
+          if (sep > 0) {
+            parsedHeaders[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim();
+          }
+        }
+        const rest = buffer.subarray(headerEnd + 4);
+        const contentLen = parsedHeaders['content-length']
+          ? Number(parsedHeaders['content-length'])
+          : undefined;
+        if (contentLen !== undefined && Number.isFinite(contentLen)) {
+          if (rest.length < contentLen) return false;
+          cleanup();
+          resolve({ statusCode, headers: parsedHeaders, body: rest.subarray(0, contentLen).toString('utf8') });
+          return true;
+        }
+        return false;
+      };
+      const onData = (chunk: Buffer) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        tryParse();
+      };
+      options.socket.on('data', onData);
+      options.socket.on('error', onError);
+      options.socket.write(restPart);
+    });
+}
+
+// S (Task 2 Scenario A): New HTTP requests during shutdown get 503 + Connection: close,
+// never touch DB-backed routes/services, and do not increment in-flight count.
+test('S: new HTTP requests arriving during shutdown receive 503 and Connection: close without reaching DB routes or incrementing in-flight count', async () => {
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  let releaseSlow!: () => void;
+  const releaseSlowPromise = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+
+  let searchCallCount = 0;
+  let dbQueryCount = 0;
+
+  const spyAdapter = {
+    query: async () => {
+      dbQueryCount += 1;
+      return { rows: [], rowCount: 0 };
+    },
+    transaction: async <T>(cb: (client: PostgresQueryExecutor) => Promise<T>) => {
+      dbQueryCount += 1;
+      return cb({ query: async () => ({ rows: [], rowCount: 0 }) });
+    },
+    close: async () => {},
+  } as unknown as PostgresNodeAdapter;
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    apiGatewayPostgresAdapter: spyAdapter,
+    enforceApiGatewayRoleVerification: false,
+    getEnv: () => SHUTDOWN_TEST_ENV,
+    runSearch: (async (query: string) => {
+      searchCallCount += 1;
+      if (query === 'slow-inflight-query') {
+        slowStarted();
+        await releaseSlowPromise;
+      }
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const keepAliveSocket = net.connect(port, '127.0.0.1');
+  await new Promise<void>((resolve, reject) => {
+    keepAliveSocket.once('connect', resolve);
+    keepAliveSocket.once('error', reject);
+  });
+
+  let slowResPromise: Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> | null = null;
+  try {
+    const warmupRes = await sendHttpOverSocket({
+      socket: keepAliveSocket,
+      method: 'GET',
+      path: '/api/health',
+    });
+    assert.equal(warmupRes.statusCode, 200);
+    const dbQueriesAfterWarmup = dbQueryCount;
+    const searchCallsBeforeInFlight = searchCallCount;
+
+    slowResPromise = httpJsonRequest({
+      port,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'slow-inflight-query', language: 'en' },
+    });
+    slowResPromise.catch(() => {});
+    await slowStartedPromise;
+    assert.ok(veriq.apiOrchestrator.getInFlightCount() >= 1);
+
+    // Begin sending a second request line just before shutdown begins (not yet dispatched to Express)
+    const finishRejectedRequest = beginHalfSentHttpOverSocket({
+      socket: keepAliveSocket,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'post-shutdown-rejected-query', language: 'en' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, { timeoutMs: 2_000 });
+    const shutdownPromise = shutdown();
+    assert.equal(server.listening, false);
+
+    // New TCP connections are immediately refused by server.close()
+    await assert.rejects(() =>
+      httpJsonRequest({
+        port,
+        method: 'GET',
+        path: '/api/health',
+      })
+    );
+
+    // Completed HTTP request hits createShutdownGateMiddleware() and receives 503 + Connection: close
+    const inFlightBeforeReject = veriq.apiOrchestrator.getInFlightCount();
+    const rejectedRes = await finishRejectedRequest();
+
+    assert.equal(rejectedRes.statusCode, 503);
+    assert.equal(rejectedRes.headers['connection'], 'close');
+    const parsedRejected = JSON.parse(rejectedRes.body);
+    assert.equal(parsedRejected.code, 'SERVER_SHUTTING_DOWN');
+    // Only the initial slow search ran; rejected post-shutdown request never touched search or DB queries
+    assert.equal(searchCallCount, searchCallsBeforeInFlight + 1);
+    assert.equal(dbQueryCount, dbQueriesAfterWarmup);
+    assert.equal(veriq.apiOrchestrator.getInFlightCount(), inFlightBeforeReject);
+
+    releaseSlow();
+    const slowRes = await slowResPromise;
+    assert.equal(slowRes.statusCode, 200);
+    await shutdownPromise;
+    assert.equal(veriq.apiOrchestrator.getInFlightCount(), 0);
+  } finally {
+    releaseSlow();
+    await slowResPromise?.catch(() => {});
+    keepAliveSocket.destroy();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    veriq.historyStore.close();
+    await veriq.store.close();
+  }
+});
+
+// T (Task 2 Scenario B): server.close() is initiated BEFORE request draining starts
+test('T: registerGracefulShutdown initiates server.close() before draining begins and awaits completion after pool close', async () => {
+  const events: string[] = [];
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  let releaseSlow!: () => void;
+  const releaseSlowPromise = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    getEnv: () => SHUTDOWN_TEST_ENV,
+    runSearch: (async (query: string) => {
+      slowStarted();
+      await releaseSlowPromise;
+      events.push('inflight:handler-resolved');
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const rawServer = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => rawServer.listen(0, '127.0.0.1', resolve));
+  const port = (rawServer.address() as { port: number }).port;
+
+  try {
+    const instrumentedServer = {
+      close(cb?: (err?: Error) => void) {
+        events.push('server.close:initiated');
+        rawServer.close((err) => {
+          events.push('server.close:completed');
+          cb?.(err);
+        });
+      },
+      closeIdleConnections() {
+        events.push('server.closeIdleConnections');
+        rawServer.closeIdleConnections?.();
+      },
+    };
+
+    const inflightPromise = httpJsonRequest({
+      port,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'drain-order-check', language: 'en' },
+    });
+    await slowStartedPromise;
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(instrumentedServer, {
+      timeoutMs: 2_000,
+      onShutdown: async () => {
+        events.push('pool:close');
+      },
+    });
+
+    const shutdownPromise = shutdown();
+    // Synchronous initiation happens immediately before request drain finishes
+    assert.equal(events[0], 'server.close:initiated');
+    assert.equal(rawServer.listening, false);
+    assert.equal(events.includes('pool:close'), false);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(events.includes('pool:close'), false);
+
+    releaseSlow();
+    const res = await inflightPromise;
+    assert.equal(res.statusCode, 200);
+    await shutdownPromise;
+
+    const initIdx = events.indexOf('server.close:initiated');
+    const doneIdx = events.indexOf('inflight:handler-resolved');
+    const poolIdx = events.indexOf('pool:close');
+    const closedIdx = events.indexOf('server.close:completed');
+    assert.ok(initIdx >= 0 && doneIdx > initIdx);
+    assert.ok(poolIdx > doneIdx);
+    assert.ok(closedIdx > poolIdx);
+  } finally {
+    releaseSlow();
+    rawServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+    veriq.historyStore.close();
+    await veriq.store.close();
+  }
+});
+
+// U (Task 2 Scenario C) & V (Task 2 Scenario D): Bucket cleanup stops BEFORE draining starts,
+// active requests finish BEFORE owned PostgreSQL pools close.
+test('U & V: bucket cleanup scheduling stops before draining starts, and accepted in-flight requests finish before owned pools close', async () => {
+  const events: string[] = [];
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  let releaseSlow!: () => void;
+  const releaseSlowPromise = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: true,
+    sqlitePath: ':memory:',
+    enforceApiGatewayRoleVerification: false,
+    getEnv: () => ({
+      ...SHUTDOWN_TEST_ENV,
+      VERIQ_API_GATEWAY_DATABASE_URL:
+        'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+    }),
+    runSearch: (async (query: string) => {
+      slowStarted();
+      await releaseSlowPromise;
+      events.push('inflight:request-completed');
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const rlBackend = veriq.tenantRateLimiter.getBackend() as PostgresTenantRateLimitBackend;
+  assert.equal(rlBackend instanceof PostgresTenantRateLimitBackend, true);
+  assert.equal(rlBackend.isBucketCleanupLoopRunning(), true);
+
+  let ownedCloseCalls = 0;
+  const fakeOwnedAdapter = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    transaction: async <T>(cb: (client: PostgresQueryExecutor) => Promise<T>) =>
+      cb({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    close: async () => {
+      ownedCloseCalls += 1;
+      events.push('owned-adapter:close');
+    },
+  } as unknown as PostgresNodeAdapter;
+
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    fakeOwnedAdapter;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq';
+
+  const origStopLoop = rlBackend.stopBucketCleanupLoop.bind(rlBackend);
+  rlBackend.stopBucketCleanupLoop = () => {
+    if (rlBackend.isBucketCleanupLoopRunning()) {
+      events.push('cleanup-loop:stopped');
+    }
+    origStopLoop();
+  };
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    const inflightPromise = httpJsonRequest({
+      port,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'owned-pool-drain-check', language: 'en' },
+    });
+    await slowStartedPromise;
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, { timeoutMs: 2_000 });
+    const shutdownPromise = shutdown();
+
+    // Immediately as shutdown enters pre-drain phase, cleanup loop must already be stopped
+    // while the in-flight request is still open and owned DB pool MUST still be open.
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(rlBackend.isBucketCleanupLoopRunning(), false);
+    assert.equal(ownedCloseCalls, 0);
+    assert.ok(events.includes('cleanup-loop:stopped'));
+
+    releaseSlow();
+    const res = await inflightPromise;
+    assert.equal(res.statusCode, 200);
+    await shutdownPromise;
+
+    assert.equal(ownedCloseCalls, 1);
+    assert.deepEqual(events, [
+      'cleanup-loop:stopped',
+      'inflight:request-completed',
+      'owned-adapter:close',
+    ]);
+  } finally {
+    releaseSlow();
+    rlBackend.stopBucketCleanupLoop();
+    await veriq.jobService.stopWorker();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    veriq.historyStore.close();
+    await veriq.store.close();
+  }
+});
+
+// W (Task 2 Scenario E): Concurrent shutdown calls do not duplicate cleanup or pool closure
+test('W: concurrent shutdown calls run worker stop, cleanup, and owned pool closure exactly once and preserve injected adapter ownership', async () => {
+  let ownedCloseCount = 0;
+  let injectedCloseCount = 0;
+  let workerStopCount = 0;
+  let onShutdownHookCount = 0;
+
+  const fakeOwnedAdapter = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    transaction: async <T>(cb: (client: PostgresQueryExecutor) => Promise<T>) =>
+      cb({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    close: async () => {
+      ownedCloseCount += 1;
+      await new Promise((r) => setTimeout(r, 20));
+    },
+  } as unknown as PostgresNodeAdapter;
+
+  const fakeInjectedAdapter = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    transaction: async <T>(cb: (client: PostgresQueryExecutor) => Promise<T>) =>
+      cb({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    close: async () => {
+      injectedCloseCount += 1;
+    },
+  } as unknown as PostgresNodeAdapter;
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: true,
+    sqlitePath: ':memory:',
+    enforceApiGatewayRoleVerification: false,
+    getEnv: () => ({
+      ...SHUTDOWN_TEST_ENV,
+      VERIQ_API_GATEWAY_DATABASE_URL:
+        'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+    }),
+  });
+
+  const rlBackend = veriq.tenantRateLimiter.getBackend() as PostgresTenantRateLimitBackend;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    fakeOwnedAdapter;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq';
+
+  const origStopWorker = veriq.jobService.stopWorker.bind(veriq.jobService);
+  veriq.jobService.stopWorker = async () => {
+    workerStopCount += 1;
+    return origStopWorker();
+  };
+
+  // Separate injected-adapter backend to ensure injected ownership is never violated
+  const injectedBackend = createPostgresTenantRateLimitBackend({
+    adapter: fakeInjectedAdapter,
+    enforceGatewayRoleVerification: false,
+    getEnv: () => SHUTDOWN_TEST_ENV,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, {
+      timeoutMs: 500,
+      onShutdown: async () => {
+        onShutdownHookCount += 1;
+        await veriq.close();
+        await injectedBackend.close();
+      },
+    });
+
+    await Promise.all([shutdown(), shutdown(), shutdown(), shutdown()]);
+
+    assert.equal(workerStopCount, 1);
+    assert.equal(onShutdownHookCount, 1);
+    assert.equal(ownedCloseCount, 1);
+    assert.equal(injectedCloseCount, 0);
+  } finally {
+    rlBackend.stopBucketCleanupLoop();
+    await veriq.jobService.stopWorker();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    veriq.historyStore.close();
+    await veriq.store.close();
+  }
+});
+
+// X (Batch 4C.3.5 updated): Shutdown drain timeout keeps required owned pools open while
+// active accepted requests are still executing, rejects new requests with 503 + Connection: close,
+// and closes owned pools only after waitForDrainCompletion() observes active work hitting zero.
+test('X: shutdown drain timeout retains required owned pools until accepted requests finish while blocking new requests with 503', async () => {
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  let releaseSlow!: () => void;
+  const releaseSlowPromise = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+
+  let postCloseQueryCount = 0;
+  let searchInvocations = 0;
+  let ownedClosed = false;
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    enforceApiGatewayRoleVerification: false,
+    getEnv: () => ({
+      ...SHUTDOWN_TEST_ENV,
+      VERIQ_API_GATEWAY_DATABASE_URL:
+        'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+    }),
+    runSearch: (async (query: string) => {
+      searchInvocations += 1;
+      if (query === 'stalled-timeout-query') {
+        slowStarted();
+        await releaseSlowPromise;
+      }
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const rlBackend = veriq.tenantRateLimiter.getBackend() as PostgresTenantRateLimitBackend;
+  const fakeOwnedAdapter = {
+    query: async () => {
+      if (ownedClosed) postCloseQueryCount += 1;
+      return { rows: [], rowCount: 0 };
+    },
+    transaction: async <T>(cb: (client: PostgresQueryExecutor) => Promise<T>) => {
+      if (ownedClosed) postCloseQueryCount += 1;
+      return cb({ query: async () => ({ rows: [], rowCount: 0 }) });
+    },
+    close: async () => {
+      ownedClosed = true;
+    },
+  } as unknown as PostgresNodeAdapter;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    fakeOwnedAdapter;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq';
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const keepAliveSocket = net.connect(port, '127.0.0.1');
+  await new Promise<void>((resolve, reject) => {
+    keepAliveSocket.once('connect', resolve);
+    keepAliveSocket.once('error', reject);
+  });
+
+  let stalledReq: Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> | null = null;
+  try {
+    const warmup = await sendHttpOverSocket({
+      socket: keepAliveSocket,
+      method: 'GET',
+      path: '/api/health',
+    });
+    assert.equal(warmup.statusCode, 200);
+
+    stalledReq = httpJsonRequest({
+      port,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'stalled-timeout-query', language: 'en' },
+    });
+    stalledReq.catch(() => {});
+    await slowStartedPromise;
+
+    const finishPostTimeoutReq = beginHalfSentHttpOverSocket({
+      socket: keepAliveSocket,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'after-timeout-query', language: 'en' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, {
+      timeoutMs: 40,
+      onShutdown: async () => {
+        await veriq.close();
+      },
+    });
+    const statusAtTimeout = await shutdown();
+
+    // Batch 4C.3.5: Timeout expired while stalledReq is active -> blocked_drain_timeout & pools STILL OPEN
+    assert.equal(statusAtTimeout.state, 'blocked_drain_timeout');
+    assert.equal(statusAtTimeout.timedOut, true);
+    assert.equal(statusAtTimeout.poolsClosed, false);
+    assert.ok(statusAtTimeout.remainingInFlightAtTimeout >= 1);
+    assert.equal(ownedClosed, false);
+    const searchCallsAtTimeout = searchInvocations;
+
+    // Subsequent HTTP request across active socket MUST get 503 + Connection: close
+    const afterTimeoutRes = await finishPostTimeoutReq();
+    assert.equal(afterTimeoutRes.statusCode, 503);
+    assert.equal(afterTimeoutRes.headers['connection'], 'close');
+    const afterBody = JSON.parse(afterTimeoutRes.body);
+    assert.equal(afterBody.code, 'SERVER_SHUTTING_DOWN');
+    assert.equal(searchInvocations, searchCallsAtTimeout);
+
+    // Accepted stalled request completes cleanly against still-open runtime resources
+    releaseSlow();
+    const stalledRes = await stalledReq;
+    assert.equal(stalledRes.statusCode, 200);
+
+    const finalStatus = await veriq.apiOrchestrator.waitForDrainCompletion();
+    assert.equal(finalStatus.state, 'completed_after_timeout');
+    assert.equal(finalStatus.timedOut, true);
+    assert.equal(finalStatus.poolsClosed, true);
+    assert.equal(ownedClosed, true);
+
+    // Once owned dependencies close after drain completion, direct distributed limiter calls fail closed (503)
+    await assert.rejects(
+      () => veriq.tenantRateLimiter.checkAndAcquireAsync(makePrincipal()),
+      (err: unknown) => err instanceof ServiceUnavailableError && err.statusCode === 503
+    );
+    assert.equal(postCloseQueryCount, 0);
+  } finally {
+    releaseSlow();
+    await stalledReq?.catch(() => {});
+    keepAliveSocket.destroy();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await veriq.close().catch(() => {});
+  }
+});
+
+// =============================================================================
+// BATCH 4C.3.5 REGRESSION SUITE — Scenarios A through J
+// =============================================================================
+
+function createSpyOwnedPostgresAdapter(options?: {
+  onQuery?: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; rowCount: number }>;
+  onClose?: () => Promise<void> | void;
+}): {
+  adapter: PostgresNodeAdapter;
+  getCloseCalls: () => number;
+  getQueryCalls: () => number;
+} {
+  let closeCalls = 0;
+  let queryCalls = 0;
+  const baseQuery =
+    options?.onQuery ?? (async () => ({ rows: [], rowCount: 0 }));
+
+  const adapter = new PostgresNodeAdapter({
+    connectionString: 'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+    env: { NODE_ENV: 'test' },
+  });
+
+  const mockPool = {
+    async query(sql: string, params?: unknown[]) {
+      queryCalls += 1;
+      return baseQuery(sql, params);
+    },
+    async connect() {
+      return {
+        async query(sql: string, params?: unknown[]) {
+          const trimmed = sql.trim().toUpperCase();
+          if (trimmed === 'BEGIN' || trimmed === 'COMMIT' || trimmed === 'ROLLBACK') {
+            return { rows: [], rowCount: 0 };
+          }
+          queryCalls += 1;
+          return baseQuery(sql, params);
+        },
+        release() {},
+      };
+    },
+    on() {
+      return mockPool;
+    },
+    async end() {
+      closeCalls += 1;
+      await options?.onClose?.();
+    },
+  };
+  (adapter as unknown as { pool: unknown }).pool = mockPool;
+
+  return {
+    adapter,
+    getCloseCalls: () => closeCalls,
+    getQueryCalls: () => queryCalls,
+  };
+}
+
+// Scenario A (Y): Accepted authenticated /api/v1/search request exceeding timeoutMs finishes
+// DB transaction, lease release, and usage metering against still-open owned pools BEFORE closure.
+test('Y (4C.3.5 Scenario A): accepted /api/v1/* request extending past timeoutMs releases lease & records usage before owned pools close', async () => {
+  const events: string[] = [];
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  let releaseSlow!: () => void;
+  const releaseSlowPromise = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+
+  let releaseLeaseGate!: () => void;
+  const releaseLeaseGatePromise = new Promise<void>((r) => {
+    releaseLeaseGate = r;
+  });
+  let leaseReleasedStarted!: () => void;
+  const leaseReleasedStartedPromise = new Promise<void>((r) => {
+    leaseReleasedStarted = r;
+  });
+
+  let usageInsertGate!: () => void;
+  const usageInsertGatePromise = new Promise<void>((r) => {
+    usageInsertGate = r;
+  });
+  let usageInsertStarted!: () => void;
+  const usageInsertStartedPromise = new Promise<void>((r) => {
+    usageInsertStarted = r;
+  });
+
+  const credStore = createApiCredentialStore({
+    sqlitePath: ':memory:',
+    getEnv: () => TEST_ENV,
+  });
+  const org = await credStore.createOrganization({
+    slug: 'b4c35-scenario-a',
+    name: 'Scenario A Newsroom',
+    planTier: 'newsroom',
+    rateLimitRpm: 100,
+    burstLimit: 20,
+    concurrencyLimit: 4,
+    dailyQuota: 1000,
+    monthlyUnitQuota: 10_000,
+  });
+  const consumer = await credStore.createConsumer({
+    organizationId: org.id,
+    name: 'scenario-a-worker',
+    environment: 'live',
+  });
+  const issued = await credStore.issueCredential({
+    organizationId: org.id,
+    consumerId: consumer.id,
+    scopes: ['search:run'],
+    env: TEST_ENV,
+  });
+
+  const authService = createApiKeyAuthService({
+    credentialStore: credStore,
+    getEnv: () => TEST_ENV,
+  });
+
+  const rlOwned = createSpyOwnedPostgresAdapter({
+    onQuery: async (sql) => {
+      if (/^SET LOCAL\s+/i.test(sql.trim()) || sql.includes('pg_advisory_xact_lock')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql === SQL_CLEANUP_EXPIRED_LEASES) return { rows: [], rowCount: 0 };
+      if (sql === SQL_COUNT_ACTIVE_LEASES) return { rows: [{ active_count: 0 }], rowCount: 1 };
+      if (sql === SQL_INSERT_CONCURRENCY_LEASE) {
+        return { rows: [{ id: generateUuidV7() }], rowCount: 1 };
+      }
+      if (sql === SQL_UPSERT_RATE_LIMIT_BUCKET) {
+        return { rows: [{ request_count: 1 }], rowCount: 1 };
+      }
+      if (sql === SQL_RELEASE_CONCURRENCY_LEASE) {
+        leaseReleasedStarted();
+        await releaseLeaseGatePromise;
+        events.push('lease:released');
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    onClose: () => {
+      events.push('rl-pool:closed');
+    },
+  });
+
+  const meterOwned = createSpyOwnedPostgresAdapter({
+    onQuery: async (sql) => {
+      if (sql.includes('INSERT INTO public.api_usage_events')) {
+        usageInsertStarted();
+        await usageInsertGatePromise;
+        events.push('usage:recorded');
+        return { rows: [{ id: generateUuidV7() }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    onClose: () => {
+      events.push('meter-pool:closed');
+    },
+  });
+
+  const pgEnv: NodeJS.ProcessEnv = {
+    ...SHUTDOWN_TEST_ENV,
+    VERIQ_API_GATEWAY_DATABASE_URL:
+      'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+  };
+
+  const rlBackend = createPostgresTenantRateLimitBackend({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => pgEnv,
+  });
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    rlOwned.adapter;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.VERIQ_API_GATEWAY_DATABASE_URL!;
+  const rateLimiter = createTenantRateLimiter({
+    backend: rlBackend,
+  });
+
+  const meterBackend = createPostgresApiUsageMeterBackend({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => pgEnv,
+  });
+  (meterBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    meterOwned.adapter;
+  (meterBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.VERIQ_API_GATEWAY_DATABASE_URL!;
+  const usageMeter = createApiUsageMeter({ backend: meterBackend });
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    apiCredentialStore: credStore,
+    apiAuthService: authService,
+    tenantRateLimiter: rateLimiter,
+    usageMeter,
+    getEnv: () => SHUTDOWN_TEST_ENV,
+    runSearch: (async (query: string) => {
+      slowStarted();
+      await releaseSlowPromise;
+      events.push('handler:resolved');
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  let reqPromise: Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> | null =
+    null;
+  try {
+    reqPromise = new Promise((resolve, reject) => {
+      const payload = JSON.stringify({ query: 'b4c35-v1-drain-safety', language: 'en' });
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/api/v1/search',
+          headers: {
+            'x-api-key': issued.apiKey,
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+
+    await slowStartedPromise;
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, {
+      timeoutMs: 30,
+      onShutdown: async () => {
+        await veriq.close();
+        await Promise.all([rateLimiter.close(), usageMeter.close()]);
+      },
+    });
+    const statusAtTimeout = await shutdown();
+    assert.equal(statusAtTimeout.state, 'blocked_drain_timeout');
+    assert.equal(statusAtTimeout.poolsClosed, false);
+    assert.equal(rlOwned.getCloseCalls(), 0);
+    assert.equal(meterOwned.getCloseCalls(), 0);
+
+    // Let request respond while lease release and usage insert are still gated
+    releaseSlow();
+    const res = await reqPromise;
+    assert.equal(res.statusCode, 200);
+
+    await leaseReleasedStartedPromise;
+    await usageInsertStartedPromise;
+    // Even after HTTP response was sent, owned pools MUST stay open until lease release & usage metering finish!
+    assert.equal(rlOwned.getCloseCalls(), 0);
+    assert.equal(meterOwned.getCloseCalls(), 0);
+
+    releaseLeaseGate();
+    usageInsertGate();
+
+    const finalStatus = await veriq.apiOrchestrator.waitForDrainCompletion();
+    assert.equal(finalStatus.state, 'completed_after_timeout');
+    assert.equal(finalStatus.poolsClosed, true);
+    assert.equal(rlOwned.getCloseCalls(), 1);
+    assert.equal(meterOwned.getCloseCalls(), 1);
+
+    const leaseIdx = events.indexOf('lease:released');
+    const usageIdx = events.indexOf('usage:recorded');
+    const rlCloseIdx = events.indexOf('rl-pool:closed');
+    const meterCloseIdx = events.indexOf('meter-pool:closed');
+    assert.ok(leaseIdx >= 0 && usageIdx >= 0);
+    assert.ok(rlCloseIdx > leaseIdx);
+    assert.ok(meterCloseIdx > usageIdx);
+  } finally {
+    releaseSlow();
+    releaseLeaseGate();
+    usageInsertGate();
+    await reqPromise?.catch(() => {});
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await veriq.close().catch(() => {});
+  }
+});
+
+// Scenario B (Z): Real PostgresNodeAdapter active transaction blocks pool.end() until COMMIT + release(),
+// and post-close queries/transactions fail closed with POSTGRES_ADAPTER_CLOSED (503).
+test('Z (4C.3.5 Scenario B): real PostgresNodeAdapter defers pool.end() until active COMMIT+release finishes and fails closed post-close', async () => {
+  const events: string[] = [];
+  let txEntered!: () => void;
+  const txEnteredPromise = new Promise<void>((r) => {
+    txEntered = r;
+  });
+  let finishTx!: () => void;
+  const finishTxPromise = new Promise<void>((r) => {
+    finishTx = r;
+  });
+  let endCalls = 0;
+
+  const adapter = new PostgresNodeAdapter({
+    connectionString: 'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+    env: { NODE_ENV: 'test' },
+  });
+  const mockPool = {
+    async query() {
+      return { rows: [{ ok: 1 }], rowCount: 1 };
+    },
+    async connect() {
+      return {
+        async query(sql: string) {
+          events.push(`client:${sql.trim().toUpperCase()}`);
+          return { rows: [], rowCount: 0 };
+        },
+        release() {
+          events.push('client:released');
+        },
+      };
+    },
+    on() {
+      return mockPool;
+    },
+    async end() {
+      endCalls += 1;
+      events.push('pool:end');
+    },
+  };
+  (adapter as unknown as { pool: unknown }).pool = mockPool;
+
+  const txPromise = adapter.transaction(async (client) => {
+    txEntered();
+    await finishTxPromise;
+    await client.query('SELECT 1');
+    return 'committed';
+  });
+
+  await txEnteredPromise;
+  const closePromise1 = adapter.close();
+  const closePromise2 = adapter.close();
+
+  // Flush microtasks: adapter is marked closed immediately, yet pool.end() MUST wait for active tx
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(adapter.isAdapterClosed(), true);
+  assert.equal(adapter.getActiveOperationCount(), 1);
+  assert.equal(endCalls, 0);
+
+  // Post-close calls must fail closed immediately without touching the draining pool
+  await assert.rejects(
+    () => adapter.query('SELECT 1'),
+    (err: unknown) => err instanceof PostgresAdapterClosedError && err.statusCode === 503
+  );
+  await assert.rejects(
+    () => adapter.transaction(async () => 'never'),
+    (err: unknown) => err instanceof PostgresAdapterClosedError && err.code === 'POSTGRES_ADAPTER_CLOSED'
+  );
+  assert.equal(await adapter.healthCheck(), false);
+
+  finishTx();
+  assert.equal(await txPromise, 'committed');
+  await Promise.all([closePromise1, closePromise2]);
+
+  assert.equal(endCalls, 1);
+  assert.equal(adapter.getActiveOperationCount(), 0);
+  const releaseIdx = events.indexOf('client:released');
+  const endIdx = events.indexOf('pool:end');
+  assert.ok(events.includes('client:COMMIT'));
+  assert.ok(releaseIdx >= 0 && endIdx > releaseIdx);
+});
+
+// Scenario C (AA): Owned vs Injected PG adapter safety across Phase2, History, Thread, BackgroundJob, DurableEvent stores
+test('AA (4C.3.5 Scenario C): Phase2, History, Thread, Job, and DurableEvent PG stores close owned pools once, never close injected pools, and fail closed post-close', async () => {
+  const injected = createSpyOwnedPostgresAdapter();
+
+  const phase2Injected = new Phase2PostgresStore({ adapter: injected.adapter });
+  const historyInjected = new HistoryPostgresStore({ adapter: injected.adapter });
+  const threadInjected = new PostgresThreadStore({ adapter: injected.adapter });
+  const jobInjected = new PostgresBackgroundJobStore({ adapter: injected.adapter });
+  const eventInjected = new PostgresDurableEventStore({ adapter: injected.adapter });
+
+  await Promise.all([
+    phase2Injected.close(),
+    historyInjected.close(),
+    threadInjected.close(),
+    jobInjected.close(),
+    eventInjected.close(),
+  ]);
+  assert.equal(injected.getCloseCalls(), 0);
+  assert.equal(injected.adapter.isAdapterClosed(), false);
+
+  // Verify owned pools close once (idempotently), report unhealthy, and fail closed after close()
+  const pgEnv: NodeJS.ProcessEnv = {
+    NODE_ENV: 'test',
+    DATABASE_URL: 'postgresql://postgres:pw@127.0.0.1:5432/veriq',
+    DATABASE_URL_HISTORY: 'postgresql://veriq_api_history:pw@127.0.0.1:5432/veriq',
+  };
+
+  const spyPhase2 = createSpyOwnedPostgresAdapter();
+  const phase2Owned = new Phase2PostgresStore({ getEnv: () => pgEnv });
+  (phase2Owned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyPhase2.adapter;
+  (phase2Owned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.DATABASE_URL!;
+  await Promise.all([phase2Owned.close(), phase2Owned.close()]);
+  assert.equal(spyPhase2.getCloseCalls(), 1);
+  assert.equal(await phase2Owned.healthCheck(), false);
+  await assert.rejects(() => phase2Owned.isDomainAllowed('example.com'), PostgresAdapterClosedError);
+
+  const spyHistory = createSpyOwnedPostgresAdapter();
+  const historyOwned = new HistoryPostgresStore({ getEnv: () => pgEnv });
+  (historyOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyHistory.adapter;
+  (historyOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.DATABASE_URL_HISTORY!;
+  await Promise.all([historyOwned.close(), historyOwned.close()]);
+  assert.equal(spyHistory.getCloseCalls(), 1);
+  assert.equal(await historyOwned.healthCheck(), false);
+  await assert.rejects(
+    () => historyOwned.findSessionById(generateUuidV7()),
+    PostgresAdapterClosedError
+  );
+
+  const spyThread = createSpyOwnedPostgresAdapter();
+  const threadOwned = new PostgresThreadStore({ getEnv: () => pgEnv });
+  (threadOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyThread.adapter;
+  (threadOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.DATABASE_URL_HISTORY!;
+  await Promise.all([threadOwned.close(), threadOwned.close()]);
+  assert.equal(spyThread.getCloseCalls(), 1);
+  assert.equal(await threadOwned.healthCheck(), false);
+  await assert.rejects(
+    () => threadOwned.listThreads(generateUuidV7()),
+    PostgresAdapterClosedError
+  );
+
+  const spyJob = createSpyOwnedPostgresAdapter();
+  const jobOwned = new PostgresBackgroundJobStore({ getEnv: () => pgEnv });
+  (jobOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyJob.adapter;
+  (jobOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.DATABASE_URL_HISTORY!;
+  await Promise.all([jobOwned.close(), jobOwned.close()]);
+  assert.equal(spyJob.getCloseCalls(), 1);
+  assert.equal(await jobOwned.healthCheck(), false);
+  await assert.rejects(() => jobOwned.cleanupExpiredJobs(10), PostgresAdapterClosedError);
+
+  const spyEvent = createSpyOwnedPostgresAdapter();
+  const eventOwned = new PostgresDurableEventStore({ getEnv: () => pgEnv });
+  (eventOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyEvent.adapter;
+  (eventOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.DATABASE_URL_HISTORY!;
+  await Promise.all([eventOwned.close(), eventOwned.close()]);
+  assert.equal(spyEvent.getCloseCalls(), 1);
+  assert.equal(await eventOwned.healthCheck(), false);
+  await assert.rejects(() => eventOwned.recoverAbandonedEvents(), PostgresAdapterClosedError);
+});
+
+// Scenario D (AB): Owned vs Injected PG adapter safety across Idempotency, Credential (dual pools),
+// TenantEvidence, RateLimitBackend, and UsageMeterBackend.
+test('AB (4C.3.5 Scenario D): API PG stores and dual-pool PostgresApiCredentialStore close owned pools idempotently and never close injected pools', async () => {
+  const injectedGw = createSpyOwnedPostgresAdapter();
+  const injectedAdmin = createSpyOwnedPostgresAdapter();
+
+  const idemInjected = new PostgresApiIdempotencyStore({ adapter: injectedGw.adapter });
+  const credInjected = new PostgresApiCredentialStore({
+    gatewayAdapter: injectedGw.adapter,
+    adminAdapter: injectedAdmin.adapter,
+    enforceGatewayRoleVerification: false,
+  });
+  const evidenceInjected = new PostgresTenantEvidenceStore({
+    adapter: injectedGw.adapter,
+    enforceGatewayRoleVerification: false,
+  });
+  const rlInjected = createPostgresTenantRateLimitBackend({
+    adapter: injectedGw.adapter,
+    enforceGatewayRoleVerification: false,
+  });
+  const meterInjected = createPostgresApiUsageMeterBackend({
+    adapter: injectedGw.adapter,
+    enforceGatewayRoleVerification: false,
+  });
+
+  await Promise.all([
+    idemInjected.close(),
+    credInjected.close(),
+    evidenceInjected.close(),
+    rlInjected.close(),
+    meterInjected.close(),
+  ]);
+  assert.equal(injectedGw.getCloseCalls(), 0);
+  assert.equal(injectedAdmin.getCloseCalls(), 0);
+
+  const apiPgEnv: NodeJS.ProcessEnv = {
+    NODE_ENV: 'test',
+    DATABASE_URL_HISTORY: 'postgresql://veriq_api_history:pw@127.0.0.1:5432/veriq',
+    VERIQ_API_GATEWAY_DATABASE_URL: 'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+    VERIQ_API_CONTROL_PLANE_DATABASE_URL:
+      'postgresql://veriq_api_control_plane:pw@127.0.0.1:5432/veriq',
+  };
+
+  // Dual-pool credential store closes BOTH owned gateway & admin adapters idempotently
+  const spyCredGw = createSpyOwnedPostgresAdapter();
+  const spyCredAdmin = createSpyOwnedPostgresAdapter();
+  const credOwned = new PostgresApiCredentialStore({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => apiPgEnv,
+  });
+  (credOwned as unknown as { ownedGatewayAdapter: PostgresNodeAdapter }).ownedGatewayAdapter =
+    spyCredGw.adapter;
+  (credOwned as unknown as { ownedAdminAdapter: PostgresNodeAdapter }).ownedAdminAdapter =
+    spyCredAdmin.adapter;
+  await Promise.all([credOwned.close(), credOwned.close()]);
+  assert.equal(spyCredGw.getCloseCalls(), 1);
+  assert.equal(spyCredAdmin.getCloseCalls(), 1);
+  assert.equal(await credOwned.healthCheck(), false);
+  await assert.rejects(
+    () => credOwned.findAuthRecordByPublicKeyId('B4C3TESTKEY1'),
+    PostgresAdapterClosedError
+  );
+
+  // Idempotency store
+  const spyIdem = createSpyOwnedPostgresAdapter();
+  const idemOwned = new PostgresApiIdempotencyStore({ getEnv: () => apiPgEnv });
+  (idemOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyIdem.adapter;
+  (idemOwned as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    apiPgEnv.DATABASE_URL_HISTORY!;
+  await Promise.all([idemOwned.close(), idemOwned.close()]);
+  assert.equal(spyIdem.getCloseCalls(), 1);
+  assert.equal(await idemOwned.healthCheck(), false);
+  await assert.rejects(() => idemOwned.cleanupExpired(5), PostgresAdapterClosedError);
+
+  // Tenant evidence store
+  const spyEvidence = createSpyOwnedPostgresAdapter();
+  const evidenceOwned = new PostgresTenantEvidenceStore({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => apiPgEnv,
+  });
+  (evidenceOwned as unknown as { ownedAdapter: PostgresNodeAdapter }).ownedAdapter =
+    spyEvidence.adapter;
+  await Promise.all([evidenceOwned.close(), evidenceOwned.close()]);
+  assert.equal(spyEvidence.getCloseCalls(), 1);
+  assert.equal(await evidenceOwned.healthCheck(), false);
+  await assert.rejects(
+    () => evidenceOwned.getRecord(generateUuidV7(), 'ev-1'),
+    PostgresAdapterClosedError
+  );
+
+  // Distributed rate-limit & usage backends
+  const spyRl = createSpyOwnedPostgresAdapter();
+  const rlOwned = new PostgresTenantRateLimitBackend({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => apiPgEnv,
+  });
+  (rlOwned as unknown as { ownedAdapter: PostgresNodeAdapter }).ownedAdapter = spyRl.adapter;
+  await Promise.all([rlOwned.close(), rlOwned.close()]);
+  assert.equal(spyRl.getCloseCalls(), 1);
+  assert.equal(await rlOwned.healthCheck(), false);
+
+  const spyMeter = createSpyOwnedPostgresAdapter();
+  const meterOwned = new PostgresApiUsageMeterBackend({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => apiPgEnv,
+  });
+  (meterOwned as unknown as { ownedAdapter: PostgresNodeAdapter }).ownedAdapter = spyMeter.adapter;
+  await Promise.all([meterOwned.close(), meterOwned.close()]);
+  assert.equal(spyMeter.getCloseCalls(), 1);
+  assert.equal(await meterOwned.healthCheck(), false);
+});
+
+// Scenario E (AC): Pending concurrency-lease release & pending usage-meter write delay backend pool close
+test('AC (4C.3.5 Scenario E): TenantRateLimiter and ApiUsageMeter drain in-flight lease release & usage write before closing owned PG pool', async () => {
+  const events: string[] = [];
+  let releaseGate!: () => void;
+  const releaseGatePromise = new Promise<void>((r) => {
+    releaseGate = r;
+  });
+  let releaseStarted!: () => void;
+  const releaseStartedPromise = new Promise<void>((r) => {
+    releaseStarted = r;
+  });
+  let usageGate!: () => void;
+  const usageGatePromise = new Promise<void>((r) => {
+    usageGate = r;
+  });
+  let usageStarted!: () => void;
+  const usageStartedPromise = new Promise<void>((r) => {
+    usageStarted = r;
+  });
+
+  const pgEnv: NodeJS.ProcessEnv = {
+    NODE_ENV: 'test',
+    VERIQ_API_GATEWAY_DATABASE_URL: 'postgresql://veriq_api_gateway:pw@127.0.0.1:5432/veriq',
+  };
+
+  const spyRl = createSpyOwnedPostgresAdapter({
+    onQuery: async (sql) => {
+      if (/^SET LOCAL\s+/i.test(sql.trim()) || sql.includes('pg_advisory_xact_lock')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql === SQL_CLEANUP_EXPIRED_LEASES) return { rows: [], rowCount: 0 };
+      if (sql === SQL_COUNT_ACTIVE_LEASES) return { rows: [{ active_count: 0 }], rowCount: 1 };
+      if (sql === SQL_INSERT_CONCURRENCY_LEASE) {
+        return { rows: [{ id: generateUuidV7() }], rowCount: 1 };
+      }
+      if (sql === SQL_UPSERT_RATE_LIMIT_BUCKET) return { rows: [{ request_count: 1 }], rowCount: 1 };
+      if (sql === SQL_RELEASE_CONCURRENCY_LEASE) {
+        releaseStarted();
+        await releaseGatePromise;
+        events.push('lease:released');
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    onClose: () => {
+      events.push('rl-pool:closed');
+    },
+  });
+  const rlBackend = createPostgresTenantRateLimitBackend({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => pgEnv,
+  });
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyRl.adapter;
+  (rlBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.VERIQ_API_GATEWAY_DATABASE_URL!;
+  const limiter = createTenantRateLimiter({ backend: rlBackend });
+
+  const spyMeter = createSpyOwnedPostgresAdapter({
+    onQuery: async (sql) => {
+      if (sql.includes('INSERT INTO public.api_usage_events')) {
+        usageStarted();
+        await usageGatePromise;
+        events.push('usage:inserted');
+        return { rows: [{ id: generateUuidV7() }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    onClose: () => {
+      events.push('meter-pool:closed');
+    },
+  });
+  const meterBackend = createPostgresApiUsageMeterBackend({
+    enforceGatewayRoleVerification: false,
+    getEnv: () => pgEnv,
+  });
+  (meterBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedAdapter =
+    spyMeter.adapter;
+  (meterBackend as unknown as { ownedAdapter: PostgresNodeAdapter; ownedDsn: string }).ownedDsn =
+    pgEnv.VERIQ_API_GATEWAY_DATABASE_URL!;
+  const meter = createApiUsageMeter({ backend: meterBackend });
+
+  const principal = makePrincipal();
+  const decision = await limiter.checkAndAcquireAsync(principal);
+  assert.equal(decision.allowed, true);
+
+  const releasePromise = decision.release();
+  await releaseStartedPromise;
+  meter.record({
+    principal,
+    endpoint: '/api/v1/search',
+    method: 'POST',
+    statusCode: 200,
+    units: 1,
+    durationMs: 25,
+  });
+  await usageStartedPromise;
+
+  const closeAllPromise = Promise.all([limiter.close(), meter.close()]);
+  await Promise.resolve();
+  assert.equal(spyRl.getCloseCalls(), 0);
+  assert.equal(spyMeter.getCloseCalls(), 0);
+
+  releaseGate();
+  usageGate();
+  await releasePromise;
+  await closeAllPromise;
+
+  assert.equal(spyRl.getCloseCalls(), 1);
+  assert.equal(spyMeter.getCloseCalls(), 1);
+  assert.ok(events.indexOf('rl-pool:closed') > events.indexOf('lease:released'));
+  assert.ok(events.indexOf('meter-pool:closed') > events.indexOf('usage:inserted'));
+});
+
+// Scenario F (AD): SQLite shared DatabaseSync instances are NEVER closed by store.close(),
+// whereas owned SQLite stores close cleanly and fail safely post-close.
+test('AD (4C.3.5 Scenario F): shared SQLite DatabaseSync survives store.close() across all SQLite stores while owned stores close safely', async () => {
+  const sharedDb = new DatabaseSync(':memory:');
+  const p2Owned = new Phase2SqliteStore(':memory:');
+  const hsOwned = new HistorySqliteStore(':memory:');
+  const ts = new SqliteThreadStore({ db: sharedDb });
+  const js = new SqliteBackgroundJobStore(sharedDb);
+  const es = new SqliteDurableEventStore(sharedDb);
+  const is = new SqliteApiIdempotencyStore(sharedDb);
+  const cs = new SqliteApiCredentialStore(sharedDb);
+  const tes = new SqliteTenantEvidenceStore(sharedDb);
+
+  await Promise.all([
+    p2Owned.close(),
+    p2Owned.close(),
+    hsOwned.close(),
+    hsOwned.close(),
+    ts.close(),
+    js.close(),
+    es.close(),
+    is.close(),
+    cs.close(),
+    tes.close(),
+  ]);
+
+  assert.equal(p2Owned.isConfigured(), false);
+  // Shared handle MUST remain open and operational for caller
+  const row = sharedDb.prepare('SELECT 1 AS alive;').get() as { alive: number };
+  assert.equal(row.alive, 1);
+
+  // Owned SQLite store closes cleanly and rejects post-close writes fail-closed
+  const ownedIdem = new SqliteApiIdempotencyStore(':memory:');
+  assert.equal(ownedIdem.isConfigured(), true);
+  await ownedIdem.close();
+  assert.equal(ownedIdem.isConfigured(), false);
+  await assert.rejects(() =>
+    ownedIdem.beginOrReplay({
+      ownerSessionId: generateUuidV7(),
+      httpMethod: 'POST',
+      endpoint: '/api/v1/evidence/verify',
+      idempotencyKey: 'closed-check-1',
+      requestHash: 'a'.repeat(64),
+    })
+  );
+  sharedDb.close();
+});
+
+// Scenario G (AE): createVeriqApp.close() closes owned runtime stores cleanly without closing caller-injected pools
+test('AE (4C.3.5 Scenario G): createVeriqApp.close() closes all owned resources idempotently and never closes caller-injected adapters', async () => {
+  const injected = createSpyOwnedPostgresAdapter();
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    apiGatewayPostgresAdapter: injected.adapter,
+    enforceApiGatewayRoleVerification: false,
+    getEnv: () => SHUTDOWN_TEST_ENV,
+  });
+
+  await Promise.all([veriq.close(), veriq.close(), veriq.close()]);
+  assert.equal(injected.getCloseCalls(), 0);
+  assert.equal(injected.adapter.isAdapterClosed(), false);
+});
+
+// Scenario H (AF): Concurrent & repeated shutdown() and waitForDrainCompletion() calls are idempotent under blocked drain timeout
+test('AF (4C.3.5 Scenario H): concurrent shutdown() calls share single blocked_drain_timeout status and resolve identically on waitForDrainCompletion()', async () => {
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  let releaseSlow!: () => void;
+  const releaseSlowPromise = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+  let onShutdownCalls = 0;
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    getEnv: () => SHUTDOWN_TEST_ENV,
+    runSearch: (async (query: string) => {
+      slowStarted();
+      await releaseSlowPromise;
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  let inflightPromise: Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> | null =
+    null;
+  try {
+    inflightPromise = httpJsonRequest({
+      port,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'concurrent-shutdown-timeout', language: 'en' },
+    });
+    await slowStartedPromise;
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, {
+      timeoutMs: 30,
+      onShutdown: async () => {
+        onShutdownCalls += 1;
+        await veriq.close();
+      },
+    });
+
+    const statuses = await Promise.all([shutdown(), shutdown(), shutdown()]);
+    for (const st of statuses) {
+      assert.equal(st.state, 'blocked_drain_timeout');
+      assert.equal(st.poolsClosed, false);
+    }
+    assert.equal(onShutdownCalls, 0);
+
+    releaseSlow();
+    const res = await inflightPromise;
+    assert.equal(res.statusCode, 200);
+
+    const finals = await Promise.all([
+      veriq.apiOrchestrator.waitForDrainCompletion(),
+      veriq.apiOrchestrator.waitForDrainCompletion(),
+      veriq.apiOrchestrator.waitForDrainCompletion(),
+    ]);
+    for (const fin of finals) {
+      assert.equal(fin.state, 'completed_after_timeout');
+      assert.equal(fin.poolsClosed, true);
+    }
+    assert.equal(onShutdownCalls, 1);
+  } finally {
+    releaseSlow();
+    await inflightPromise?.catch(() => {});
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await veriq.close().catch(() => {});
+  }
+});
+
+// Scenario I (AG): Shutdown gate preserves zero DB/search execution and zero in-flight increment across concurrent 503 rejections
+test('AG (4C.3.5 Scenario I): shutdown gate rejects new HTTP requests with 503 and Connection: close cleanly while idle or draining', async () => {
+  let dbCalls = 0;
+  const spyAdapter = {
+    query: async () => {
+      dbCalls += 1;
+      return { rows: [], rowCount: 0 };
+    },
+    transaction: async <T>(cb: (client: PostgresQueryExecutor) => Promise<T>) => {
+      dbCalls += 1;
+      return cb({ query: async () => ({ rows: [], rowCount: 0 }) });
+    },
+    close: async () => {},
+  } as unknown as PostgresNodeAdapter;
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    apiGatewayPostgresAdapter: spyAdapter,
+    enforceApiGatewayRoleVerification: false,
+    getEnv: () => SHUTDOWN_TEST_ENV,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const socket = net.connect(port, '127.0.0.1');
+  await new Promise<void>((resolve, reject) => {
+    socket.once('connect', resolve);
+    socket.once('error', reject);
+  });
+
+  try {
+    const finishReq = beginHalfSentHttpOverSocket({
+      socket,
+      method: 'GET',
+      path: '/api/v1/evidence/health',
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, {
+      timeoutMs: 200,
+    });
+    const shutdownPromise = shutdown();
+
+    const beforeStatus = veriq.apiOrchestrator.getShutdownStatus();
+    assert.equal(beforeStatus.shuttingDown, true);
+
+    const dbBefore = dbCalls;
+    const rejected = await finishReq();
+    assert.equal(rejected.statusCode, 503);
+    assert.equal(rejected.headers['connection'], 'close');
+    assert.equal(JSON.parse(rejected.body).code, 'SERVER_SHUTTING_DOWN');
+    assert.equal(dbCalls, dbBefore);
+
+    const status = await shutdownPromise;
+    assert.equal(status.state, 'completed');
+    assert.equal(status.activeRequests, 0);
+  } finally {
+    socket.destroy();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await veriq.close().catch(() => {});
+  }
+});
+
+// Scenario J (AH): Idle keep-alive sockets are closed via closeIdleConnections without terminating active accepted sockets
+test('AH (4C.3.5 Scenario J): closeIdleConnections closes idle keep-alive sockets cleanly without dropping active in-flight responses', async () => {
+  let activeStarted!: () => void;
+  const activeStartedPromise = new Promise<void>((r) => {
+    activeStarted = r;
+  });
+  let releaseActive!: () => void;
+  const releaseActivePromise = new Promise<void>((r) => {
+    releaseActive = r;
+  });
+
+  const veriq = await createVeriqApp({
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    sqlitePath: ':memory:',
+    getEnv: () => SHUTDOWN_TEST_ENV,
+    runSearch: (async (query: string) => {
+      activeStarted();
+      await releaseActivePromise;
+      return makeFakeSearchResult(query);
+    }) as never,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const idleSocket = net.connect(port, '127.0.0.1');
+  await new Promise<void>((resolve, reject) => {
+    idleSocket.once('connect', resolve);
+    idleSocket.once('error', reject);
+  });
+  const idleClosedPromise = new Promise<void>((resolve) => {
+    idleSocket.once('close', () => resolve());
+  });
+
+  let activeReqPromise: Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> | null =
+    null;
+  try {
+    // Warm up Socket 1 then leave it idle
+    const warmup = await sendHttpOverSocket({
+      socket: idleSocket,
+      method: 'GET',
+      path: '/api/health',
+    });
+    assert.equal(warmup.statusCode, 200);
+
+    // Start an active request on Socket 2
+    activeReqPromise = httpJsonRequest({
+      port,
+      method: 'POST',
+      path: '/api/search',
+      body: { query: 'keepalive-active-socket', language: 'en' },
+    });
+    await activeStartedPromise;
+
+    const shutdown = veriq.apiOrchestrator.registerGracefulShutdown(server, {
+      timeoutMs: 2_000,
+    });
+    const shutdownPromise = shutdown();
+
+    // Idle keep-alive socket MUST close promptly without disturbing the active request
+    await idleClosedPromise;
+    assert.equal(veriq.apiOrchestrator.getShutdownStatus().activeHttpResponses, 1);
+
+    releaseActive();
+    const activeRes = await activeReqPromise;
+    assert.equal(activeRes.statusCode, 200);
+    const parsed = JSON.parse(activeRes.body);
+    assert.equal(parsed.query, 'keepalive-active-socket');
+
+    const status = await shutdownPromise;
+    assert.equal(status.state, 'completed');
+    assert.equal(status.poolsClosed, true);
+  } finally {
+    releaseActive();
+    await activeReqPromise?.catch(() => {});
+    idleSocket.destroy();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await veriq.close().catch(() => {});
+  }
+});
+
+
 

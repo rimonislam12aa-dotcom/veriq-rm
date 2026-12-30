@@ -6,6 +6,8 @@ import {
   resolvePhase2SqlitePath,
 } from '../../phase2Db.js';
 import {
+  ManagedPostgresStoreLifecycle,
+  PostgresAdapterClosedError,
   PostgresNodeAdapter,
 } from '../../postgresAdapter.js';
 import { redactSensitiveText } from '../../redaction.js';
@@ -17,7 +19,13 @@ import {
   type ApiEnvironment,
   type ApiScope,
 } from './apiAuth.js';
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from './apiError.js';
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  ValidationError,
+} from './apiError.js';
 
 export type OrganizationStatus = 'active' | 'suspended' | 'offboarded';
 export type OrganizationPlanTier = 'pilot' | 'newsroom' | 'research' | 'enterprise';
@@ -165,17 +173,23 @@ export interface ApiCredentialStore {
   readonly backend: 'sqlite' | 'postgres';
   isConfigured(): boolean;
   healthCheck(): Promise<boolean>;
+  close?(): void | Promise<void>;
   // Gateway runtime reads + column-scoped last_used_at touch (matches veriq_api_gateway role)
   findAuthRecordByPublicKeyId(publicKeyId: string): Promise<ApiAuthLookupResult | null>;
   touchCredentialLastUsedAt(credentialId: string, usedAtIso: string): Promise<void>;
   // Control-plane / lifecycle methods (separate admin role in PostgreSQL)
   createOrganization(input: CreateOrganizationInput): Promise<ApiOrganizationRecord>;
   getOrganizationById(organizationId: string): Promise<ApiOrganizationRecord | null>;
+  listOrganizations?(options?: { limit?: number }): Promise<ApiOrganizationRecord[]>;
   createConsumer(input: CreateConsumerInput): Promise<ApiConsumerRecord>;
   getConsumerById(
     organizationId: string,
     consumerId: string
   ): Promise<ApiConsumerRecord | null>;
+  listConsumers?(
+    organizationId: string,
+    options?: { environment?: ApiEnvironment; limit?: number }
+  ): Promise<ApiConsumerRecord[]>;
   issueCredential(input: CreateCredentialInput): Promise<IssuedCredentialResult>;
   rotateCredential(input: RotateCredentialInput): Promise<{
     previous: PublicApiCredentialSummary;
@@ -222,6 +236,7 @@ export interface TenantEvidenceStore {
   readonly backend: 'sqlite' | 'postgres';
   isConfigured(): boolean;
   healthCheck(): Promise<boolean>;
+  close?(): void | Promise<void>;
   upsertRecord(input: UpsertTenantEvidenceInput): Promise<TenantEvidenceRecord>;
   getRecord(organizationId: string, entryId: string): Promise<TenantEvidenceRecord | null>;
   listRecords(
@@ -425,6 +440,8 @@ function isPgUniqueViolation(err: unknown): boolean {
 
 function sanitizeControlPlaneError(err: unknown, fallbackMessage: string): Error {
   if (
+    err instanceof PostgresAdapterClosedError ||
+    err instanceof ServiceUnavailableError ||
     err instanceof DatabaseNotConfiguredError ||
     err instanceof ApiGatewayRoleError ||
     err instanceof ValidationError ||
@@ -731,11 +748,14 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
   public readonly backend: 'sqlite' = 'sqlite';
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
 
   constructor(sqlitePathOrDb?: string | DatabaseSync) {
     if (sqlitePathOrDb instanceof DatabaseSync) {
       this.dbPath = ':shared:';
       this.db = sqlitePathOrDb;
+      this.ownsDb = false;
     } else {
       this.dbPath = resolvePhase2SqlitePath(sqlitePathOrDb);
       if (this.dbPath !== ':memory:') {
@@ -745,6 +765,7 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
         timeout: 5000,
         enableForeignKeyConstraints: true,
       });
+      this.ownsDb = true;
       if (this.dbPath !== ':memory:') {
         this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
       }
@@ -758,7 +779,19 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
   }
 
   public isConfigured(): boolean {
-    return true;
+    return !this.closed;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.ownsDb) {
+      try {
+        this.db.close();
+      } catch {
+        // Suppress repeated close errors
+      }
+    }
   }
 
   public initialize(): void {
@@ -822,6 +855,7 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
   }
 
   public async healthCheck(): Promise<boolean> {
+    if (this.closed) return false;
     try {
       const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
       return row?.ok === 1;
@@ -991,6 +1025,14 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
     return row ? mapOrganizationRow(row) : null;
   }
 
+  public async listOrganizations(options?: { limit?: number }): Promise<ApiOrganizationRecord[]> {
+    const limit = Math.max(1, Math.min(Math.floor(options?.limit ?? 100), 200));
+    const rows = this.db
+      .prepare('SELECT * FROM organizations ORDER BY created_at DESC LIMIT ?;')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map(mapOrganizationRow);
+  }
+
   public async createConsumer(input: CreateConsumerInput): Promise<ApiConsumerRecord> {
     const organizationId = assertValidUuid(input.organizationId, 'organizationId');
     const name = String(input.name ?? '').trim();
@@ -1049,6 +1091,26 @@ export class SqliteApiCredentialStore implements ApiCredentialStore {
       | Record<string, unknown>
       | undefined;
     return row ? mapConsumerRow(row) : null;
+  }
+
+  public async listConsumers(
+    organizationId: string,
+    options?: { environment?: ApiEnvironment; limit?: number }
+  ): Promise<ApiConsumerRecord[]> {
+    const cleanOrgId = assertValidUuid(organizationId, 'organizationId');
+    const limit = Math.max(1, Math.min(Math.floor(options?.limit ?? 100), 200));
+    if (options?.environment === 'live' || options?.environment === 'test') {
+      const rows = this.db
+        .prepare(
+          'SELECT * FROM api_consumers WHERE organization_id = ? AND environment = ? ORDER BY created_at DESC LIMIT ?;'
+        )
+        .all(cleanOrgId, options.environment, limit) as Array<Record<string, unknown>>;
+      return rows.map(mapConsumerRow);
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM api_consumers WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?;')
+      .all(cleanOrgId, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapConsumerRow);
   }
 
   public async issueCredential(input: CreateCredentialInput): Promise<IssuedCredentialResult> {
@@ -1364,6 +1426,7 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   private readonly enforceGatewayRoleVerification: boolean;
   private readonly explicitExpectedGatewayRole: string | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
   private ownedGatewayAdapter: PostgresNodeAdapter | null = null;
   private ownedGatewayDsn: string | null = null;
   private ownedAdminAdapter: PostgresNodeAdapter | null = null;
@@ -1403,6 +1466,7 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   }
 
   public isGatewayConfigured(): boolean {
+    if (this.lifecycle.isClosed()) return false;
     if (this.injectedGatewayAdapter) return true;
     try {
       return Boolean(this.resolveGatewayDsn());
@@ -1412,6 +1476,7 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   }
 
   public isAdminConfigured(): boolean {
+    if (this.lifecycle.isClosed()) return false;
     if (this.injectedAdminAdapter) return true;
     try {
       return Boolean(this.resolveControlPlaneDsn());
@@ -1425,7 +1490,10 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
   }
 
   private getGatewayAdapter(): PostgresNodeAdapter {
-    if (this.injectedGatewayAdapter) return this.injectedGatewayAdapter;
+    this.lifecycle.assertOpen('PostgreSQL API credential gateway store has been shut down.');
+    if (this.injectedGatewayAdapter) {
+      return this.lifecycle.wrapAdapter(this.injectedGatewayAdapter);
+    }
     const dsn = this.resolveGatewayDsn();
     if (!dsn) {
       throw new DatabaseNotConfiguredError(
@@ -1433,17 +1501,20 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
       );
     }
     if (this.ownedGatewayAdapter && this.ownedGatewayDsn === dsn) {
-      return this.ownedGatewayAdapter;
+      return this.lifecycle.wrapAdapter(this.ownedGatewayAdapter);
     }
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
     this.ownedGatewayAdapter = adapter;
     this.ownedGatewayDsn = dsn;
     this.verifiedGatewayAdapterRef = null;
-    return adapter;
+    return this.lifecycle.wrapAdapter(adapter);
   }
 
   private getAdminAdapter(): PostgresNodeAdapter {
-    if (this.injectedAdminAdapter) return this.injectedAdminAdapter;
+    this.lifecycle.assertOpen('PostgreSQL API credential admin store has been shut down.');
+    if (this.injectedAdminAdapter) {
+      return this.lifecycle.wrapAdapter(this.injectedAdminAdapter);
+    }
     const dsn = this.resolveControlPlaneDsn();
     if (!dsn) {
       throw new DatabaseNotConfiguredError(
@@ -1451,12 +1522,12 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
       );
     }
     if (this.ownedAdminAdapter && this.ownedAdminDsn === dsn) {
-      return this.ownedAdminAdapter;
+      return this.lifecycle.wrapAdapter(this.ownedAdminAdapter);
     }
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
     this.ownedAdminAdapter = adapter;
     this.ownedAdminDsn = dsn;
-    return adapter;
+    return this.lifecycle.wrapAdapter(adapter);
   }
 
   /**
@@ -1467,26 +1538,53 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
     force?: boolean;
   }): Promise<GatewayRoleVerificationResult> {
     const adapter = this.getGatewayAdapter();
+    const rawTarget = this.injectedGatewayAdapter ?? this.ownedGatewayAdapter ?? adapter;
     const expectedRole = this.resolveExpectedGatewayRole();
     const result = await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
-    if (options?.force || this.verifiedGatewayAdapterRef !== adapter) {
-      this.verifiedGatewayAdapterRef = adapter;
+    if (options?.force || this.verifiedGatewayAdapterRef !== rawTarget) {
+      this.verifiedGatewayAdapterRef = rawTarget;
     }
     return result;
   }
 
   private async ensureGatewayAdapterReady(): Promise<PostgresNodeAdapter> {
     const adapter = this.getGatewayAdapter();
-    if (this.enforceGatewayRoleVerification && this.verifiedGatewayAdapterRef !== adapter) {
+    const rawTarget = this.injectedGatewayAdapter ?? this.ownedGatewayAdapter ?? adapter;
+    if (this.enforceGatewayRoleVerification && this.verifiedGatewayAdapterRef !== rawTarget) {
       const expectedRole = this.resolveExpectedGatewayRole();
       await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
-      this.verifiedGatewayAdapterRef = adapter;
+      this.verifiedGatewayAdapterRef = rawTarget;
     }
     return adapter;
   }
 
+  public async close(): Promise<void> {
+    return this.lifecycle.drainAndClose(async () => {
+      const gateway = this.ownedGatewayAdapter;
+      const admin = this.ownedAdminAdapter;
+      this.ownedGatewayAdapter = null;
+      this.ownedGatewayDsn = null;
+      this.ownedAdminAdapter = null;
+      this.ownedAdminDsn = null;
+      this.verifiedGatewayAdapterRef = null;
+      const results = await Promise.allSettled([
+        gateway ? gateway.close() : Promise.resolve(),
+        admin ? admin.close() : Promise.resolve(),
+      ]);
+      const failures = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected'
+      );
+      if (failures.length > 0) {
+        const firstReason = failures[0].reason;
+        throw firstReason instanceof Error
+          ? firstReason
+          : new Error(`Failed to close ${failures.length} PostgreSQL credential store adapter(s).`);
+      }
+    });
+  }
+
   public async healthCheck(): Promise<boolean> {
-    if (!this.isGatewayConfigured()) return false;
+    if (this.lifecycle.isClosed() || !this.isGatewayConfigured()) return false;
     try {
       const adapter = await this.ensureGatewayAdapterReady();
       const res = await adapter.query('SELECT 1 AS ok;');
@@ -1657,6 +1755,19 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
     }
   }
 
+  public async listOrganizations(options?: { limit?: number }): Promise<ApiOrganizationRecord[]> {
+    const limit = Math.max(1, Math.min(Math.floor(options?.limit ?? 100), 200));
+    try {
+      const res = await this.getAdminAdapter().query(
+        'SELECT * FROM public.organizations ORDER BY created_at DESC LIMIT $1;',
+        [limit]
+      );
+      return res.rows.map(mapOrganizationRow);
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to list API organizations.');
+    }
+  }
+
   public async createConsumer(input: CreateConsumerInput): Promise<ApiConsumerRecord> {
     const organizationId = assertValidUuid(input.organizationId, 'organizationId');
     const name = String(input.name ?? '').trim();
@@ -1708,6 +1819,30 @@ export class PostgresApiCredentialStore implements ApiCredentialStore {
       return res.rows[0] ? mapConsumerRow(res.rows[0]) : null;
     } catch (err) {
       throw sanitizeControlPlaneError(err, 'Failed to read API consumer.');
+    }
+  }
+
+  public async listConsumers(
+    organizationId: string,
+    options?: { environment?: ApiEnvironment; limit?: number }
+  ): Promise<ApiConsumerRecord[]> {
+    const cleanOrgId = assertValidUuid(organizationId, 'organizationId');
+    const limit = Math.max(1, Math.min(Math.floor(options?.limit ?? 100), 200));
+    try {
+      if (options?.environment === 'live' || options?.environment === 'test') {
+        const res = await this.getAdminAdapter().query(
+          'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid AND environment = $2 ORDER BY created_at DESC LIMIT $3;',
+          [cleanOrgId, options.environment, limit]
+        );
+        return res.rows.map(mapConsumerRow);
+      }
+      const res = await this.getAdminAdapter().query(
+        'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid ORDER BY created_at DESC LIMIT $2;',
+        [cleanOrgId, limit]
+      );
+      return res.rows.map(mapConsumerRow);
+    } catch (err) {
+      throw sanitizeControlPlaneError(err, 'Failed to list API consumers.');
     }
   }
 
@@ -1994,11 +2129,14 @@ export class SqliteTenantEvidenceStore implements TenantEvidenceStore {
   public readonly backend: 'sqlite' = 'sqlite';
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
 
   constructor(sqlitePathOrDb?: string | DatabaseSync) {
     if (sqlitePathOrDb instanceof DatabaseSync) {
       this.dbPath = ':shared:';
       this.db = sqlitePathOrDb;
+      this.ownsDb = false;
     } else {
       this.dbPath = resolvePhase2SqlitePath(sqlitePathOrDb);
       if (this.dbPath !== ':memory:') {
@@ -2008,12 +2146,25 @@ export class SqliteTenantEvidenceStore implements TenantEvidenceStore {
         timeout: 5000,
         enableForeignKeyConstraints: true,
       });
+      this.ownsDb = true;
     }
     this.initialize();
   }
 
   public isConfigured(): boolean {
-    return true;
+    return !this.closed;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.ownsDb) {
+      try {
+        this.db.close();
+      } catch {
+        // Suppress repeated close errors
+      }
+    }
   }
 
   public initialize(): void {
@@ -2039,6 +2190,7 @@ export class SqliteTenantEvidenceStore implements TenantEvidenceStore {
   }
 
   public async healthCheck(): Promise<boolean> {
+    if (this.closed) return false;
     try {
       const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
       return row?.ok === 1;
@@ -2139,6 +2291,7 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
   private readonly enforceGatewayRoleVerification: boolean;
   private readonly explicitExpectedGatewayRole: string | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
   private verifiedAdapterRef: PostgresNodeAdapter | null = null;
@@ -2171,6 +2324,7 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
   }
 
   public isConfigured(): boolean {
+    if (this.lifecycle.isClosed()) return false;
     if (this.injectedAdapter) return true;
     try {
       return Boolean(this.resolveDsn());
@@ -2180,9 +2334,10 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
   }
 
   private async resolveAdapter(): Promise<PostgresNodeAdapter> {
-    let adapter: PostgresNodeAdapter;
+    this.lifecycle.assertOpen('PostgreSQL tenant evidence store has been shut down.');
+    let rawAdapter: PostgresNodeAdapter;
     if (this.injectedAdapter) {
-      adapter = this.injectedAdapter;
+      rawAdapter = this.injectedAdapter;
     } else {
       const dsn = this.resolveDsn();
       if (!dsn) {
@@ -2191,32 +2346,46 @@ export class PostgresTenantEvidenceStore implements TenantEvidenceStore {
         );
       }
       if (this.ownedAdapter && this.ownedDsn === dsn) {
-        adapter = this.ownedAdapter;
+        rawAdapter = this.ownedAdapter;
       } else {
-        adapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
-        this.ownedAdapter = adapter;
+        rawAdapter = new PostgresNodeAdapter({ connectionString: dsn, env: this.getEnv() });
+        this.ownedAdapter = rawAdapter;
         this.ownedDsn = dsn;
         this.verifiedAdapterRef = null;
       }
     }
-    if (this.enforceGatewayRoleVerification && this.verifiedAdapterRef !== adapter) {
+    const wrapped = this.lifecycle.wrapAdapter(rawAdapter);
+    if (this.enforceGatewayRoleVerification && this.verifiedAdapterRef !== rawAdapter) {
       const expectedRole = this.resolveExpectedGatewayRole();
-      await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
-      this.verifiedAdapterRef = adapter;
+      await verifyPostgresGatewayRoleIdentity(wrapped, expectedRole);
+      this.verifiedAdapterRef = rawAdapter;
     }
-    return adapter;
+    return wrapped;
+  }
+
+  public async close(): Promise<void> {
+    return this.lifecycle.drainAndClose(async () => {
+      const adapter = this.ownedAdapter;
+      this.ownedAdapter = null;
+      this.ownedDsn = null;
+      this.verifiedAdapterRef = null;
+      if (adapter) {
+        await adapter.close();
+      }
+    });
   }
 
   public async verifyGatewayRoleIdentity(): Promise<GatewayRoleVerificationResult> {
     const adapter = await this.resolveAdapter();
+    const rawTarget = this.injectedAdapter ?? this.ownedAdapter ?? adapter;
     const expectedRole = this.resolveExpectedGatewayRole();
     const result = await verifyPostgresGatewayRoleIdentity(adapter, expectedRole);
-    this.verifiedAdapterRef = adapter;
+    this.verifiedAdapterRef = rawTarget;
     return result;
   }
 
   public async healthCheck(): Promise<boolean> {
-    if (!this.isConfigured()) return false;
+    if (this.lifecycle.isClosed() || !this.isConfigured()) return false;
     try {
       const adapter = await this.resolveAdapter();
       const res = await adapter.query('SELECT 1 AS ok;');

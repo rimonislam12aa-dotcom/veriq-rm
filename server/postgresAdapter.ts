@@ -51,6 +51,111 @@ export class PostgresConfigurationError extends Error {
   }
 }
 
+export class PostgresAdapterClosedError extends Error {
+  public readonly [SAFE_DOMAIN_TRANSACTION_ERROR] = true as const;
+  public readonly code = 'POSTGRES_ADAPTER_CLOSED';
+  public readonly statusCode = 503;
+
+  constructor(message = 'PostgreSQL database connection has been closed.') {
+    super(redactPostgresErrorText(message));
+    this.name = 'PostgresAdapterClosedError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export class ManagedPostgresStoreLifecycle {
+  private activeOperations = 0;
+  private idleWaiters: Array<() => void> = [];
+  private closed = false;
+  private closePromise: Promise<void> | null = null;
+
+  public isClosed(): boolean {
+    return this.closed;
+  }
+
+  public getActiveOperationCount(): number {
+    return this.activeOperations;
+  }
+
+  public assertOpen(message?: string): void {
+    if (this.closed) {
+      throw new PostgresAdapterClosedError(message);
+    }
+  }
+
+  public async run<T>(
+    operation: () => Promise<T>,
+    options?: { allowWhileClosing?: boolean; closedMessage?: string }
+  ): Promise<T> {
+    if (this.closed && !options?.allowWhileClosing) {
+      throw new PostgresAdapterClosedError(options?.closedMessage);
+    }
+    this.activeOperations += 1;
+    try {
+      return await operation();
+    } finally {
+      this.activeOperations = Math.max(0, this.activeOperations - 1);
+      if (this.activeOperations === 0 && this.idleWaiters.length > 0) {
+        const waiters = this.idleWaiters.splice(0, this.idleWaiters.length);
+        for (const resolve of waiters) resolve();
+      }
+    }
+  }
+
+  public wrapAdapter<TAdapter extends Pick<PostgresNodeAdapter, 'query'>>(
+    adapter: TAdapter
+  ): TAdapter {
+    this.assertOpen();
+    const candidate = adapter as unknown as Partial<PostgresNodeAdapter>;
+    return {
+      ...(typeof candidate.getTlsStatus === 'function'
+        ? { getTlsStatus: () => candidate.getTlsStatus!() }
+        : {}),
+      query: (text: string, params?: any[]) => this.run(() => candidate.query!(text, params)),
+      ...(typeof candidate.readOnlyQuery === 'function'
+        ? {
+            readOnlyQuery: (text: string, params?: any[]) =>
+              this.run(() => candidate.readOnlyQuery!(text, params)),
+          }
+        : {}),
+      ...(typeof candidate.transaction === 'function'
+        ? {
+            transaction: <T>(callback: (client: PoolClient) => Promise<T>) =>
+              this.run(() => candidate.transaction!(callback)),
+          }
+        : {}),
+      ...(typeof candidate.getStats === 'function'
+        ? { getStats: () => this.run(() => candidate.getStats!()) }
+        : {}),
+      ...(typeof candidate.healthCheck === 'function'
+        ? {
+            healthCheck: () => {
+              if (this.closed) return Promise.resolve(false);
+              return this.run(() => candidate.healthCheck!());
+            },
+          }
+        : {}),
+      close: () => Promise.resolve(),
+    } as unknown as TAdapter;
+  }
+
+  public async drainAndClose(closeOwnedAdapters: () => Promise<void>): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    this.closed = true;
+    this.closePromise = (async () => {
+      if (this.activeOperations > 0) {
+        await new Promise<void>((resolve) => {
+          this.idleWaiters.push(resolve);
+        });
+      }
+      await closeOwnedAdapters();
+    })();
+    return this.closePromise;
+  }
+}
+
 export interface PostgresAdapterConfig {
   connectionString?: string;
   max?: number;
@@ -305,6 +410,10 @@ export class PostgresNodeAdapter {
   private idleTimeout: number;
   private connectionTimeout: number;
   private readonly sslConfig: ConnectionOptions | undefined;
+  private activeOperations = 0;
+  private idleWaiters: Array<() => void> = [];
+  private closed = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(config?: PostgresAdapterConfig) {
     const env = config?.env ?? process.env;
@@ -340,6 +449,30 @@ export class PostgresNodeAdapter {
     this.connectionTimeout = config?.connectionTimeoutMillis || 10000;
   }
 
+  public isAdapterClosed(): boolean {
+    return this.closed;
+  }
+
+  public getActiveOperationCount(): number {
+    return this.activeOperations;
+  }
+
+  private async runTrackedOperation<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.closed) {
+      throw new PostgresAdapterClosedError();
+    }
+    this.activeOperations += 1;
+    try {
+      return await operation();
+    } finally {
+      this.activeOperations = Math.max(0, this.activeOperations - 1);
+      if (this.activeOperations === 0 && this.idleWaiters.length > 0) {
+        const waiters = this.idleWaiters.splice(0, this.idleWaiters.length);
+        for (const resolve of waiters) resolve();
+      }
+    }
+  }
+
   public getTlsStatus(): {
     tlsEnabled: boolean;
     rejectUnauthorized: boolean;
@@ -360,6 +493,9 @@ export class PostgresNodeAdapter {
   }
 
   public getPool(): Pool {
+    if (this.closed) {
+      throw new PostgresAdapterClosedError();
+    }
     if (!this.pool) {
       this.pool = new Pool({
         connectionString: this.connectionString,
@@ -380,114 +516,126 @@ export class PostgresNodeAdapter {
     text: string,
     params?: any[]
   ): Promise<QueryResult<T>> {
-    const pool = this.getPool();
-    try {
-      return await pool.query<T>(text, params);
-    } catch (err: any) {
-      throw createSanitizedPostgresError(err, 'PostgreSQL Query Error: ');
-    }
+    return this.runTrackedOperation(async () => {
+      const pool = this.getPool();
+      try {
+        return await pool.query<T>(text, params);
+      } catch (err: any) {
+        if (err instanceof PostgresAdapterClosedError) {
+          throw err;
+        }
+        throw createSanitizedPostgresError(err, 'PostgreSQL Query Error: ');
+      }
+    });
   }
 
   public async readOnlyQuery<T extends QueryResultRow = any>(
     text: string,
     params?: any[]
   ): Promise<QueryResult<T>> {
-    const pool = this.getPool();
-    let client: PoolClient | undefined;
-    let begun = false;
-    let committed = false;
-    let hasPrimaryError = false;
-    let primaryError: unknown;
-    let rollbackError: unknown;
-    let released = false;
+    return this.runTrackedOperation(async () => {
+      const pool = this.getPool();
+      let client: PoolClient | undefined;
+      let begun = false;
+      let committed = false;
+      let hasPrimaryError = false;
+      let primaryError: unknown;
+      let rollbackError: unknown;
+      let released = false;
 
-    try {
-      client = await pool.connect();
-      await client.query('BEGIN READ ONLY');
-      begun = true;
-      const res = await client.query<T>(text, params);
-      await client.query('COMMIT');
-      committed = true;
-      return res;
-    } catch (err: any) {
-      hasPrimaryError = true;
-      primaryError = err;
-      if (client && begun && !committed) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rbErr) {
-          rollbackError = rbErr;
+      try {
+        client = await pool.connect();
+        await client.query('BEGIN READ ONLY');
+        begun = true;
+        const res = await client.query<T>(text, params);
+        await client.query('COMMIT');
+        committed = true;
+        return res;
+      } catch (err: any) {
+        hasPrimaryError = true;
+        primaryError = err;
+        if (client && begun && !committed) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (rbErr) {
+            rollbackError = rbErr;
+          }
+        }
+        if (err instanceof PostgresAdapterClosedError) {
+          throw err;
+        }
+        throw createSanitizedPostgresError(err, 'PostgreSQL Read-Only Query Error: ');
+      } finally {
+        if (client && !released) {
+          released = true;
+          const destroyErr =
+            rollbackError !== undefined
+              ? toDestroyError(rollbackError)
+              : hasPrimaryError && !begun
+                ? toDestroyError(primaryError)
+                : undefined;
+          if (destroyErr) {
+            client.release(destroyErr);
+          } else {
+            client.release();
+          }
         }
       }
-      throw createSanitizedPostgresError(err, 'PostgreSQL Read-Only Query Error: ');
-    } finally {
-      if (client && !released) {
-        released = true;
-        const destroyErr =
-          rollbackError !== undefined
-            ? toDestroyError(rollbackError)
-            : hasPrimaryError && !begun
-              ? toDestroyError(primaryError)
-              : undefined;
-        if (destroyErr) {
-          client.release(destroyErr);
-        } else {
-          client.release();
-        }
-      }
-    }
+    });
   }
 
   public async transaction<T>(
     callback: (client: PoolClient) => Promise<T>
   ): Promise<T> {
-    const pool = this.getPool();
-    let client: PoolClient | undefined;
-    let begun = false;
-    let committed = false;
-    let hasPrimaryError = false;
-    let primaryError: unknown;
-    let rollbackError: unknown;
-    let released = false;
+    return this.runTrackedOperation(async () => {
+      const pool = this.getPool();
+      let client: PoolClient | undefined;
+      let begun = false;
+      let committed = false;
+      let hasPrimaryError = false;
+      let primaryError: unknown;
+      let rollbackError: unknown;
+      let released = false;
 
-    try {
-      client = await pool.connect();
-      await client.query('BEGIN');
-      begun = true;
-      const result = await callback(client);
-      await client.query('COMMIT');
-      committed = true;
-      return result;
-    } catch (err: any) {
-      hasPrimaryError = true;
-      primaryError = err;
-      if (client && begun && !committed) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rbErr) {
-          rollbackError = rbErr;
+      try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        begun = true;
+        const result = await callback(client);
+        await client.query('COMMIT');
+        committed = true;
+        return result;
+      } catch (err: any) {
+        hasPrimaryError = true;
+        primaryError = err;
+        if (client && begun && !committed) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (rbErr) {
+            rollbackError = rbErr;
+          }
+        }
+        if (isSafeDomainTransactionError(err)) {
+          throw err;
+        }
+        throw createSanitizedPostgresError(err);
+      } finally {
+        if (client && !released) {
+          released = true;
+          const destroyErr =
+            rollbackError !== undefined
+              ? toDestroyError(rollbackError)
+              : hasPrimaryError && !begun
+                ? toDestroyError(primaryError)
+                : undefined;
+          if (destroyErr) {
+            client.release(destroyErr);
+          } else {
+            client.release();
+          }
         }
       }
-      if (isSafeDomainTransactionError(err)) {
-        throw err;
-      }
-      throw createSanitizedPostgresError(err);
-    } finally {
-      if (client && !released) {
-        released = true;
-        const destroyErr =
-          rollbackError !== undefined
-            ? toDestroyError(rollbackError)
-            : hasPrimaryError && !begun
-              ? toDestroyError(primaryError)
-              : undefined;
-        if (destroyErr) {
-          client.release(destroyErr);
-        } else {
-          client.release();
-        }
-      }
-    }
+    });
   }
 
   public async getStats(): Promise<Record<string, number>> {
@@ -505,6 +653,9 @@ export class PostgresNodeAdapter {
   }
 
   public async healthCheck(): Promise<boolean> {
+    if (this.closed) {
+      return false;
+    }
     try {
       const res = await this.query('SELECT 1 AS health;');
       return res.rows[0]?.health === 1;
@@ -514,14 +665,26 @@ export class PostgresNodeAdapter {
   }
 
   public async close(): Promise<void> {
-    if (this.pool) {
-      try {
-        await this.pool.end();
-      } catch {
-        // Suppress shutdown errors
-      }
-      this.pool = null;
+    if (this.closePromise) {
+      return this.closePromise;
     }
+    this.closed = true;
+    this.closePromise = (async () => {
+      if (this.activeOperations > 0) {
+        await new Promise<void>((resolve) => {
+          this.idleWaiters.push(resolve);
+        });
+      }
+      if (this.pool) {
+        try {
+          await this.pool.end();
+        } catch {
+          // Suppress shutdown errors
+        }
+        this.pool = null;
+      }
+    })();
+    return this.closePromise;
   }
 }
 
@@ -532,4 +695,12 @@ export function getPostgresAdapter(): PostgresNodeAdapter {
     globalPostgresAdapter = new PostgresNodeAdapter();
   }
   return globalPostgresAdapter;
+}
+
+export async function closeGlobalPostgresAdapter(): Promise<void> {
+  const adapter = globalPostgresAdapter;
+  globalPostgresAdapter = null;
+  if (adapter) {
+    await adapter.close();
+  }
 }

@@ -13,6 +13,8 @@ import {
   resolvePhase2SqlitePath,
 } from '../../phase2Db.js';
 import {
+  ManagedPostgresStoreLifecycle,
+  PostgresAdapterClosedError,
   PostgresConfigurationError,
   PostgresNodeAdapter,
 } from '../../postgresAdapter.js';
@@ -125,6 +127,7 @@ export interface ApiIdempotencyStore {
   readonly backend: HistoryBackend;
   isConfigured(): boolean;
   healthCheck(): Promise<boolean>;
+  close?(): void | Promise<void>;
   beginOrReplay(input: BeginIdempotencyInput): Promise<IdempotencyBeginResult>;
   complete(input: CompleteIdempotencyInput): Promise<{ stored: boolean; responseTooLarge: boolean }>;
   fail(input: FailIdempotencyInput): Promise<boolean>;
@@ -572,11 +575,14 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   public readonly backend: 'sqlite' = 'sqlite';
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
 
   constructor(sqlitePathOrDb?: string | DatabaseSync) {
     if (sqlitePathOrDb instanceof DatabaseSync) {
       this.dbPath = ':shared:';
       this.db = sqlitePathOrDb;
+      this.ownsDb = false;
     } else {
       this.dbPath = resolvePhase2SqlitePath(sqlitePathOrDb);
       if (this.dbPath !== ':memory:') {
@@ -586,6 +592,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
         timeout: 5000,
         enableForeignKeyConstraints: true,
       });
+      this.ownsDb = true;
       if (this.dbPath !== ':memory:') {
         this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
       }
@@ -594,7 +601,19 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public isConfigured(): boolean {
-    return true;
+    return !this.closed;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.ownsDb) {
+      try {
+        this.db.close();
+      } catch {
+        // Suppress repeated close errors
+      }
+    }
   }
 
   public initialize(): void {
@@ -674,6 +693,7 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public async healthCheck(): Promise<boolean> {
+    if (this.closed) return false;
     try {
       const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
       return row?.ok === 1;
@@ -683,6 +703,9 @@ export class SqliteApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public async beginOrReplay(input: BeginIdempotencyInput): Promise<IdempotencyBeginResult> {
+    if (this.closed) {
+      throw new PostgresAdapterClosedError('API idempotency store has been shut down.');
+    }
     const valid = validateBeginInput(input);
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -1073,6 +1096,7 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
   public readonly backend: 'postgres' = 'postgres';
   private readonly injectedAdapter: PostgresNodeAdapter | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
 
@@ -1082,6 +1106,7 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   public isConfigured(): boolean {
+    if (this.lifecycle.isClosed()) return false;
     if (this.injectedAdapter) return true;
     try {
       const env = this.getEnv();
@@ -1097,7 +1122,10 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
   }
 
   private resolveAdapter(): PostgresNodeAdapter {
-    if (this.injectedAdapter) return this.injectedAdapter;
+    this.lifecycle.assertOpen('PostgreSQL API idempotency store has been shut down.');
+    if (this.injectedAdapter) {
+      return this.lifecycle.wrapAdapter(this.injectedAdapter);
+    }
     const env = this.getEnv();
     let dsn: string | null;
     try {
@@ -1116,22 +1144,33 @@ export class PostgresApiIdempotencyStore implements ApiIdempotencyStore {
     }
     assertHistoryRuntimeDsnRole(dsn, env);
     if (this.ownedAdapter && this.ownedDsn === dsn) {
-      return this.ownedAdapter;
+      return this.lifecycle.wrapAdapter(this.ownedAdapter);
     }
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env });
     this.ownedAdapter = adapter;
     this.ownedDsn = dsn;
-    return adapter;
+    return this.lifecycle.wrapAdapter(adapter);
   }
 
   public async healthCheck(): Promise<boolean> {
-    if (!this.isConfigured()) return false;
+    if (this.lifecycle.isClosed() || !this.isConfigured()) return false;
     try {
       const res = await this.resolveAdapter().query('SELECT 1 AS health;');
       return res.rows[0]?.health === 1;
     } catch {
       return false;
     }
+  }
+
+  public async close(): Promise<void> {
+    return this.lifecycle.drainAndClose(async () => {
+      const adapter = this.ownedAdapter;
+      this.ownedAdapter = null;
+      this.ownedDsn = null;
+      if (adapter) {
+        await adapter.close();
+      }
+    });
   }
 
   public async beginOrReplay(input: BeginIdempotencyInput): Promise<IdempotencyBeginResult> {

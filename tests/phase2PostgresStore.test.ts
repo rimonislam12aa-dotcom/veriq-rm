@@ -232,18 +232,18 @@ describe('Phase2Store factory & Phase2PostgresStore unit tests', () => {
   });
 });
 
-describe('PostgreSQL migration runner (001..013)', () => {
-  it('discovers 001..013 in order, supports dry-run, and fails closed without DB env vars', async () => {
+describe('PostgreSQL migration runner (001..013, 015; 014 reserved)', () => {
+  it('discovers 001..013 and 015 in order, supports dry-run, and fails closed without DB env vars', async () => {
     const { discoverMigrations, runMigrations } = await import('../scripts/run-migrations.js');
     const migrations = discoverMigrations();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013']
+      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015']
     );
 
     const dry = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(dry.dryRun, true);
-    assert.equal(dry.total, 13);
+    assert.equal(dry.total, 14);
     assert.deepEqual(dry.applied, []);
 
     await assert.rejects(
@@ -313,6 +313,7 @@ describe('PostgreSQL migration runner (001..013)', () => {
         if (sql.includes("'011'")) appliedVersions.add('011');
         if (sql.includes("'012'")) appliedVersions.add('012');
         if (sql.includes("'013'")) appliedVersions.add('013');
+        if (sql.includes("'015'")) appliedVersions.add('015');
         return { rows: [], rowCount: 0 };
       },
       release: () => {},
@@ -334,15 +335,15 @@ describe('PostgreSQL migration runner (001..013)', () => {
       });
       assert.equal(res.dryRun, false);
       assert.equal(res.skipped.length, 2);
-      assert.equal(res.applied.length, 11);
-      assert.equal(sqlExecutedCount, 11);
+      assert.equal(res.applied.length, 12);
+      assert.equal(sqlExecutedCount, 12);
       assert.deepEqual(
         res.skipped.map((f) => f.slice(0, 3)),
         ['001', '002']
       );
       assert.deepEqual(
         res.applied.map((f) => f.slice(0, 3)),
-        ['003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013']
+        ['003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015']
       );
     } finally {
       pool.connect = origConnect;

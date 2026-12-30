@@ -12,6 +12,7 @@ import {
   resolvePhase2SqlitePath,
 } from '../phase2Db.js';
 import {
+  ManagedPostgresStoreLifecycle,
   PostgresConfigurationError,
   PostgresNodeAdapter,
 } from '../postgresAdapter.js';
@@ -92,6 +93,7 @@ export interface DurableEventStore {
   readonly backend: HistoryBackend;
   isConfigured(): boolean;
   healthCheck(): Promise<boolean>;
+  close?(): void | Promise<void>;
   enqueueEvent(input: {
     event: VeriqDomainEvent;
     maxAttempts?: number;
@@ -272,9 +274,14 @@ export class SqliteDurableEventStore implements DurableEventStore {
   }
 
   public close(): void {
+    if (!this.configured) return;
     this.configured = false;
     if (this.ownsDb) {
-      this.db.close();
+      try {
+        this.db.close();
+      } catch {
+        // Suppress repeated close errors
+      }
     }
   }
 
@@ -653,19 +660,23 @@ export class SqliteDurableEventStore implements DurableEventStore {
  */
 export class PostgresDurableEventStore implements DurableEventStore {
   public readonly backend: HistoryBackend = 'postgres';
+  private readonly injectedAdapter: PostgresNodeAdapter | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
-  private adapter: PostgresNodeAdapter | null;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
+  private ownedAdapter: PostgresNodeAdapter | null = null;
+  private ownedDsn: string | null = null;
 
   constructor(options?: {
     adapter?: PostgresNodeAdapter;
     getEnv?: () => NodeJS.ProcessEnv;
   }) {
     this.getEnv = options?.getEnv ?? (() => process.env);
-    this.adapter = options?.adapter ?? null;
+    this.injectedAdapter = options?.adapter ?? null;
   }
 
   public isConfigured(): boolean {
-    if (this.adapter !== null) return true;
+    if (this.lifecycle.isClosed()) return false;
+    if (this.injectedAdapter !== null) return true;
     try {
       const env = this.getEnv();
       const dsn = resolveHistoryPostgresConnectionString(env);
@@ -678,7 +689,10 @@ export class PostgresDurableEventStore implements DurableEventStore {
   }
 
   private getAdapter(): PostgresNodeAdapter {
-    if (this.adapter) return this.adapter;
+    this.lifecycle.assertOpen('PostgreSQL durable event store has been shut down.');
+    if (this.injectedAdapter) {
+      return this.lifecycle.wrapAdapter(this.injectedAdapter);
+    }
     const env = this.getEnv();
     let dsn: string | null;
     try {
@@ -696,13 +710,18 @@ export class PostgresDurableEventStore implements DurableEventStore {
       );
     }
     assertHistoryRuntimeDsnRole(dsn, env);
+    if (this.ownedAdapter && this.ownedDsn === dsn) {
+      return this.lifecycle.wrapAdapter(this.ownedAdapter);
+    }
     try {
-      this.adapter = new PostgresNodeAdapter({
+      const adapter = new PostgresNodeAdapter({
         connectionString: dsn,
         nodeEnv: env.NODE_ENV,
         env,
       });
-      return this.adapter;
+      this.ownedAdapter = adapter;
+      this.ownedDsn = dsn;
+      return this.lifecycle.wrapAdapter(adapter);
     } catch (err) {
       if (err instanceof PostgresConfigurationError) {
         throw new DatabaseNotConfiguredError(err.message);
@@ -712,16 +731,24 @@ export class PostgresDurableEventStore implements DurableEventStore {
   }
 
   public async close(): Promise<void> {
-    if (this.adapter) {
-      await this.adapter.close();
-      this.adapter = null;
-    }
+    return this.lifecycle.drainAndClose(async () => {
+      const adapter = this.ownedAdapter;
+      this.ownedAdapter = null;
+      this.ownedDsn = null;
+      if (adapter) {
+        await adapter.close();
+      }
+    });
   }
 
   public async healthCheck(): Promise<boolean> {
-    if (!this.isConfigured()) return false;
-    const res = await this.getAdapter().query<{ ok: number }>('SELECT 1 AS ok');
-    return res.rows[0]?.ok === 1;
+    if (this.lifecycle.isClosed() || !this.isConfigured()) return false;
+    try {
+      const res = await this.getAdapter().query<{ ok: number }>('SELECT 1 AS ok');
+      return res.rows[0]?.ok === 1;
+    } catch {
+      return false;
+    }
   }
 
   public async enqueueEvent(input: {

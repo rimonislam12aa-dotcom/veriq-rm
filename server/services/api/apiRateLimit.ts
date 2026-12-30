@@ -84,12 +84,14 @@ export interface TenantRateLimitAcquireContext {
 export interface TenantRateLimitBackend {
   getBackendInfo(): TenantRateLimitBackendInfo;
   healthCheck?(): boolean | Promise<boolean>;
+  getPendingWorkCount?(): number;
   checkAndAcquire(
     bucketKey: string,
     limits: EffectiveTenantLimits,
     nowMs: number,
     context?: TenantRateLimitAcquireContext
   ): TenantRateLimitDecision | Promise<TenantRateLimitDecision>;
+  stopBucketCleanupLoop?(): void;
   close?(): void | Promise<void>;
 }
 
@@ -140,15 +142,28 @@ async function withBackendTimeout<T>(
   }
 }
 
-function wrapSafeRelease(release: () => void): () => void {
+function wrapSafeRelease(
+  release: () => void | Promise<unknown>,
+  onTrackedPromise?: (promise: Promise<void>) => void
+): () => Promise<void> {
   let released = false;
   return () => {
-    if (released) return;
+    if (released) return Promise.resolve();
     released = true;
     try {
-      release();
+      const result = release();
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        const tracked = Promise.resolve(result).then(
+          () => undefined,
+          () => undefined
+        );
+        onTrackedPromise?.(tracked);
+        return tracked;
+      }
+      return Promise.resolve();
     } catch {
       // Never crash response cleanup if lease release fails
+      return Promise.resolve();
     }
   };
 }
@@ -224,6 +239,8 @@ export class TenantRateLimiter {
   private readonly maxTrackedBuckets: number;
   private readonly liveOverrides?: TenantEnvironmentPolicyOverrides;
   private readonly testOverrides?: TenantEnvironmentPolicyOverrides;
+  private readonly pendingBackendOps = new Set<Promise<unknown>>();
+  private closed = false;
   private closePromise: Promise<void> | null = null;
 
   constructor(options?: TenantRateLimiterOptions) {
@@ -241,16 +258,49 @@ export class TenantRateLimiter {
     this.testOverrides = options?.testOverrides;
   }
 
+  private trackPendingOp<T>(promise: Promise<T>): Promise<T> {
+    const tracked = promise.then(
+      () => undefined,
+      () => undefined
+    );
+    this.pendingBackendOps.add(tracked);
+    void tracked.finally(() => {
+      this.pendingBackendOps.delete(tracked);
+    });
+    return promise;
+  }
+
+  public getPendingWorkCount(): number {
+    const backendPending =
+      this.backend && typeof this.backend.getPendingWorkCount === 'function'
+        ? this.backend.getPendingWorkCount()
+        : 0;
+    return Math.max(this.pendingBackendOps.size, backendPending);
+  }
+
+  public async waitForPendingWork(): Promise<void> {
+    while (this.pendingBackendOps.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingBackendOps));
+    }
+  }
+
   public async close(): Promise<void> {
     if (this.closePromise) {
       return this.closePromise;
     }
+    this.closed = true;
+    this.stopCleanupLoop();
     this.closePromise = Promise.resolve().then(async () => {
+      await this.waitForPendingWork();
       if (this.backend && typeof this.backend.close === 'function') {
         await this.backend.close();
       }
     });
     return this.closePromise;
+  }
+
+  public stopCleanupLoop(): void {
+    this.backend?.stopBucketCleanupLoop?.();
   }
 
   private requiresDistributedBackend(): boolean {
@@ -328,6 +378,12 @@ export class TenantRateLimiter {
   public async checkAndAcquireAsync(
     principal: ApiCredentialPrincipal
   ): Promise<TenantRateLimitDecision> {
+    if (this.closed) {
+      throw new ServiceUnavailableError(
+        'Rate-limit backend has been shut down; request rejected to fail closed.',
+        { code: 'API_RATE_LIMIT_BACKEND_UNAVAILABLE' }
+      );
+    }
     if (!this.backend) {
       if (this.requiresDistributedBackend()) {
         throw new ServiceUnavailableError(
@@ -357,15 +413,20 @@ export class TenantRateLimiter {
     const safeTimeout = Math.max(25, Math.min(Math.floor(this.backendTimeoutMs), 30_000));
     let outerTimedOut = false;
     let timer: NodeJS.Timeout | undefined;
-    const backendPromise = Promise.resolve().then(() =>
-      this.backend!.checkAndAcquire(bucketKey, limits, nowMs, context)
+    const trackRelease = (p: Promise<void>) => {
+      void this.trackPendingOp(p);
+    };
+    const backendPromise = this.trackPendingOp(
+      Promise.resolve().then(() =>
+        this.backend!.checkAndAcquire(bucketKey, limits, nowMs, context)
+      )
     );
 
     // Guarantee any late-resolving decision after caller timeout immediately releases its lease.
     void backendPromise.then(
       (lateDecision) => {
         if (outerTimedOut && lateDecision?.allowed) {
-          wrapSafeRelease(lateDecision.release)();
+          void wrapSafeRelease(lateDecision.release, trackRelease)();
         }
       },
       () => {
@@ -391,7 +452,7 @@ export class TenantRateLimiter {
       ]);
       return {
         ...decision,
-        release: wrapSafeRelease(decision.release),
+        release: wrapSafeRelease(decision.release, trackRelease),
       };
     } catch (err) {
       if (err instanceof ServiceUnavailableError) {
@@ -565,7 +626,10 @@ export class TenantRateLimiter {
     };
   }
 
-  public middleware(fallbackMiddleware?: (req: Request, res: Response, next: NextFunction) => void) {
+  public middleware(
+    fallbackMiddleware?: (req: Request, res: Response, next: NextFunction) => void,
+    options?: { onReleaseTriggered?: () => void }
+  ) {
     return (req: Request, res: Response, next: NextFunction): void => {
       const ctx = getRequestContext(req);
       const principal = ctx?.apiPrincipal;
@@ -579,9 +643,20 @@ export class TenantRateLimiter {
       }
 
       const handleDecision = (decision: TenantRateLimitDecision): void => {
-        res.setHeader('X-VERIQ-RateLimit-Limit', String(decision.limit));
-        res.setHeader('X-VERIQ-RateLimit-Remaining', String(decision.remaining));
-        res.setHeader('X-VERIQ-RateLimit-Reset', decision.resetAtIso);
+        const isClosed = Boolean(res.writableEnded || res.destroyed || res.closed);
+        if (isClosed) {
+          if (decision.allowed) {
+            decision.release();
+            options?.onReleaseTriggered?.();
+          }
+          return;
+        }
+
+        if (!res.headersSent) {
+          res.setHeader('X-VERIQ-RateLimit-Limit', String(decision.limit));
+          res.setHeader('X-VERIQ-RateLimit-Remaining', String(decision.remaining));
+          res.setHeader('X-VERIQ-RateLimit-Reset', decision.resetAtIso);
+        }
 
         if (!decision.allowed) {
           const message =
@@ -608,7 +683,13 @@ export class TenantRateLimiter {
           return;
         }
 
-        const cleanup = () => decision.release();
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          decision.release();
+          options?.onReleaseTriggered?.();
+        };
         res.once('finish', cleanup);
         res.once('close', cleanup);
         next();
@@ -616,7 +697,9 @@ export class TenantRateLimiter {
 
       if (this.backend || this.requiresDistributedBackend()) {
         void this.checkAndAcquireAsync(principal).then(handleDecision, (err) => {
-          sendError(res, err, { ctx });
+          if (!res.writableEnded && !res.destroyed && !res.closed && !res.headersSent) {
+            sendError(res, err, { ctx });
+          }
         });
         return;
       }
@@ -661,6 +744,7 @@ export interface ApiUsageSummary {
 export interface ApiUsageMeterBackend {
   getBackendInfo(): TenantRateLimitBackendInfo;
   healthCheck?(): boolean | Promise<boolean>;
+  getPendingWorkCount?(): number;
   record(event: ApiUsageEvent): void | Promise<void>;
   getSummary(
     organizationId: string,
@@ -706,6 +790,9 @@ export class ApiUsageMeter {
   private readonly maxDedupeKeys: number;
   private readonly onUsageEvent?: (event: ApiUsageEvent) => void | Promise<void>;
   private readonly backend: ApiUsageMeterBackend | null;
+  private readonly pendingWrites = new Set<Promise<void>>();
+  private failedWriteCount = 0;
+  private closed = false;
   private closePromise: Promise<void> | null = null;
 
   constructor(options?: ApiUsageMeterOptions) {
@@ -714,11 +801,31 @@ export class ApiUsageMeter {
     this.backend = options?.backend ?? null;
   }
 
+  public getPendingWriteCount(): number {
+    const backendPending =
+      this.backend && typeof this.backend.getPendingWorkCount === 'function'
+        ? this.backend.getPendingWorkCount()
+        : 0;
+    return Math.max(this.pendingWrites.size, backendPending);
+  }
+
+  public getFailedWriteCount(): number {
+    return this.failedWriteCount;
+  }
+
+  public async waitForPendingWrites(): Promise<void> {
+    while (this.pendingWrites.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingWrites));
+    }
+  }
+
   public async close(): Promise<void> {
     if (this.closePromise) {
       return this.closePromise;
     }
+    this.closed = true;
     this.closePromise = Promise.resolve().then(async () => {
+      await this.waitForPendingWrites();
       if (this.backend && typeof this.backend.close === 'function') {
         await this.backend.close();
       }
@@ -782,6 +889,9 @@ export class ApiUsageMeter {
     timestamp?: string;
     eventIdempotencyKey?: string;
   }): boolean {
+    if (this.closed) {
+      return false;
+    }
     const rawIdemKey = normalizeUsageEventIdempotencyKey(input.eventIdempotencyKey);
     const scopedIdem = rawIdemKey
       ? `${input.principal.organizationId}:${input.principal.environment}:${rawIdemKey}`
@@ -911,18 +1021,24 @@ export class ApiUsageMeter {
         };
 
         try {
-          void Promise.resolve(this.backend.record(event)).then(
+          const writeOp = Promise.resolve(this.backend.record(event)).then(
             () => {
               recordLocalSuccess();
             },
             () => {
+              this.failedWriteCount += 1;
               if (scopedIdem) {
                 this.inFlightIdempotencyKeys.delete(scopedIdem);
               }
               // Never break API responses on usage backend errors; key stays retryable.
             }
           );
+          this.pendingWrites.add(writeOp);
+          void writeOp.finally(() => {
+            this.pendingWrites.delete(writeOp);
+          });
         } catch {
+          this.failedWriteCount += 1;
           if (scopedIdem) {
             this.inFlightIdempotencyKeys.delete(scopedIdem);
           }
@@ -931,8 +1047,12 @@ export class ApiUsageMeter {
       }
       if (this.onUsageEvent) {
         try {
-          void Promise.resolve(this.onUsageEvent(event)).catch(() => {
+          const hookOp = Promise.resolve(this.onUsageEvent(event)).catch(() => {
             // Never break API responses on usage hook errors
+          });
+          this.pendingWrites.add(hookOp);
+          void hookOp.finally(() => {
+            this.pendingWrites.delete(hookOp);
           });
         } catch {
           // Never break API responses on synchronous usage hook errors
