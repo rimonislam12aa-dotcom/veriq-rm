@@ -701,6 +701,54 @@ export class UserAuthService {
     };
   }
 
+  public async updateProfileDisplayName(
+    userId: string,
+    displayName: string
+  ): Promise<PublicUserSummary> {
+    const cleanName = normalizeDisplayName(displayName);
+    const updated = await this.store.updateUserDisplayName(
+      userId,
+      cleanName,
+      new Date(this.now()).toISOString()
+    );
+    return toPublicUserSummary(updated);
+  }
+
+  public async listActiveSessionsForUser(
+    userId: string,
+    currentSessionId?: string
+  ): Promise<Array<PublicUserSessionSummary & { isCurrent: boolean }>> {
+    const nowIso = new Date(this.now()).toISOString();
+    const sessions = await this.store.listActiveUserSessions(userId, nowIso);
+    return sessions.map((session) => ({
+      ...toPublicUserSessionSummary(session),
+      isCurrent: Boolean(currentSessionId && session.id === currentSessionId),
+    }));
+  }
+
+  public async revokeUserSessionForUser(
+    userId: string,
+    sessionId: string
+  ): Promise<boolean> {
+    return this.store.revokeUserSessionForUser(
+      userId,
+      sessionId,
+      new Date(this.now()).toISOString()
+    );
+  }
+
+  public async revokeOtherUserSessions(
+    userId: string,
+    keepSessionId: string
+  ): Promise<{ revokedCount: number }> {
+    const revokedCount = await this.store.revokeOtherUserSessions(
+      userId,
+      keepSessionId,
+      new Date(this.now()).toISOString()
+    );
+    return { revokedCount };
+  }
+
   /**
    * Service-layer password change (revokes all other active sessions for this user).
    * Intentionally kept off the HTTP surface until a dedicated password-change UX/email

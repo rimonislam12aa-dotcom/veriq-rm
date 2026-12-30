@@ -217,6 +217,11 @@ export interface UserIdentityStore {
   findUserByEmail(emailNormalized: string): Promise<UserRecord | null>;
   findUserById(userId: string): Promise<UserRecord | null>;
   updateUserLastLoginAt(userId: string, loggedInAtIso: string): Promise<void>;
+  updateUserDisplayName(
+    userId: string,
+    displayName: string,
+    nowIso?: string
+  ): Promise<UserRecord>;
   updateUserPasswordHash(
     userId: string,
     passwordHash: string,
@@ -229,11 +234,22 @@ export interface UserIdentityStore {
     nowIso?: string
   ): Promise<{ revokedSessions: number; revokedCredentials: number }>;
 
-  // User sessions (separate from anonymous client_sessions)
+  // User sessions (separate from anonymous client_sessions; soft-revocation only in runtime store)
   createUserSession(input: CreateUserSessionInput): Promise<UserSessionRecord>;
   findSessionWithUserByTokenHash(tokenSha256: string): Promise<UserSessionLookupResult | null>;
+  listActiveUserSessions(userId: string, nowIso?: string): Promise<UserSessionRecord[]>;
   touchUserSessionLastSeenAt(sessionId: string, lastSeenAtIso: string): Promise<void>;
   revokeUserSessionById(sessionId: string, revokedAtIso?: string): Promise<boolean>;
+  revokeUserSessionForUser(
+    userId: string,
+    sessionId: string,
+    revokedAtIso?: string
+  ): Promise<boolean>;
+  revokeOtherUserSessions(
+    userId: string,
+    keepSessionId: string,
+    revokedAtIso?: string
+  ): Promise<number>;
   revokeUserSessionByTokenHash(tokenSha256: string, revokedAtIso?: string): Promise<boolean>;
   rotateUserSession(
     oldSessionId: string,
@@ -906,6 +922,33 @@ export class SqliteUserIdentityStore implements UserIdentityStore {
       .run(loggedInAtIso, loggedInAtIso, userId.trim().toLowerCase());
   }
 
+  public async updateUserDisplayName(
+    userId: string,
+    displayName: string,
+    nowIso = new Date().toISOString()
+  ): Promise<UserRecord> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
+    if (trimmed.length < 1 || trimmed.length > 120) {
+      throw new ValidationError('Display name must be between 1 and 120 characters.', {
+        code: 'INVALID_DISPLAY_NAME',
+      });
+    }
+    const res = this.db
+      .prepare('UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?')
+      .run(trimmed, nowIso, cleanUserId);
+    if (!res.changes) {
+      throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+    }
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(cleanUserId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+    }
+    return mapUserRow(row);
+  }
+
   public async updateUserPasswordHash(
     userId: string,
     passwordHash: string,
@@ -1033,6 +1076,22 @@ export class SqliteUserIdentityStore implements UserIdentityStore {
     };
   }
 
+  public async listActiveUserSessions(
+    userId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<UserSessionRecord[]> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_sessions
+         WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+         ORDER BY last_seen_at DESC, created_at DESC, id DESC
+         LIMIT 100`
+      )
+      .all(cleanUserId, nowIso) as Record<string, unknown>[];
+    return rows.map(mapUserSessionRow);
+  }
+
   public async touchUserSessionLastSeenAt(sessionId: string, lastSeenAtIso: string): Promise<void> {
     if (!isValidUuid(sessionId)) return;
     this.db
@@ -1051,6 +1110,35 @@ export class SqliteUserIdentityStore implements UserIdentityStore {
       )
       .run(revokedAtIso, sessionId.trim().toLowerCase());
     return Number(res.changes ?? 0) > 0;
+  }
+
+  public async revokeUserSessionForUser(
+    userId: string,
+    sessionId: string,
+    revokedAtIso = new Date().toISOString()
+  ): Promise<boolean> {
+    if (!isValidUuid(userId) || !isValidUuid(sessionId)) return false;
+    const res = this.db
+      .prepare(
+        'UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND user_id = ?'
+      )
+      .run(revokedAtIso, sessionId.trim().toLowerCase(), userId.trim().toLowerCase());
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public async revokeOtherUserSessions(
+    userId: string,
+    keepSessionId: string,
+    revokedAtIso = new Date().toISOString()
+  ): Promise<number> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const cleanKeepSessionId = assertValidUuid(keepSessionId, 'keepSessionId');
+    const res = this.db
+      .prepare(
+        'UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND id <> ? AND revoked_at IS NULL'
+      )
+      .run(revokedAtIso, cleanUserId, cleanKeepSessionId);
+    return Number(res.changes ?? 0);
   }
 
   public async revokeUserSessionByTokenHash(
@@ -2048,6 +2136,29 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
     );
   }
 
+  public async updateUserDisplayName(
+    userId: string,
+    displayName: string,
+    _nowIso = new Date().toISOString()
+  ): Promise<UserRecord> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
+    if (trimmed.length < 1 || trimmed.length > 120) {
+      throw new ValidationError('Display name must be between 1 and 120 characters.', {
+        code: 'INVALID_DISPLAY_NAME',
+      });
+    }
+    const adapter = await this.ensureAdapterReady();
+    const res = await adapter.query(
+      'UPDATE public.users SET display_name = $2 WHERE id = $1::uuid RETURNING *;',
+      [cleanUserId, trimmed]
+    );
+    if (!res.rows[0]) {
+      throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+    }
+    return mapUserRow(res.rows[0]);
+  }
+
   public async updateUserPasswordHash(
     userId: string,
     passwordHash: string,
@@ -2187,6 +2298,22 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
     };
   }
 
+  public async listActiveUserSessions(
+    userId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<UserSessionRecord[]> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const adapter = await this.ensureAdapterReady();
+    const res = await adapter.query(
+      `SELECT * FROM public.user_sessions
+       WHERE user_id = $1::uuid AND revoked_at IS NULL AND expires_at > $2::timestamptz
+       ORDER BY last_seen_at DESC, created_at DESC, id DESC
+       LIMIT 100;`,
+      [cleanUserId, nowIso]
+    );
+    return res.rows.map(mapUserSessionRow);
+  }
+
   public async touchUserSessionLastSeenAt(sessionId: string, lastSeenAtIso: string): Promise<void> {
     if (!isValidUuid(sessionId)) return;
     const adapter = await this.ensureAdapterReady();
@@ -2207,6 +2334,35 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
       [sessionId.trim().toLowerCase(), revokedAtIso]
     );
     return Number(res.rowCount ?? 0) > 0;
+  }
+
+  public async revokeUserSessionForUser(
+    userId: string,
+    sessionId: string,
+    revokedAtIso = new Date().toISOString()
+  ): Promise<boolean> {
+    if (!isValidUuid(userId) || !isValidUuid(sessionId)) return false;
+    const adapter = await this.ensureAdapterReady();
+    const res = await adapter.query(
+      'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $3::timestamptz) WHERE id = $1::uuid AND user_id = $2::uuid;',
+      [sessionId.trim().toLowerCase(), userId.trim().toLowerCase(), revokedAtIso]
+    );
+    return Number(res.rowCount ?? 0) > 0;
+  }
+
+  public async revokeOtherUserSessions(
+    userId: string,
+    keepSessionId: string,
+    revokedAtIso = new Date().toISOString()
+  ): Promise<number> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const cleanKeepSessionId = assertValidUuid(keepSessionId, 'keepSessionId');
+    const adapter = await this.ensureAdapterReady();
+    const res = await adapter.query(
+      'UPDATE public.user_sessions SET revoked_at = $3::timestamptz WHERE user_id = $1::uuid AND id <> $2::uuid AND revoked_at IS NULL;',
+      [cleanUserId, cleanKeepSessionId, revokedAtIso]
+    );
+    return Number(res.rowCount ?? 0);
   }
 
   public async revokeUserSessionByTokenHash(
