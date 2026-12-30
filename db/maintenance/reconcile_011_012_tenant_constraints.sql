@@ -128,6 +128,8 @@ DECLARE
   v_uq_idx_valid BOOLEAN;
   v_reusable_idx TEXT;
   v_name_conflict BOOLEAN;
+  v_cred_null_count BIGINT;
+  v_cred_dup_count BIGINT;
   v_orphan_count BIGINT;
   v_null_org_count BIGINT;
   v_cross_org_count BIGINT;
@@ -332,6 +334,33 @@ BEGIN
     IF v_name_conflict THEN
       RAISE EXCEPTION
         'Constraint name conflict: uq_api_credentials_org_id already exists on public.api_credentials with an incompatible definition.';
+    END IF;
+
+    -- Explicit row-level NULL and duplicate preflight before index promotion or constraint creation
+    SELECT COUNT(*)
+      INTO v_cred_null_count
+    FROM public.api_credentials
+    WHERE organization_id IS NULL OR id IS NULL;
+
+    IF v_cred_null_count > 0 THEN
+      RAISE EXCEPTION
+        'Data integrity preflight failed on public.api_credentials: % row(s) have NULL organization_id or id. Aborting without modifying any rows.',
+        v_cred_null_count;
+    END IF;
+
+    SELECT COUNT(*)
+      INTO v_cred_dup_count
+    FROM (
+      SELECT organization_id, id
+      FROM public.api_credentials
+      GROUP BY organization_id, id
+      HAVING COUNT(*) > 1
+    ) dup;
+
+    IF v_cred_dup_count > 0 THEN
+      RAISE EXCEPTION
+        'Data integrity preflight failed on public.api_credentials: % duplicate (organization_id, id) pair(s) detected. Aborting without modifying any rows.',
+        v_cred_dup_count;
     END IF;
 
     -- Look for an eligible standalone unique btree index to promote via USING INDEX (zero duplicate index)

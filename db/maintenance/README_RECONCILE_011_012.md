@@ -32,7 +32,7 @@ It also **verifies (fail-closed, read-only)** that `public.api_consumers` has a 
 
 | Phase | Transaction | Timeouts | Locking & Effect |
 | --- | --- | --- | --- |
-| **Phase 1** | `BEGIN; ... COMMIT;` #1 | `lock_timeout = '5s'`, `statement_timeout = '60s'` | Acquires `pg_advisory_xact_lock(hashtextextended('veriq_schema_migrations', 0))`. Runs fail-closed target, ledger, column-type, PK, `api_consumers` UNIQUE, and orphan/cross-org data preflight checks. Reconciles `uq_api_credentials_org_id` (reusing an eligible valid non-partial btree unique index via `USING INDEX` when present). Adds missing `012` composite FKs with `NOT VALID` (short `SHARE ROW EXCLUSIVE` lock; immediately enforces constraints on new/updated writes without scanning existing rows). |
+| **Phase 1** | `BEGIN; ... COMMIT;` #1 | `lock_timeout = '5s'`, `statement_timeout = '60s'` | Acquires `pg_advisory_xact_lock(hashtextextended('veriq_schema_migrations', 0))`. Runs fail-closed target, ledger, column-type, PK, `api_consumers` UNIQUE, `api_credentials` NULL/duplicate `(organization_id, id)`, and `012` orphan/cross-org data preflight checks. Reconciles `uq_api_credentials_org_id` (reusing an eligible valid non-partial btree unique index via `USING INDEX` when present). Adds missing `012` composite FKs with `NOT VALID` (short `SHARE ROW EXCLUSIVE` lock; immediately enforces constraints on new/updated writes without scanning existing rows). |
 | **Phase 2** | `BEGIN; ... COMMIT;` #2 | `lock_timeout = '5s'`, `statement_timeout = '120s'` | Acquires the same advisory lock. Runs `ALTER TABLE ... VALIDATE CONSTRAINT` on each unvalidated `012` composite FK (`SHARE UPDATE EXCLUSIVE` lock; does **not** block concurrent reads or writes). Executes fail-closed postflight assertions confirming `convalidated = true` and valid backing indexes. |
 
 > **Important:** `NOT VALID` does **not** permanently bypass validation of existing rows. Existing rows are fully validated in Phase 2, and the postflight block fails closed unless `convalidated = true` for all three composite foreign keys.
@@ -40,7 +40,7 @@ It also **verifies (fail-closed, read-only)** that `public.api_consumers` has a 
 ### Failure & Recovery Behavior
 - **Failure in Phase 1:** Transaction #1 rolls back atomically. Zero constraints are added, zero rows are touched, and `schema_migrations` is unchanged.
 - **Failure in Phase 2:** Transaction #1 remains committed (new/updated writes remain protected by the `NOT VALID` foreign keys), while Transaction #2 rolls back atomically. Because Phase 1 and Phase 2 are both idempotent, re-running the script after resolving the root cause (e.g., transient lock timeout) safely skips Phase 1 DDL and completes Phase 2 validation.
-- **Orphan / Cross-Org Preflight Failure:** Phase 1 aborts immediately with exact counts (`orphan_credentials`, `null_org_with_credential`, `cross_org_mismatches`) without modifying or deleting any row. Operator must review and reconcile affected rows explicitly before re-running.
+- **NULL / Duplicate / Orphan / Cross-Org Preflight Failure:** Phase 1 aborts immediately with exact counts (`NULL organization_id/id`, duplicate `(organization_id, id)` pairs, `orphan_credentials`, `null_org_with_credential`, `cross_org_mismatches`) without modifying or deleting any row. Operator must review and reconcile affected rows explicitly before re-running.
 
 ---
 
