@@ -1453,4 +1453,151 @@ describe('Batch 4C.3.10 — End-User Auth, Membership RBAC & API Key Ownership',
       await h.close();
     }
   });
+
+  it('Batch 4C.3.11 Audit: rejects empty Origin CSRF bypasses, control chars/null bytes, odd-hex scrypt digests, and analyst/member privilege boundaries', async () => {
+    const h = createHarness();
+    try {
+      // Odd-length hex digest in scrypt verifier must return false cleanly
+      assert.equal(
+        verifyUserPassword('StrongPassword!123', `scrypt$${'ab'.repeat(16)}$${'cd'.repeat(32)}e`),
+        false
+      );
+
+      const org = await h.userStore.createOrganization({ slug: 'audit-org', name: 'Audit Org' });
+      const consumer = await h.userStore.createConsumer({
+        organizationId: org.id,
+        name: 'Audit Live',
+        environment: 'live',
+      });
+
+      const owner = await h.authService.registerUser({
+        email: 'audit-owner@example.com',
+        password: 'StrongAuditPass!1',
+        displayName: 'Audit Owner',
+      });
+      const analyst = await h.authService.registerUser({
+        email: 'audit-analyst@example.com',
+        password: 'StrongAuditPass!2',
+        displayName: 'Audit Analyst',
+      });
+      const member = await h.authService.registerUser({
+        email: 'audit-member@example.com',
+        password: 'StrongAuditPass!3',
+        displayName: 'Audit Member',
+      });
+
+      await h.userStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: owner.user.id,
+        displayName: 'Audit Owner',
+        role: 'owner',
+        status: 'active',
+      });
+      await h.userStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: analyst.user.id,
+        displayName: 'Audit Analyst',
+        role: 'analyst',
+        status: 'active',
+      });
+      await h.userStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: member.user.id,
+        displayName: 'Audit Member',
+        role: 'member',
+        status: 'active',
+      });
+
+      await withServer(h.app, async (baseUrl) => {
+        const ownerCookie = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(owner.rawToken)}`;
+        const analystCookie = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(analyst.rawToken)}`;
+        const memberCookie = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(member.rawToken)}`;
+
+        // Empty Origin header must be rejected on CSRF-protected mutations
+        const emptyOriginCsrf = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: ownerCookie,
+          headers: { Origin: '' },
+          body: { displayName: 'Should Fail' },
+        });
+        assert.equal(emptyOriginCsrf.status, 403);
+        assert.equal(emptyOriginCsrf.body.code, 'CSRF_VALIDATION_FAILED');
+
+        // Null-byte / control-char payloads rejected with 400 (never 500 PG UTF-8 error)
+        const nullByteProfile = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: ownerCookie,
+          body: { displayName: 'Alice\u0000Bob' },
+        });
+        assert.equal(nullByteProfile.status, 400);
+        assert.equal(nullByteProfile.body.code, 'INVALID_DISPLAY_NAME');
+
+        const nullByteLabel = await jsonReq(
+          baseUrl,
+          `/api/me/organizations/${org.id}/api-keys`,
+          {
+            method: 'POST',
+            cookie: ownerCookie,
+            body: { consumerId: consumer.id, label: 'Prod\nKey' },
+          }
+        );
+        assert.equal(nullByteLabel.status, 400);
+        assert.equal(nullByteLabel.body.code, 'INVALID_CREDENTIAL_LABEL');
+
+        // Owner issues a key
+        const ownerKeyRes = await jsonReq(
+          baseUrl,
+          `/api/me/organizations/${org.id}/api-keys`,
+          {
+            method: 'POST',
+            cookie: ownerCookie,
+            body: { consumerId: consumer.id, label: 'Audit Key' },
+          }
+        );
+        assert.equal(ownerKeyRes.status, 201);
+        const ownerKeyId = (ownerKeyRes.body.credential as { id: string }).id;
+
+        // Analyst can list consumers and user-owned keys, but is blocked (403) on create/rename/rotate/revoke
+        assert.equal(
+          (await jsonReq(baseUrl, `/api/me/organizations/${org.id}/api-keys`, { cookie: analystCookie })).status,
+          200
+        );
+        assert.equal(
+          (
+            await jsonReq(baseUrl, `/api/me/organizations/${org.id}/api-keys`, {
+              method: 'POST',
+              cookie: analystCookie,
+              body: { consumerId: consumer.id },
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await jsonReq(baseUrl, `/api/me/organizations/${org.id}/api-keys/${ownerKeyId}/revoke`, {
+              method: 'POST',
+              cookie: analystCookie,
+              body: {},
+            })
+          ).status,
+          403
+        );
+
+        // Member can read consumers (200), but is denied (403 INSUFFICIENT_ROLE) on keys:list and mutations
+        assert.equal(
+          (await jsonReq(baseUrl, `/api/me/organizations/${org.id}/consumers`, { cookie: memberCookie })).status,
+          200
+        );
+        const memberList = await jsonReq(
+          baseUrl,
+          `/api/me/organizations/${org.id}/api-keys`,
+          { cookie: memberCookie }
+        );
+        assert.equal(memberList.status, 403);
+        assert.equal(memberList.body.code, 'INSUFFICIENT_ROLE');
+      });
+    } finally {
+      await h.close();
+    }
+  });
 });

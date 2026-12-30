@@ -92,6 +92,8 @@ export interface UserAuthServiceOptions {
   now?: () => number;
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 export function normalizeUserEmail(raw: string): string {
   if (typeof raw !== 'string') {
     throw new ValidationError('A valid email address is required.', {
@@ -102,6 +104,7 @@ export function normalizeUserEmail(raw: string): string {
   if (
     normalized.length < 3 ||
     normalized.length > 254 ||
+    CONTROL_CHAR_RE.test(normalized) ||
     !EMAIL_RE.test(normalized)
   ) {
     throw new ValidationError('A valid email address is required.', {
@@ -118,8 +121,8 @@ export function normalizeDisplayName(raw: string): string {
     });
   }
   const trimmed = raw.trim();
-  if (trimmed.length < 1 || trimmed.length > 120) {
-    throw new ValidationError('Display name must be between 1 and 120 characters.', {
+  if (trimmed.length < 1 || trimmed.length > 120 || CONTROL_CHAR_RE.test(trimmed)) {
+    throw new ValidationError('Display name must be between 1 and 120 characters without control characters.', {
       code: 'INVALID_DISPLAY_NAME',
     });
   }
@@ -133,7 +136,11 @@ export function validateUserPassword(raw: string): void {
       { code: 'INVALID_PASSWORD' }
     );
   }
-  if (raw.length < USER_PASSWORD_MIN_LENGTH || raw.length > USER_PASSWORD_MAX_LENGTH) {
+  if (
+    raw.length < USER_PASSWORD_MIN_LENGTH ||
+    raw.length > USER_PASSWORD_MAX_LENGTH ||
+    raw.includes('\x00')
+  ) {
     throw new ValidationError(
       `Password must be between ${USER_PASSWORD_MIN_LENGTH} and ${USER_PASSWORD_MAX_LENGTH} characters.`,
       { code: 'INVALID_PASSWORD' }
@@ -181,7 +188,12 @@ export function verifyUserPassword(password: string, storedHash: string | null |
     return false;
   }
   const [, saltHex, hashHex] = parts;
-  if (!/^[0-9a-f]{32,64}$/i.test(saltHex) || !/^[0-9a-f]{64,128}$/i.test(hashHex)) {
+  if (
+    !/^[0-9a-f]{32,64}$/i.test(saltHex) ||
+    saltHex.length % 2 !== 0 ||
+    !/^[0-9a-f]{64,128}$/i.test(hashHex) ||
+    hashHex.length % 2 !== 0
+  ) {
     crypto.scryptSync(safePassword, DUMMY_SALT, SCRYPT_KEYLEN, {
       N: SCRYPT_N,
       r: SCRYPT_R,
@@ -366,7 +378,7 @@ export function verifyUserAuthCsrfRequest(
   const hasFetchMetadata =
     Boolean(secFetchSite) || typeof req.headers['sec-fetch-mode'] === 'string';
 
-  if (rawOrigin !== undefined && rawOrigin.toLowerCase() === 'null') {
+  if (rawOrigin !== undefined && (rawOrigin === '' || rawOrigin.toLowerCase() === 'null')) {
     return false;
   }
 

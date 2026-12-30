@@ -416,8 +416,8 @@ export function normalizeCredentialLabel(raw: string | null | undefined): string
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0) return null;
-  if (trimmed.length > 80) {
-    throw new ValidationError('Credential label must be between 1 and 80 characters.', {
+  if (trimmed.length > 80 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new ValidationError('Credential label must be 1..80 characters without control characters.', {
       code: 'INVALID_CREDENTIAL_LABEL',
     });
   }
@@ -2143,20 +2143,25 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<UserRecord> {
     const cleanUserId = assertValidUuid(userId, 'userId');
     const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
-    if (trimmed.length < 1 || trimmed.length > 120) {
-      throw new ValidationError('Display name must be between 1 and 120 characters.', {
+    if (trimmed.length < 1 || trimmed.length > 120 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new ValidationError('Display name must be 1..120 characters without control characters.', {
         code: 'INVALID_DISPLAY_NAME',
       });
     }
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'UPDATE public.users SET display_name = $2 WHERE id = $1::uuid RETURNING *;',
-      [cleanUserId, trimmed]
-    );
-    if (!res.rows[0]) {
-      throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+    try {
+      const res = await adapter.query(
+        'UPDATE public.users SET display_name = $2 WHERE id = $1::uuid RETURNING *;',
+        [cleanUserId, trimmed]
+      );
+      if (!res.rows[0]) {
+        throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+      }
+      return mapUserRow(res.rows[0]);
+    } catch (err) {
+      if (err instanceof NotFoundError || err instanceof ValidationError) throw err;
+      throw sanitizeStoreError(err, 'Failed to update user display name.');
     }
-    return mapUserRow(res.rows[0]);
   }
 
   public async updateUserPasswordHash(
@@ -2304,14 +2309,18 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<UserSessionRecord[]> {
     const cleanUserId = assertValidUuid(userId, 'userId');
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      `SELECT * FROM public.user_sessions
-       WHERE user_id = $1::uuid AND revoked_at IS NULL AND expires_at > $2::timestamptz
-       ORDER BY last_seen_at DESC, created_at DESC, id DESC
-       LIMIT 100;`,
-      [cleanUserId, nowIso]
-    );
-    return res.rows.map(mapUserSessionRow);
+    try {
+      const res = await adapter.query(
+        `SELECT * FROM public.user_sessions
+         WHERE user_id = $1::uuid AND revoked_at IS NULL AND expires_at > $2::timestamptz
+         ORDER BY last_seen_at DESC, created_at DESC, id DESC
+         LIMIT 100;`,
+        [cleanUserId, nowIso]
+      );
+      return res.rows.map(mapUserSessionRow);
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to list active user sessions.');
+    }
   }
 
   public async touchUserSessionLastSeenAt(sessionId: string, lastSeenAtIso: string): Promise<void> {
@@ -2343,11 +2352,15 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<boolean> {
     if (!isValidUuid(userId) || !isValidUuid(sessionId)) return false;
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $3::timestamptz) WHERE id = $1::uuid AND user_id = $2::uuid;',
-      [sessionId.trim().toLowerCase(), userId.trim().toLowerCase(), revokedAtIso]
-    );
-    return Number(res.rowCount ?? 0) > 0;
+    try {
+      const res = await adapter.query(
+        'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $3::timestamptz) WHERE id = $1::uuid AND user_id = $2::uuid;',
+        [sessionId.trim().toLowerCase(), userId.trim().toLowerCase(), revokedAtIso]
+      );
+      return Number(res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to revoke user session.');
+    }
   }
 
   public async revokeOtherUserSessions(
@@ -2358,11 +2371,15 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
     const cleanUserId = assertValidUuid(userId, 'userId');
     const cleanKeepSessionId = assertValidUuid(keepSessionId, 'keepSessionId');
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'UPDATE public.user_sessions SET revoked_at = $3::timestamptz WHERE user_id = $1::uuid AND id <> $2::uuid AND revoked_at IS NULL;',
-      [cleanUserId, cleanKeepSessionId, revokedAtIso]
-    );
-    return Number(res.rowCount ?? 0);
+    try {
+      const res = await adapter.query(
+        'UPDATE public.user_sessions SET revoked_at = $3::timestamptz WHERE user_id = $1::uuid AND id <> $2::uuid AND revoked_at IS NULL;',
+        [cleanUserId, cleanKeepSessionId, revokedAtIso]
+      );
+      return Number(res.rowCount ?? 0);
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to revoke other user sessions.');
+    }
   }
 
   public async revokeUserSessionByTokenHash(
