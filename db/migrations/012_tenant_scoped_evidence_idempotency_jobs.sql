@@ -85,6 +85,18 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_constraint
     WHERE conrelid = 'public.api_idempotency_keys'::regclass
+      AND conname = 'fk_api_idempotency_keys_org_credential'
+  ) THEN
+    ALTER TABLE public.api_idempotency_keys
+      ADD CONSTRAINT fk_api_idempotency_keys_org_credential
+      FOREIGN KEY (owner_organization_id, credential_id)
+      REFERENCES public.api_credentials(organization_id, id)
+      ON DELETE SET NULL (credential_id);
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint
+    WHERE conrelid = 'public.api_idempotency_keys'::regclass
       AND conname = 'chk_api_idempotency_keys_owner_xor'
   ) THEN
     ALTER TABLE public.api_idempotency_keys
@@ -134,6 +146,18 @@ BEGIN
     ALTER TABLE public.background_jobs
       ADD CONSTRAINT chk_background_jobs_identity_kind
       CHECK (identity_kind IN ('anonymous_session', 'registered_user', 'api_consumer'));
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint
+    WHERE conrelid = 'public.background_jobs'::regclass
+      AND conname = 'fk_background_jobs_org_credential'
+  ) THEN
+    ALTER TABLE public.background_jobs
+      ADD CONSTRAINT fk_background_jobs_org_credential
+      FOREIGN KEY (owner_organization_id, credential_id)
+      REFERENCES public.api_credentials(organization_id, id)
+      ON DELETE SET NULL (credential_id);
   END IF;
 
   IF NOT EXISTS (
@@ -199,7 +223,11 @@ BEGIN
     CONSTRAINT fk_tenant_evidence_records_org_consumer
       FOREIGN KEY (organization_id, consumer_id)
       REFERENCES public.api_consumers(organization_id, id)
-      ON DELETE NO ACTION
+      ON DELETE NO ACTION,
+    CONSTRAINT fk_tenant_evidence_records_org_credential
+      FOREIGN KEY (organization_id, credential_id)
+      REFERENCES public.api_credentials(organization_id, id)
+      ON DELETE SET NULL (credential_id)
   );
 
   CREATE INDEX IF NOT EXISTS idx_tenant_evidence_records_org_created

@@ -28,6 +28,7 @@ import {
   resolvePhase2SqlitePath,
 } from './phase2Db.js';
 import {
+  ManagedPostgresStoreLifecycle,
   PostgresConfigurationError,
   PostgresNodeAdapter,
 } from './postgresAdapter.js';
@@ -665,7 +666,11 @@ export class SqliteThreadStore implements ThreadStore {
 
   public async close(): Promise<void> {
     if (this.ownsDb) {
-      this.db.close();
+      try {
+        this.db.close();
+      } catch {
+        // Suppress repeated close errors
+      }
     }
   }
 }
@@ -679,6 +684,7 @@ export class PostgresThreadStore implements ThreadStore {
   public readonly backend: HistoryBackend = 'postgres';
   private readonly injectedAdapter: PostgresNodeAdapter | null;
   private readonly getEnv: () => NodeJS.ProcessEnv;
+  private readonly lifecycle = new ManagedPostgresStoreLifecycle();
   private ownedAdapter: PostgresNodeAdapter | null = null;
   private ownedDsn: string | null = null;
   private verifiedAdapter: PostgresNodeAdapter | null = null;
@@ -689,6 +695,7 @@ export class PostgresThreadStore implements ThreadStore {
   }
 
   public isConfigured(): boolean {
+    if (this.lifecycle.isClosed()) return false;
     if (this.injectedAdapter) return true;
     try {
       const env = this.getEnv();
@@ -702,7 +709,10 @@ export class PostgresThreadStore implements ThreadStore {
   }
 
   private resolveAdapter(): PostgresNodeAdapter {
-    if (this.injectedAdapter) return this.injectedAdapter;
+    this.lifecycle.assertOpen('PostgreSQL thread store has been shut down.');
+    if (this.injectedAdapter) {
+      return this.lifecycle.wrapAdapter(this.injectedAdapter);
+    }
     const env = this.getEnv();
     let dsn: string | null;
     try {
@@ -721,16 +731,17 @@ export class PostgresThreadStore implements ThreadStore {
     }
     assertHistoryRuntimeDsnRole(dsn, env);
     if (this.ownedAdapter && this.ownedDsn === dsn) {
-      return this.ownedAdapter;
+      return this.lifecycle.wrapAdapter(this.ownedAdapter);
     }
     const adapter = new PostgresNodeAdapter({ connectionString: dsn, env });
     this.ownedAdapter = adapter;
     this.ownedDsn = dsn;
-    return adapter;
+    return this.lifecycle.wrapAdapter(adapter);
   }
 
   private async verifyRuntimeRoleSafety(adapter: PostgresNodeAdapter): Promise<void> {
-    if (this.verifiedAdapter === adapter) return;
+    const rawTarget = this.injectedAdapter ?? this.ownedAdapter ?? adapter;
+    if (this.verifiedAdapter === rawTarget) return;
     const env = this.getEnv();
     const isProd = env.NODE_ENV === 'production';
     const expectedRole = resolveHistoryRequiredDbRole(env);
@@ -1083,12 +1094,15 @@ export class PostgresThreadStore implements ThreadStore {
   }
 
   public async close(): Promise<void> {
-    if (this.ownedAdapter) {
-      await this.ownedAdapter.close();
+    return this.lifecycle.drainAndClose(async () => {
+      const adapter = this.ownedAdapter;
       this.ownedAdapter = null;
       this.ownedDsn = null;
       this.verifiedAdapter = null;
-    }
+      if (adapter) {
+        await adapter.close();
+      }
+    });
   }
 }
 

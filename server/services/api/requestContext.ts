@@ -8,6 +8,7 @@ import {
   sanitizeCorrelationId,
 } from '../eventRegistry.js';
 import type { ResolvedIdentity } from '../identityService.js';
+import type { ApiCredentialPrincipal } from './apiAuth.js';
 import {
   verifyHistoryMutationRequest,
   type SessionLifecycleService,
@@ -33,7 +34,8 @@ export interface RequestContext {
   identity: ResolvedIdentity | null;
   session: ClientSessionRecord | null;
   sessionStatus: 'active' | 'expired' | 'invalid' | 'none';
-  actorKind: 'anonymous_session' | 'registered_user' | 'admin' | 'system' | 'worker';
+  actorKind: 'anonymous_session' | 'registered_user' | 'api_consumer' | 'admin' | 'system' | 'worker';
+  apiPrincipal: ApiCredentialPrincipal | null;
   clientIp: string | null;
   origin: string | null;
   isCsrfTrusted: boolean;
@@ -163,6 +165,7 @@ export async function createRequestContext(
     session,
     sessionStatus,
     actorKind,
+    apiPrincipal: null,
     clientIp,
     origin,
     isCsrfTrusted,

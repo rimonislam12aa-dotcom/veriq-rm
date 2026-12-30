@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import type {
+  AssessmentLabel,
   AssistantMessage,
   InvestigationReport,
   Language,
@@ -101,6 +102,20 @@ import {
   type ValidatedUnifiedWorkflowRequest,
 } from './apiValidation.js';
 import {
+  assertApiScope,
+  type ApiKeyAuthService,
+  type ApiScope,
+} from './apiAuth.js';
+import {
+  ALLOWED_TENANT_EVIDENCE_ASSESSMENTS,
+  type TenantEvidenceStore,
+} from './apiTenantStore.js';
+import {
+  normalizeUsageEventIdempotencyKey,
+  type ApiUsageMeter,
+  type TenantRateLimiter,
+} from './apiRateLimit.js';
+import {
   API_DURATION_HEADER,
   API_VERSION_HEADER,
   buildSafeCorrelationId,
@@ -109,6 +124,24 @@ import {
   type ApiVersion,
   type RequestContext,
 } from './requestContext.js';
+
+export interface ShutdownStatus {
+  state:
+    | 'idle'
+    | 'draining'
+    | 'completed'
+    | 'completed_after_timeout'
+    | 'blocked_drain_timeout'
+    | 'failed';
+  shuttingDown: boolean;
+  timedOut: boolean;
+  poolsClosed: boolean;
+  remainingInFlightAtTimeout: number;
+  activeRequests: number;
+  activeHttpResponses: number;
+  pendingBackgroundWork: number;
+  cleanupError: string | null;
+}
 
 export interface ApiOrchestratorDependencies {
   identityService: IdentityService;
@@ -121,8 +154,14 @@ export interface ApiOrchestratorDependencies {
   evidenceEngine?: EvidenceIntelligenceService;
   unifiedWorkflow?: UnifiedVerificationWorkflow;
   idempotencyStore?: ApiIdempotencyStore | null;
+  apiAuthService?: ApiKeyAuthService | null;
+  tenantEvidenceStore?: TenantEvidenceStore | null;
+  tenantRateLimiter?: TenantRateLimiter | null;
+  usageMeter?: ApiUsageMeter | null;
   runSearch?: typeof runIntelligentWebSearchWithMeta;
   runInvestigate?: typeof runEvidenceInvestigationWithMeta;
+  onBeforeDrain?: () => void | Promise<void>;
+  onShutdownCleanup?: () => void | Promise<void>;
   getEnv?: () => NodeJS.ProcessEnv;
 }
 
@@ -158,11 +197,34 @@ export class ApiOrchestrator {
   public readonly evidenceEngine: EvidenceIntelligenceService;
   public readonly unifiedWorkflow: UnifiedVerificationWorkflow;
   public readonly idempotencyStore: ApiIdempotencyStore | null;
+  public readonly apiAuthService: ApiKeyAuthService | null;
+  public readonly tenantEvidenceStore: TenantEvidenceStore | null;
+  public readonly tenantRateLimiter: TenantRateLimiter | null;
+  public readonly usageMeter: ApiUsageMeter | null;
   private readonly runSearchFn: typeof runIntelligentWebSearchWithMeta;
   private readonly runInvestigateFn: typeof runEvidenceInvestigationWithMeta;
+  private readonly onBeforeDrain?: () => void | Promise<void>;
+  private readonly onShutdownCleanup?: () => void | Promise<void>;
   private readonly getEnv: () => NodeJS.ProcessEnv;
   private inFlightRequests = 0;
+  private pendingBackgroundWork = 0;
+  private readonly activeHttpResponses = new Set<Response>();
   private isShuttingDown = false;
+  private shutdownPromise: Promise<ShutdownStatus> | null = null;
+  private drainCompletionPromise: Promise<ShutdownStatus> | null = null;
+  private drainWaiters: Array<() => void> = [];
+  private triggerDeferredCleanup: (() => void) | null = null;
+  private shutdownStatus: ShutdownStatus = {
+    state: 'idle',
+    shuttingDown: false,
+    timedOut: false,
+    poolsClosed: false,
+    remainingInFlightAtTimeout: 0,
+    activeRequests: 0,
+    activeHttpResponses: 0,
+    pendingBackgroundWork: 0,
+    cleanupError: null,
+  };
 
   constructor(deps: ApiOrchestratorDependencies) {
     this.identityService = deps.identityService;
@@ -191,15 +253,124 @@ export class ApiOrchestrator {
         runInvestigate: this.runInvestigateFn,
       });
     this.idempotencyStore = deps.idempotencyStore ?? null;
+    this.apiAuthService = deps.apiAuthService ?? null;
+    this.tenantEvidenceStore = deps.tenantEvidenceStore ?? null;
+    this.tenantRateLimiter = deps.tenantRateLimiter ?? null;
+    this.usageMeter = deps.usageMeter ?? null;
+    this.onBeforeDrain = deps.onBeforeDrain;
+    this.onShutdownCleanup = deps.onShutdownCleanup;
     this.getEnv = deps.getEnv ?? (() => process.env);
   }
 
   public getInFlightCount(): number {
-    return this.inFlightRequests;
+    return this.inFlightRequests + this.activeHttpResponses.size;
+  }
+
+  private getTotalActiveWorkCount(): number {
+    return (
+      this.inFlightRequests +
+      this.activeHttpResponses.size +
+      this.pendingBackgroundWork +
+      (this.tenantRateLimiter?.getPendingWorkCount() ?? 0) +
+      (this.usageMeter?.getPendingWriteCount() ?? 0)
+    );
+  }
+
+  private refreshStatusCounts(): ShutdownStatus {
+    this.shutdownStatus = {
+      ...this.shutdownStatus,
+      activeRequests: this.inFlightRequests,
+      activeHttpResponses: this.activeHttpResponses.size,
+      pendingBackgroundWork:
+        this.pendingBackgroundWork +
+        (this.tenantRateLimiter?.getPendingWorkCount() ?? 0) +
+        (this.usageMeter?.getPendingWriteCount() ?? 0),
+    };
+    return { ...this.shutdownStatus };
+  }
+
+  public notifyDrainProgress(): void {
+    const waiters = this.drainWaiters.splice(0, this.drainWaiters.length);
+    for (const wake of waiters) {
+      wake();
+    }
+    if (this.getTotalActiveWorkCount() === 0 && this.triggerDeferredCleanup) {
+      const trigger = this.triggerDeferredCleanup;
+      this.triggerDeferredCleanup = null;
+      trigger();
+    }
+  }
+
+  public getShutdownStatus(): ShutdownStatus {
+    return this.refreshStatusCounts();
+  }
+
+  public async waitForDrainCompletion(): Promise<ShutdownStatus> {
+    if (this.drainCompletionPromise) {
+      return this.drainCompletionPromise;
+    }
+    if (this.shutdownPromise) {
+      const status = await this.shutdownPromise;
+      if (this.drainCompletionPromise) {
+        return this.drainCompletionPromise;
+      }
+      return status;
+    }
+    return this.getShutdownStatus();
+  }
+
+  public trackBackgroundWork<T>(promise: Promise<T>): Promise<T> {
+    this.pendingBackgroundWork += 1;
+    return promise.finally(() => {
+      this.pendingBackgroundWork = Math.max(0, this.pendingBackgroundWork - 1);
+      this.notifyDrainProgress();
+    });
   }
 
   public isTerminating(): boolean {
     return this.isShuttingDown;
+  }
+
+  /**
+   * Express middleware mounted before DB-backed routes/middleware.
+   * When shutdown is active, immediately rejects new requests with HTTP 503 and
+   * `Connection: close` without invoking downstream handlers or counting rejected
+   * requests as in-flight.
+   */
+  public createShutdownGateMiddleware() {
+    return (_req: Request, res: Response, next: NextFunction): void => {
+      if (this.isShuttingDown) {
+        res.setHeader('Connection', 'close');
+        sendError(
+          res,
+          new ServiceUnavailableError(
+            'Server is shutting down and cannot accept new requests.',
+            {
+              code: 'SERVER_SHUTTING_DOWN',
+              retryAfterSec: 5,
+            }
+          )
+        );
+        return;
+      }
+
+      if (!this.activeHttpResponses.has(res)) {
+        this.activeHttpResponses.add(res);
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          queueMicrotask(() => {
+            this.activeHttpResponses.delete(res);
+            this.notifyDrainProgress();
+          });
+        };
+        res.once('finish', release);
+        res.once('close', release);
+      }
+
+      next();
+    };
   }
 
   public getEnvProvider(): () => NodeJS.ProcessEnv {
@@ -212,6 +383,7 @@ export class ApiOrchestrator {
 
   private decrementInFlight(): void {
     this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+    this.notifyDrainProgress();
   }
 
   /**
@@ -568,6 +740,19 @@ export class ApiOrchestrator {
     this.incrementInFlight();
     const ctx = getRequestContext(req);
     try {
+      if (ctx?.apiPrincipal) {
+        assertApiScope(ctx.apiPrincipal, 'jobs:write');
+        const result = await this.jobService.submitJobForOrganization(
+          req,
+          res,
+          ctx.apiPrincipal,
+          input
+        );
+        return sendSuccess(res, result, {
+          ctx,
+          statusCode: result.created ? 201 : 200,
+        });
+      }
       const result = await this.jobService.submitJobForRequest(
         req,
         res,
@@ -591,12 +776,17 @@ export class ApiOrchestrator {
   }
 
   /**
-   * Retrieves status for a verified user's owned background job.
+   * Retrieves status for a verified user's or organization's owned background job.
    */
   public async getJob(req: Request, res: Response, jobId: string): Promise<Response> {
     this.incrementInFlight();
     const ctx = getRequestContext(req);
     try {
+      if (ctx?.apiPrincipal) {
+        assertApiScope(ctx.apiPrincipal, 'jobs:read');
+        const job = await this.jobService.getJobForOrganization(req, ctx.apiPrincipal, jobId);
+        return sendSuccess(res, { job }, { ctx });
+      }
       const job = await this.jobService.getJobForRequest(req, res, jobId);
       return sendSuccess(res, { job }, { ctx });
     } catch (err) {
@@ -618,6 +808,16 @@ export class ApiOrchestrator {
     this.incrementInFlight();
     const ctx = getRequestContext(req);
     try {
+      if (ctx?.apiPrincipal) {
+        assertApiScope(ctx.apiPrincipal, 'jobs:write');
+        const result = await this.jobService.cancelJobForOrganization(
+          req,
+          ctx.apiPrincipal,
+          jobId,
+          reason
+        );
+        return sendSuccess(res, result, { ctx });
+      }
       const result = await this.jobService.cancelJobForRequest(
         req,
         res,
@@ -639,6 +839,11 @@ export class ApiOrchestrator {
     this.incrementInFlight();
     const ctx = getRequestContext(req);
     try {
+      if (ctx?.apiPrincipal) {
+        assertApiScope(ctx.apiPrincipal, 'jobs:read');
+        const result = await this.jobService.listJobsForOrganization(ctx.apiPrincipal, { limit });
+        return sendSuccess(res, result, { ctx });
+      }
       const result = await this.jobService.listJobsForRequest(req, res, { limit });
       return sendSuccess(res, result, { ctx });
     } catch (err) {
@@ -713,6 +918,42 @@ export class ApiOrchestrator {
     const correlationId = ctx?.correlationId ?? buildSafeCorrelationId(req, res);
     const uiLanguage: Language = input.uiLanguage ?? input.language ?? 'bn';
     try {
+      const apiPrincipal = ctx?.apiPrincipal ?? null;
+      if (apiPrincipal) {
+        assertApiScope(apiPrincipal, 'evidence:verify');
+      }
+      const persistTenantEvidence = async (report: Awaited<ReturnType<EvidenceIntelligenceService['verifyClaim']>>) => {
+        if (
+          !apiPrincipal ||
+          input.persistHistory === false ||
+          !this.tenantEvidenceStore ||
+          !this.tenantEvidenceStore.isConfigured()
+        ) {
+          return;
+        }
+        const assessmentRaw =
+          report.legacyReport?.assessment ?? report.verificationStatus ?? null;
+        const safeAssessment =
+          assessmentRaw && ALLOWED_TENANT_EVIDENCE_ASSESSMENTS.has(assessmentRaw)
+            ? assessmentRaw
+            : null;
+        await this.tenantEvidenceStore.upsertRecord({
+          organizationId: apiPrincipal.organizationId,
+          entryId: report.id,
+          consumerId: apiPrincipal.consumerId,
+          credentialId: apiPrincipal.credentialId,
+          query: report.claim.originalText,
+          language: report.reportLanguage === 'en' ? 'en' : 'bn',
+          assessment: safeAssessment,
+          sourceCount:
+            report.legacyReport?.sections?.sourceAnalysis?.length ??
+            report.supportingEvidence.length +
+              report.contradictingEvidence.length +
+              report.contextualEvidence.length,
+          payloadJson: (report.legacyReport ?? report) as unknown as Record<string, unknown>,
+        });
+      };
+
       const keyCheck = extractAndValidateIdempotencyKey(req.headers);
 
       if (!keyCheck.present || !keyCheck.key) {
@@ -724,18 +965,27 @@ export class ApiOrchestrator {
           verifyDois: input.verifyDois,
           maxResultsPerProvider: input.maxResultsPerProvider,
           maxTotalCandidates: input.maxTotalCandidates,
-          persistHistory: input.persistHistory,
+          // External API consumers persist to tenant_evidence_records, never browser history.
+          persistHistory: apiPrincipal ? false : input.persistHistory,
           enableSemanticReasoning: input.enableSemanticReasoning,
           correlationId,
-          actor: {
-            actorKind: ctx?.actorKind ?? 'anonymous_session',
-            identityId: ctx?.identity?.identityId ?? null,
-            sessionId: ctx?.session?.id ?? null,
-            verified: Boolean(ctx?.identity?.verified),
-          },
+          actor: apiPrincipal
+            ? {
+                actorKind: 'api_consumer',
+                identityId: apiPrincipal.organizationId,
+                sessionId: null,
+                verified: true,
+              }
+            : {
+                actorKind: ctx?.actorKind ?? 'anonymous_session',
+                identityId: ctx?.identity?.identityId ?? null,
+                sessionId: ctx?.session?.id ?? null,
+                verified: Boolean(ctx?.identity?.verified),
+              },
           req,
           res,
         });
+        await persistTenantEvidence(report);
         return sendSuccess(res, report, {
           ctx,
           headers: {
@@ -745,59 +995,72 @@ export class ApiOrchestrator {
         });
       }
 
-      // Idempotent path: authenticate caller strictly from verified server-side session cookie
-      let ownerSessionId: string;
+      // Idempotent path: authenticate caller strictly from verified API credential OR session cookie
+      let ownerSessionId: string | null = null;
+      let ownerOrganizationId: string | null = null;
+      let credentialId: string | null = null;
       let verifiedActor: {
-        actorKind: 'anonymous_session' | 'registered_user';
+        actorKind: 'anonymous_session' | 'registered_user' | 'api_consumer';
         identityId: string;
-        sessionId: string;
+        sessionId: string | null;
         verified: boolean;
       };
-      try {
-        if (
-          !this.sessionLifecycle ||
-          typeof this.sessionLifecycle.validateRequestSession !== 'function' ||
-          !this.identityService ||
-          typeof this.identityService.getHistoryOwnerSessionId !== 'function'
-        ) {
-          throw new ServiceUnavailableError(
-            'Session authentication service is unavailable for idempotent verification.',
-            { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
-          );
-        }
-
-        const validated = await this.sessionLifecycle.validateRequestSession(req, res, {
-          touch: false,
-          clearInvalidCookie: true,
-        });
-        if (!validated.valid || !validated.session || !validated.identity) {
-          throw new AuthenticationError(
-            'Authentication required for idempotent evidence verification.',
-            { code: 'UNAUTHENTICATED' }
-          );
-        }
-
-        ownerSessionId = this.identityService.getHistoryOwnerSessionId(validated.identity);
+      if (apiPrincipal) {
+        ownerOrganizationId = apiPrincipal.organizationId;
+        credentialId = apiPrincipal.credentialId;
         verifiedActor = {
-          actorKind: validated.identity.kind,
-          identityId: validated.identity.identityId,
-          sessionId: validated.session.id,
+          actorKind: 'api_consumer',
+          identityId: apiPrincipal.organizationId,
+          sessionId: null,
           verified: true,
         };
-      } catch (authErr) {
-        if (authErr instanceof DatabaseNotConfiguredError) {
-          throw new ServiceUnavailableError(
-            'Session verification storage is unavailable for idempotent verification.',
-            { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
-          );
+      } else {
+        try {
+          if (
+            !this.sessionLifecycle ||
+            typeof this.sessionLifecycle.validateRequestSession !== 'function' ||
+            !this.identityService ||
+            typeof this.identityService.getHistoryOwnerSessionId !== 'function'
+          ) {
+            throw new ServiceUnavailableError(
+              'Session authentication service is unavailable for idempotent verification.',
+              { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+            );
+          }
+
+          const validated = await this.sessionLifecycle.validateRequestSession(req, res, {
+            touch: false,
+            clearInvalidCookie: true,
+          });
+          if (!validated.valid || !validated.session || !validated.identity) {
+            throw new AuthenticationError(
+              'Authentication required for idempotent evidence verification.',
+              { code: 'UNAUTHENTICATED' }
+            );
+          }
+
+          ownerSessionId = this.identityService.getHistoryOwnerSessionId(validated.identity);
+          verifiedActor = {
+            actorKind: validated.identity.kind,
+            identityId: validated.identity.identityId,
+            sessionId: validated.session.id,
+            verified: true,
+          };
+        } catch (authErr) {
+          if (authErr instanceof DatabaseNotConfiguredError) {
+            throw new ServiceUnavailableError(
+              'Session verification storage is unavailable for idempotent verification.',
+              { code: 'IDEMPOTENCY_STORE_UNAVAILABLE' }
+            );
+          }
+          if (authErr instanceof IdentityResolutionError) {
+            throw new AuthenticationError(
+              'Authentication required for idempotent evidence verification.',
+              { code: 'UNAUTHENTICATED' }
+            );
+          }
+          throw authErr;
         }
-        if (authErr instanceof IdentityResolutionError) {
-          throw new AuthenticationError(
-            'Authentication required for idempotent evidence verification.',
-            { code: 'UNAUTHENTICATED' }
-          );
-        }
-        throw authErr;
       }
 
       // Fail closed when durable idempotency ledger is unavailable
@@ -815,10 +1078,20 @@ export class ApiOrchestrator {
         body: input,
       });
 
+      const ownerArgs = ownerOrganizationId
+        ? {
+            ownerOrganizationId,
+            credentialId,
+            ...(ctx?.apiPrincipal?.environment
+              ? { environment: ctx.apiPrincipal.environment }
+              : {}),
+          }
+        : { ownerSessionId };
+
       let beginOutcome: IdempotencyBeginResult;
       try {
         beginOutcome = await this.idempotencyStore.beginOrReplay({
-          ownerSessionId,
+          ...ownerArgs,
           httpMethod: 'POST',
           endpoint,
           idempotencyKey: keyCheck.key,
@@ -907,13 +1180,14 @@ export class ApiOrchestrator {
           verifyDois: input.verifyDois,
           maxResultsPerProvider: input.maxResultsPerProvider,
           maxTotalCandidates: input.maxTotalCandidates,
-          persistHistory: input.persistHistory,
+          persistHistory: apiPrincipal ? false : input.persistHistory,
           enableSemanticReasoning: input.enableSemanticReasoning,
           correlationId,
           actor: verifiedActor,
           req,
           res,
         });
+        await persistTenantEvidence(report);
 
         const responseHeaders: Record<string, string> = {
           'X-VERIQ-Evidence-Status': report.verificationStatus,
@@ -923,7 +1197,7 @@ export class ApiOrchestrator {
         try {
           await this.idempotencyStore.complete({
             recordId: beginOutcome.record.id,
-            ownerSessionId,
+            ...(ownerOrganizationId ? { ownerOrganizationId } : { ownerSessionId }),
             requestHash,
             statusCode: 200,
             body: {
@@ -962,7 +1236,7 @@ export class ApiOrchestrator {
         try {
           await this.idempotencyStore.fail({
             recordId: beginOutcome.record.id,
-            ownerSessionId,
+            ...(ownerOrganizationId ? { ownerOrganizationId } : { ownerSessionId }),
             requestHash,
             statusCode: classified.statusCode,
             failureCode: classified.code,
@@ -989,8 +1263,8 @@ export class ApiOrchestrator {
 
   /**
    * Retrieves a persisted, caller-owned evidence verification record in read-only mode.
-   * Enforces verified session authentication, ownership/tenant isolation, strict ID
-   * validation, allowlisted response shaping, and sanitized error responses.
+   * Enforces verified API-tenant OR session authentication, ownership/tenant isolation,
+   * strict ID validation, allowlisted response shaping, and sanitized error responses.
    */
   public async getEvidenceVerification(
     req: Request,
@@ -1000,6 +1274,46 @@ export class ApiOrchestrator {
     this.incrementInFlight();
     const ctx = getRequestContext(req);
     try {
+      if (ctx?.apiPrincipal) {
+        assertApiScope(ctx.apiPrincipal, 'evidence:read');
+        if (!this.tenantEvidenceStore || !this.tenantEvidenceStore.isConfigured()) {
+          throw new ServiceUnavailableError(
+            'Tenant evidence store is currently unavailable.',
+            { code: 'EVIDENCE_STORE_UNAVAILABLE' }
+          );
+        }
+        const tenantRow = await this.tenantEvidenceStore.getRecord(
+          ctx.apiPrincipal.organizationId,
+          evidenceId
+        );
+        if (!tenantRow) {
+          throw new NotFoundError(
+            'Evidence verification record was not found.',
+            { code: 'EVIDENCE_NOT_FOUND' }
+          );
+        }
+        const record: EvidenceVerificationRecord = {
+          id: tenantRow.entryId,
+          query: tenantRow.query,
+          language: tenantRow.language,
+          createdAt: tenantRow.createdAt,
+          ...(tenantRow.assessment
+            ? { assessment: tenantRow.assessment as AssessmentLabel }
+            : {}),
+          sourceCount: tenantRow.sourceCount,
+          report: tenantRow.payloadJson as unknown as InvestigationReport,
+          engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+          isStatisticallyCalibratedProbability: false,
+        };
+        return sendSuccess(res, record, {
+          ctx,
+          meta: {
+            engineVersion: EVIDENCE_VERIFICATION_ENGINE_VERSION,
+            isStatisticallyCalibratedProbability: false,
+          },
+        });
+      }
+
       if (
         !this.historyService ||
         typeof this.historyService.getInvestigationEntryForRequest !== 'function'
@@ -1267,6 +1581,10 @@ export class ApiOrchestrator {
     const correlationId = ctx?.correlationId ?? buildSafeCorrelationId(req, res);
     const uiLanguage: Language = input.uiLanguage ?? input.language ?? 'bn';
     try {
+      const apiPrincipal = ctx?.apiPrincipal ?? null;
+      if (apiPrincipal) {
+        assertApiScope(apiPrincipal, 'evidence:verify');
+      }
       const outcome = await this.unifiedWorkflow.runUnifiedInvestigation({
         query: input.query,
         language: input.language,
@@ -1279,18 +1597,50 @@ export class ApiOrchestrator {
         maxResultsPerProvider: input.maxResultsPerProvider,
         maxTotalCandidates: input.maxTotalCandidates,
         enableSemanticReasoning: input.enableSemanticReasoning,
-        persistHistory: input.persistHistory,
+        // External API consumers persist to tenant_evidence_records, never browser history.
+        persistHistory: apiPrincipal ? false : input.persistHistory,
         timeoutMs: input.timeoutMs,
         correlationId,
-        actor: {
-          actorKind: ctx?.actorKind ?? 'anonymous_session',
-          identityId: ctx?.identity?.identityId ?? null,
-          sessionId: ctx?.session?.id ?? null,
-          verified: Boolean(ctx?.identity?.verified),
-        },
+        actor: apiPrincipal
+          ? {
+              actorKind: 'api_consumer',
+              identityId: apiPrincipal.organizationId,
+              sessionId: null,
+              verified: true,
+            }
+          : {
+              actorKind: ctx?.actorKind ?? 'anonymous_session',
+              identityId: ctx?.identity?.identityId ?? null,
+              sessionId: ctx?.session?.id ?? null,
+              verified: Boolean(ctx?.identity?.verified),
+            },
         req,
         res,
       });
+
+      if (
+        apiPrincipal &&
+        input.persistHistory !== false &&
+        this.tenantEvidenceStore &&
+        this.tenantEvidenceStore.isConfigured()
+      ) {
+        const assessmentRaw = outcome.report.assessment ?? null;
+        const safeAssessment =
+          assessmentRaw && ALLOWED_TENANT_EVIDENCE_ASSESSMENTS.has(assessmentRaw)
+            ? assessmentRaw
+            : null;
+        await this.tenantEvidenceStore.upsertRecord({
+          organizationId: apiPrincipal.organizationId,
+          entryId: outcome.report.id,
+          consumerId: apiPrincipal.consumerId,
+          credentialId: apiPrincipal.credentialId,
+          query: outcome.report.query,
+          language: outcome.report.reportLanguage === 'en' ? 'en' : 'bn',
+          assessment: safeAssessment,
+          sourceCount: outcome.report.sections?.sourceAnalysis?.length ?? 0,
+          payloadJson: outcome.report as unknown as Record<string, unknown>,
+        });
+      }
 
       if (outcome.historyPersistence) {
         applyHistoryResponseHeaders(res, outcome.historyPersistence);
@@ -1319,7 +1669,8 @@ export class ApiOrchestrator {
   }
 
   /**
-   * Retrieves a caller-owned investigation report from existing HistoryPersistenceService.
+   * Retrieves a caller-owned investigation report from tenant_evidence_records (API consumer)
+   * or existing HistoryPersistenceService (browser session).
    */
   public async getInvestigation(
     req: Request,
@@ -1329,6 +1680,37 @@ export class ApiOrchestrator {
     this.incrementInFlight();
     const ctx = getRequestContext(req);
     try {
+      if (ctx?.apiPrincipal) {
+        assertApiScope(ctx.apiPrincipal, 'evidence:read');
+        if (!this.tenantEvidenceStore || !this.tenantEvidenceStore.isConfigured()) {
+          throw new ServiceUnavailableError(
+            'Tenant evidence store is currently unavailable.',
+            { code: 'EVIDENCE_STORE_UNAVAILABLE' }
+          );
+        }
+        const tenantRow = await this.tenantEvidenceStore.getRecord(
+          ctx.apiPrincipal.organizationId,
+          investigationId
+        );
+        if (!tenantRow) {
+          throw new NotFoundError('Investigation report was not found.', {
+            code: 'INVESTIGATION_NOT_FOUND',
+          });
+        }
+        return sendSuccess(
+          res,
+          {
+            id: tenantRow.entryId,
+            query: tenantRow.query,
+            language: tenantRow.language,
+            assessment: tenantRow.assessment,
+            sourceCount: tenantRow.sourceCount,
+            createdAt: tenantRow.createdAt,
+            report: tenantRow.payloadJson,
+          },
+          { ctx }
+        );
+      }
       const entry = await this.unifiedWorkflow.getInvestigationForRequest(
         req,
         res,
@@ -1348,57 +1730,233 @@ export class ApiOrchestrator {
   }
 
   /**
-   * Registers a graceful shutdown hook that halts job queues, drains active requests,
-   * flushes events, and closes listeners safely.
+   * Registers an idempotent graceful shutdown hook enforcing strict ordering:
+   * 1. Atomically mark `isShuttingDown = true` (middleware immediately returns 503 + Connection: close).
+   * 2. Immediately call `server.close()` to stop accepting new HTTP connections.
+   * 3. Stop recurring bucket cleanup scheduling before draining begins.
+   * 4. Stop background job workers & close only idle keep-alive sockets.
+   * 5. Drain accepted in-flight requests and pending lease-release / usage-meter work up to `timeoutMs`.
+   *    - NEVER closes owned PostgreSQL pools while active accepted requests or transactions remain.
+   *    - If `timeoutMs` expires with active work still running, retains all owned pools open,
+   *      reports `state: 'blocked_drain_timeout'` (`poolsClosed: false`), and closes owned pools
+   *      automatically only once the remaining active work finishes (`waitForDrainCompletion()`).
+   * 6. Await active cleanup & close only owned PostgreSQL adapters/pools (`onShutdownCleanup` / `onShutdown`).
+   * 7. Close remaining idle keep-alive connections and await HTTP server closure.
    */
   public registerGracefulShutdown(
-    server: { close: (cb?: (err?: Error) => void) => void },
+    server: {
+      close: (cb?: (err?: Error) => void) => void;
+      closeIdleConnections?: () => void;
+    },
     options?: {
       timeoutMs?: number;
       onShutdown?: () => Promise<void>;
     }
-  ): () => Promise<void> {
-    const timeoutMs = options?.timeoutMs ?? 10_000;
+  ): () => Promise<ShutdownStatus> {
+    const timeoutMs = Math.max(0, options?.timeoutMs ?? 10_000);
 
-    return async (): Promise<void> => {
-      if (this.isShuttingDown) return;
+    return (): Promise<ShutdownStatus> => {
+      if (this.shutdownPromise) {
+        return this.shutdownPromise;
+      }
+
+      // 1. Atomically mark shutting down before yielding to the event loop
       this.isShuttingDown = true;
+      this.shutdownStatus = {
+        ...this.shutdownStatus,
+        state: 'draining',
+        shuttingDown: true,
+        timedOut: false,
+        poolsClosed: false,
+        remainingInFlightAtTimeout: 0,
+        cleanupError: null,
+      };
 
-      try {
-        await this.jobService.stopWorker();
-      } catch {
-        // Ignore job worker stop failures
-      }
-
-      // Allow in-flight requests to complete up to timeoutMs
-      const deadline = Date.now() + timeoutMs;
-      while (this.inFlightRequests > 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-
-      if (options?.onShutdown) {
+      // 2. Immediately stop accepting new HTTP connections (awaited after drain)
+      const serverClosePromise = new Promise<void>((resolve) => {
         try {
-          await options.onShutdown();
+          server.close(() => resolve());
         } catch {
-          // Suppress onShutdown errors
+          resolve();
         }
-      }
-
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
       });
+
+      let finalizeCleanupPromise: Promise<ShutdownStatus> | null = null;
+      const runFinalCleanupOnce = (timedOut: boolean): Promise<ShutdownStatus> => {
+        if (finalizeCleanupPromise) {
+          return finalizeCleanupPromise;
+        }
+        finalizeCleanupPromise = (async (): Promise<ShutdownStatus> => {
+          let cleanupError: string | null = null;
+
+          if (this.onShutdownCleanup) {
+            try {
+              await this.onShutdownCleanup();
+            } catch (err) {
+              cleanupError = err instanceof Error ? err.message : 'Shutdown cleanup failed.';
+            }
+          }
+
+          if (options?.onShutdown) {
+            try {
+              await options.onShutdown();
+            } catch (err) {
+              cleanupError =
+                cleanupError ??
+                (err instanceof Error ? err.message : 'Shutdown hook failed.');
+            }
+          }
+
+          // Close any now-idle keep-alive sockets safely after accepted requests complete
+          try {
+            server.closeIdleConnections?.();
+          } catch {
+            // Ignore if unsupported
+          }
+
+          if (this.getTotalActiveWorkCount() === 0) {
+            await serverClosePromise;
+          } else {
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              await Promise.race([
+                serverClosePromise,
+                new Promise<void>((r) => {
+                  timer = setTimeout(r, 25);
+                  timer.unref?.();
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+
+          this.shutdownStatus = {
+            ...this.shutdownStatus,
+            state: cleanupError
+              ? 'failed'
+              : timedOut
+                ? 'completed_after_timeout'
+                : 'completed',
+            shuttingDown: true,
+            timedOut,
+            poolsClosed: cleanupError === null,
+            cleanupError,
+          };
+          return this.refreshStatusCounts();
+        })();
+        return finalizeCleanupPromise;
+      };
+
+      let resolveCompletion!: (status: ShutdownStatus) => void;
+      this.drainCompletionPromise = new Promise<ShutdownStatus>((resolve) => {
+        resolveCompletion = resolve;
+      });
+
+      this.shutdownPromise = (async (): Promise<ShutdownStatus> => {
+        // 3. Stop recurring bucket cleanup scheduling before draining begins
+        try {
+          this.tenantRateLimiter?.stopCleanupLoop();
+        } catch {
+          // Ignore cleanup loop stop errors
+        }
+        if (this.onBeforeDrain) {
+          try {
+            await this.onBeforeDrain();
+          } catch {
+            // Suppress pre-drain hook errors
+          }
+        }
+
+        // 4. Stop background worker polling immediately and track active job drain under bounded deadline
+        try {
+          if (
+            typeof this.jobService.stopWorkerPolling === 'function' &&
+            typeof this.jobService.getActiveWorkerTaskCount === 'function' &&
+            this.jobService.getActiveWorkerTaskCount() > 0 &&
+            typeof this.jobService.drainWorker === 'function'
+          ) {
+            this.jobService.stopWorkerPolling();
+            void this.trackBackgroundWork(this.jobService.drainWorker());
+          } else {
+            await this.jobService.stopWorker();
+          }
+        } catch {
+          // Ignore job worker stop failures
+        }
+        try {
+          server.closeIdleConnections?.();
+        } catch {
+          // Ignore if unsupported
+        }
+
+        // 5. Drain already accepted in-flight requests + tracked DB cleanup within bounded timeout
+        const deadline = Date.now() + timeoutMs;
+        while (this.getTotalActiveWorkCount() > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            break;
+          }
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              this.drainWaiters.push(resolve);
+            }),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, Math.min(25, remaining));
+            }),
+          ]);
+        }
+
+        // If all active requests & tracked subsystem work finished cleanly, close owned pools now
+        if (this.getTotalActiveWorkCount() === 0) {
+          const finalStatus = await runFinalCleanupOnce(false);
+          resolveCompletion(finalStatus);
+          return finalStatus;
+        }
+
+        // Bounded drain timeout expired while active requests/DB work remain open.
+        // CRITICAL: Retain all required owned pools open until active requests finish!
+        const remainingCount = this.getTotalActiveWorkCount();
+        this.shutdownStatus = {
+          ...this.shutdownStatus,
+          state: 'blocked_drain_timeout',
+          shuttingDown: true,
+          timedOut: true,
+          poolsClosed: false,
+          remainingInFlightAtTimeout: remainingCount,
+          cleanupError: null,
+        };
+
+        this.triggerDeferredCleanup = () => {
+          void runFinalCleanupOnce(true).then(resolveCompletion);
+        };
+        // Re-check immediately in case final work settled between check and hook installation
+        if (this.getTotalActiveWorkCount() === 0 && this.triggerDeferredCleanup) {
+          const trigger = this.triggerDeferredCleanup;
+          this.triggerDeferredCleanup = null;
+          trigger();
+          return this.drainCompletionPromise!;
+        }
+
+        return this.refreshStatusCounts();
+      })();
+
+      return this.shutdownPromise;
     };
   }
 }
 
 export function registerGracefulShutdown(
-  server: { close: (cb?: (err?: Error) => void) => void },
+  server: {
+    close: (cb?: (err?: Error) => void) => void;
+    closeIdleConnections?: () => void;
+  },
   options: {
     orchestrator: ApiOrchestrator;
     timeoutMs?: number;
     onShutdown?: () => Promise<void>;
   }
-): () => Promise<void> {
+): () => Promise<ShutdownStatus> {
   return options.orchestrator.registerGracefulShutdown(server, options);
 }
 
@@ -1421,6 +1979,9 @@ export function createOrchestratedApiRouter(
   const heavyLimiter =
     options?.heavyLimiter ?? createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
 
+  // 0. Shutdown gate MUST execute before session/auth/DB-backed middleware
+  router.use(orchestrator.createShutdownGateMiddleware());
+
   // 1. Mount RequestContext middleware
   router.use(
     requestContextMiddleware({
@@ -1430,10 +1991,80 @@ export function createOrchestratedApiRouter(
     })
   );
 
+  // 1b. Authenticate external API credentials when presented (fails closed; passes through when absent)
+  if (orchestrator.apiAuthService) {
+    router.use(orchestrator.apiAuthService.createOptionalAuthMiddleware());
+  }
+
+  // 1c. Privacy-preserving usage metering for authenticated external API consumers
+  if (orchestrator.usageMeter) {
+    const meter = orchestrator.usageMeter;
+    router.use((req: Request, res: Response, next: NextFunction) => {
+      res.once('finish', () => {
+        const ctx = getRequestContext(req);
+        if (!ctx?.apiPrincipal) return;
+        const normalizedPath = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl || '/';
+        const rawIdemHeader = req.headers['idempotency-key'];
+        const idemKey = Array.isArray(rawIdemHeader) ? rawIdemHeader[0] : rawIdemHeader;
+        const rawEventIdempotencyKey =
+          idemKey && typeof idemKey === 'string' && idemKey.trim()
+            ? `${ctx.apiPrincipal.credentialId}:${req.method}:${normalizedPath}:${idemKey.trim()}`
+            : ctx.correlationId
+              ? `${ctx.apiPrincipal.credentialId}:${req.method}:${normalizedPath}:${ctx.correlationId}`
+              : undefined;
+        const eventIdempotencyKey = rawEventIdempotencyKey
+          ? normalizeUsageEventIdempotencyKey(rawEventIdempotencyKey)
+          : undefined;
+        meter.record({
+          principal: ctx.apiPrincipal,
+          endpoint: normalizedPath,
+          method: req.method,
+          statusCode: res.statusCode,
+          units: req.method === 'POST' ? 1 : 0,
+          durationMs: ctx.getDurationMs(),
+          ...(eventIdempotencyKey ? { eventIdempotencyKey } : {}),
+        });
+        if (meter.getPendingWriteCount() > 0) {
+          void orchestrator.trackBackgroundWork(meter.waitForPendingWrites());
+        }
+      });
+      next();
+    });
+  }
+
+  const heavyOrTenantLimiter = (req: Request, res: Response, next: NextFunction): void => {
+    const ctx = getRequestContext(req);
+    if (ctx?.apiPrincipal && orchestrator.tenantRateLimiter) {
+      const limiter = orchestrator.tenantRateLimiter;
+      limiter.middleware(undefined, {
+        onReleaseTriggered: () => {
+          if (limiter.getPendingWorkCount() > 0) {
+            void orchestrator.trackBackgroundWork(limiter.waitForPendingWork());
+          } else {
+            orchestrator.notifyDrainProgress();
+          }
+        },
+      })(req, res, next);
+      return;
+    }
+    heavyLimiter.middleware(req, res, next);
+  };
+
+  const scopeIfApi = (scope: ApiScope) => {
+    return (req: Request, res: Response, next: NextFunction): void => {
+      if (orchestrator.apiAuthService) {
+        orchestrator.apiAuthService.requireScopeForApiConsumer(scope)(req, res, next);
+        return;
+      }
+      next();
+    };
+  };
+
   // 2. Search
   router.post(
     '/search',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('search:run'),
+    heavyOrTenantLimiter,
     validateRequest({ body: SearchRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.search(req, res, req.body as ValidatedSearchRequest);
@@ -1443,7 +2074,8 @@ export function createOrchestratedApiRouter(
   // 3. Investigation
   router.post(
     '/investigate',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('investigate:run'),
+    heavyOrTenantLimiter,
     validateRequest({ body: InvestigationRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.investigate(req, res, req.body as ValidatedInvestigationRequest);
@@ -1453,7 +2085,8 @@ export function createOrchestratedApiRouter(
   // 4. Translate Report
   router.post(
     '/investigate/translate',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('translate:run'),
+    heavyOrTenantLimiter,
     validateRequest({ body: TranslateRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.translate(req, res, req.body as ValidatedTranslateRequest);
@@ -1461,7 +2094,8 @@ export function createOrchestratedApiRouter(
   );
   router.post(
     '/translate',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('translate:run'),
+    heavyOrTenantLimiter,
     validateRequest({ body: TranslateRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.translate(req, res, req.body as ValidatedTranslateRequest);
@@ -1471,7 +2105,8 @@ export function createOrchestratedApiRouter(
   // 5. Context-grounded Assistant
   router.post(
     '/assistant',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('assistant:run'),
+    heavyOrTenantLimiter,
     validateRequest({ body: AssistantRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.assistant(req, res, req.body as ValidatedAssistantRequest);
@@ -1481,6 +2116,7 @@ export function createOrchestratedApiRouter(
   // 6. Background Jobs
   router.post(
     '/jobs',
+    scopeIfApi('jobs:write'),
     validateRequest({ body: BackgroundJobSubmitSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.submitJob(req, res, req.body as ValidatedJobSubmitRequest);
@@ -1488,6 +2124,7 @@ export function createOrchestratedApiRouter(
   );
   router.get(
     '/jobs',
+    scopeIfApi('jobs:read'),
     validateRequest({ query: PaginationQuerySchema }),
     async (req: Request, res: Response) => {
       const limit = Number(req.query.limit ?? 50);
@@ -1496,6 +2133,7 @@ export function createOrchestratedApiRouter(
   );
   router.get(
     '/jobs/:jobId',
+    scopeIfApi('jobs:read'),
     validateRequest({ params: buildUuidParamSchema('jobId') }),
     async (req: Request, res: Response) => {
       await orchestrator.getJob(req, res, req.params.jobId);
@@ -1503,6 +2141,7 @@ export function createOrchestratedApiRouter(
   );
   router.post(
     '/jobs/:jobId/cancel',
+    scopeIfApi('jobs:write'),
     validateRequest({ params: buildUuidParamSchema('jobId') }),
     async (req: Request, res: Response) => {
       const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
@@ -1513,6 +2152,7 @@ export function createOrchestratedApiRouter(
   // 7. Domain Resolution
   router.post(
     '/domain/resolve',
+    scopeIfApi('domain:resolve'),
     validateRequest({ body: DomainResolveInputSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.resolveDomain(req, res, req.body as { input: string; stripWww?: boolean });
@@ -1522,6 +2162,7 @@ export function createOrchestratedApiRouter(
   // 7b. Evidence Intelligence Engine (additive endpoints)
   router.post(
     '/evidence/claims/extract',
+    scopeIfApi('evidence:extract'),
     validateRequest({ body: EvidenceExtractClaimRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.extractClaim(
@@ -1533,7 +2174,8 @@ export function createOrchestratedApiRouter(
   );
   router.post(
     '/evidence/verify',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('evidence:verify'),
+    heavyOrTenantLimiter,
     validateRequest({ body: EvidenceVerifyRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.verifyEvidence(
@@ -1551,6 +2193,7 @@ export function createOrchestratedApiRouter(
   );
   router.get(
     '/evidence/verify/:id',
+    scopeIfApi('evidence:read'),
     validateRequest({ params: EvidenceIdParamSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.getEvidenceVerification(
@@ -1564,7 +2207,8 @@ export function createOrchestratedApiRouter(
   // 7c. Phase 4 Unified End-to-End Investigation Workflow (additive endpoints)
   router.post(
     '/workflow/investigate',
-    (req, res, next) => heavyLimiter.middleware(req, res, next),
+    scopeIfApi('evidence:verify'),
+    heavyOrTenantLimiter,
     validateRequest({ body: UnifiedWorkflowRequestSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.investigateUnified(
@@ -1576,6 +2220,7 @@ export function createOrchestratedApiRouter(
   );
   router.get(
     '/investigations/:investigationId',
+    scopeIfApi('evidence:read'),
     validateRequest({ params: InvestigationIdParamSchema }),
     async (req: Request, res: Response) => {
       await orchestrator.getInvestigation(

@@ -210,7 +210,9 @@ interface PgMockJobRow {
   id: string;
   job_type: string;
   status: string;
-  owner_session_id: string;
+  owner_session_id: string | null;
+  owner_organization_id: string | null;
+  credential_id: string | null;
   identity_id: string;
   identity_kind: string;
   idempotency_key: string | null;
@@ -317,7 +319,7 @@ function createMockPostgresBackgroundAdapter() {
 
     // background_jobs queries
     if (
-      /FROM public\.background_jobs WHERE owner_session_id = \$1 AND job_type = \$2 AND idempotency_key = \$3/i.test(
+      /FROM public\.background_jobs WHERE owner_session_id = \$1(?:::uuid)?(?: AND owner_organization_id IS NULL)? AND job_type = \$2 AND idempotency_key = \$3/i.test(
         cleanSql
       )
     ) {
@@ -325,6 +327,7 @@ function createMockPostgresBackgroundAdapter() {
       const found = Array.from(jobs.values()).find(
         (j) =>
           j.owner_session_id === ownerId &&
+          j.owner_organization_id === null &&
           j.job_type === jobType &&
           j.idempotency_key === idemKey
       );
@@ -332,7 +335,7 @@ function createMockPostgresBackgroundAdapter() {
     }
 
     if (
-      /FROM public\.background_jobs WHERE owner_session_id = \$1 AND job_type = \$2 AND request_hash = \$3 AND status IN \('queued', 'running'\)/i.test(
+      /FROM public\.background_jobs WHERE owner_session_id = \$1(?:::uuid)?(?: AND owner_organization_id IS NULL)? AND job_type = \$2 AND request_hash = \$3 AND status IN \('queued', 'running'\)/i.test(
         cleanSql
       )
     ) {
@@ -340,6 +343,7 @@ function createMockPostgresBackgroundAdapter() {
       const found = Array.from(jobs.values()).find(
         (j) =>
           j.owner_session_id === ownerId &&
+          j.owner_organization_id === null &&
           j.job_type === jobType &&
           j.request_hash === reqHash &&
           (j.status === 'queued' || j.status === 'running')
@@ -352,6 +356,8 @@ function createMockPostgresBackgroundAdapter() {
         id,
         jobType,
         ownerSessionId,
+        ownerOrganizationId,
+        credentialId,
         identityId,
         identityKind,
         idempotencyKey,
@@ -363,7 +369,9 @@ function createMockPostgresBackgroundAdapter() {
       ] = params as [
         string,
         string,
-        string,
+        string | null,
+        string | null,
+        string | null,
         string,
         string,
         string | null,
@@ -378,6 +386,8 @@ function createMockPostgresBackgroundAdapter() {
         job_type: jobType,
         status: 'queued',
         owner_session_id: ownerSessionId,
+        owner_organization_id: ownerOrganizationId,
+        credential_id: credentialId,
         identity_id: identityId,
         identity_kind: identityKind,
         idempotency_key: idempotencyKey,
@@ -410,19 +420,19 @@ function createMockPostgresBackgroundAdapter() {
       return { rows: found ? [{ ...found }] : [], rowCount: found ? 1 : 0 };
     }
 
-    if (/FROM public\.background_jobs WHERE owner_session_id = \$1 AND status = \$2/i.test(cleanSql)) {
+    if (/FROM public\.background_jobs WHERE owner_session_id = \$1(?: AND owner_organization_id IS NULL)? AND status = \$2/i.test(cleanSql)) {
       const [ownerId, status, limit] = params as [string, string, number];
       const list = Array.from(jobs.values())
-        .filter((j) => j.owner_session_id === ownerId && j.status === status)
+        .filter((j) => j.owner_session_id === ownerId && j.owner_organization_id === null && j.status === status)
         .sort((a, b) => b.created_at.localeCompare(a.created_at))
         .slice(0, Number(limit));
       return { rows: list.map((r) => ({ ...r })), rowCount: list.length };
     }
 
-    if (/FROM public\.background_jobs WHERE owner_session_id = \$1 ORDER BY/i.test(cleanSql)) {
+    if (/FROM public\.background_jobs WHERE owner_session_id = \$1(?: AND owner_organization_id IS NULL)? ORDER BY/i.test(cleanSql)) {
       const [ownerId, limit] = params as [string, number];
       const list = Array.from(jobs.values())
-        .filter((j) => j.owner_session_id === ownerId)
+        .filter((j) => j.owner_session_id === ownerId && j.owner_organization_id === null)
         .sort((a, b) => b.created_at.localeCompare(a.created_at))
         .slice(0, Number(limit));
       return { rows: list.map((r) => ({ ...r })), rowCount: list.length };
@@ -1447,6 +1457,8 @@ describe('VERIQ Background Job Management Service', () => {
       job_type: 'search',
       status: 'queued',
       owner_session_id: ownerSessionId,
+      owner_organization_id: null,
+      credential_id: null,
       identity_id: ownerSessionId,
       identity_kind: 'anonymous_session',
       idempotency_key: 'race-key-1',

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { HistoryEntry, Language } from '../types/veriq';
 import type { CurrentSessionInfoResponse } from '../utils/veriqAdapter';
+import { ApiKeysPanel } from './ApiKeysPanel';
 
 export interface VeriqUserPrefs {
   name: string;
@@ -12,7 +13,7 @@ export interface VeriqUserPrefs {
   calm: boolean;
 }
 
-type ProfilePanel = 'main' | 'info' | 'pref' | 'session' | 'feed' | 'help' | 'priv' | 'terms';
+type ProfilePanel = 'main' | 'info' | 'pref' | 'session' | 'apikeys' | 'feed' | 'help' | 'priv' | 'terms';
 
 interface ProfileSheetProps {
   open: boolean;
@@ -34,6 +35,7 @@ interface ProfileSheetProps {
   onClearHistory: () => void;
   onCopyAllChats?: () => void;
   onOpenMethodology: () => void;
+  onOpenEvaluation: () => void;
   onToast: (message: string) => void;
 }
 
@@ -57,6 +59,7 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
   onClearHistory,
   onCopyAllChats,
   onOpenMethodology,
+  onOpenEvaluation,
   onToast,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -88,6 +91,7 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
     info: isBn ? 'ব্যক্তিগত তথ্য' : 'Personal info',
     pref: isBn ? 'সেটিংস' : 'Settings',
     session: isBn ? 'সেশন ও সিঙ্ক' : 'Session & sync',
+    apikeys: isBn ? 'API কী ব্যবস্থাপনা' : 'API keys',
     feed: isBn ? 'মতামত' : 'Feedback',
     help: isBn ? 'সাহায্য' : 'Help',
     priv: isBn ? 'গোপনীয়তা নীতি' : 'Privacy Policy',
@@ -348,6 +352,18 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
               <button
                 type="button"
                 className="veriq-set item"
+                onClick={() => setPanel('apikeys')}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="8" cy="12" r="4" />
+                  <path d="M12 12h9M18 12v3M21 12v2" />
+                </svg>
+                <span>{isBn ? 'API কী ব্যবস্থাপনা' : 'API keys'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="veriq-set item"
                 onClick={() => setPanel('feed')}
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -502,6 +518,16 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
               >
                 <span>{isBn ? 'পদ্ধতি (Methodology)' : 'Methodology'}</span>
               </button>
+              <button
+                type="button"
+                className="veriq-set text-emerald-400 font-semibold"
+                onClick={() => {
+                  onClose();
+                  onOpenEvaluation();
+                }}
+              >
+                <span>{isBn ? 'মূল্যায়ন ড্যাশবোর্ড (Evaluation)' : 'Live Evaluation Dashboard'}</span>
+              </button>
               <button type="button" className="veriq-set" onClick={handleCopyAllChats}>
                 <span>{isBn ? 'সব চ্যাট কপি করুন' : 'Copy all chats'}</span>
               </button>
@@ -523,6 +549,10 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
               </button>
             </div>
           </div>
+        )}
+
+        {panel === 'apikeys' && (
+          <ApiKeysPanel uiLanguage={uiLanguage} onToast={onToast} />
         )}
 
         {panel === 'session' && (

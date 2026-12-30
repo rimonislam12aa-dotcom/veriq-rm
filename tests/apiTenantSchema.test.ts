@@ -64,13 +64,29 @@ describe('VERIQ Phase 2 Batch 4A.1 — Migration 011 External Tenants & API Cred
       assert.match(sql, new RegExp(`REVOKE ALL ON TABLE public\\.${table} FROM PUBLIC;`, 'i'));
     }
 
+    // Reconciled policy fields, status enums, membership external identity, and credential rotation constraints
+    assert.match(sql, /status\s+TEXT\s+NOT NULL\s+DEFAULT\s+'active'\s+CHECK\s*\(\s*status\s+IN\s*\('active',\s*'suspended',\s*'offboarded'\)/is);
+    assert.match(sql, /burst_limit\s+INTEGER\s+NOT NULL/i);
+    assert.match(sql, /concurrency_limit\s+INTEGER\s+NOT NULL/i);
+    assert.match(sql, /monthly_unit_quota\s+INTEGER\s+NOT NULL/i);
+    assert.match(sql, /auth_provider\s+TEXT/i);
+    assert.match(sql, /external_subject\s+TEXT/i);
+    assert.match(sql, /chk_organization_members_external_identity_pair/i);
+    assert.match(sql, /chk_organization_members_identity_present/i);
+    assert.match(sql, /idx_organization_members_org_user/i);
+    assert.match(sql, /idx_organization_members_org_external_subject/i);
+    assert.match(sql, /idx_organization_members_org_email_hash/i);
+    assert.match(sql, /status\s+TEXT\s+NOT NULL\s+DEFAULT\s+'active'\s+CHECK\s*\(\s*status\s+IN\s*\('active',\s*'disabled'\)/is);
+
     // Composite FK binding credentials to both owning organization_id, consumer_id, and environment
+    assert.match(sql, /CONSTRAINT uq_api_credentials_org_id\s+UNIQUE\s*\(organization_id,\s*id\)/is);
     assert.match(sql, /CONSTRAINT fk_api_credentials_org_consumer\s+FOREIGN KEY \(organization_id, consumer_id\)\s+REFERENCES public\.api_consumers\(organization_id, id\)/is);
     assert.match(sql, /CONSTRAINT fk_api_credentials_org_consumer_env\s+FOREIGN KEY \(organization_id, consumer_id, environment\)\s+REFERENCES public\.api_consumers\(organization_id, id, environment\)/is);
     assert.match(sql, /secret_hmac_sha256\s+CHAR\(64\)\s+NOT NULL\s+UNIQUE/i);
     assert.match(sql, /pepper_version\s+INTEGER/i);
     assert.match(sql, /rotated_from_id\s+UUID/i);
     assert.match(sql, /grace_expires_at\s+TIMESTAMPTZ/i);
+    assert.match(sql, /chk_api_credentials_grace_window/i);
     assert.match(sql, /revoked_at\s+TIMESTAMPTZ/i);
     assert.match(sql, /revocation_reason\s+TEXT/i);
     assert.match(sql, /chk_api_credentials_prefix_matches_env/i);
@@ -82,7 +98,7 @@ describe('VERIQ Phase 2 Batch 4A.1 — Migration 011 External Tenants & API Cred
     assert.match(sql, /'011',\s*'011_external_api_tenants_credentials\.sql'/i);
   });
 
-  it('enforces organization/consumer ownership, composite FKs, environment match, and credential uniqueness in SQLite relational model', () => {
+  it('enforces organization/consumer ownership, policy bounds, member external identity, composite FKs, and credential rotation in SQLite relational model', () => {
     const db = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
     try {
       db.exec(`
@@ -90,15 +106,37 @@ describe('VERIQ Phase 2 Batch 4A.1 — Migration 011 External Tenants & API Cred
           id TEXT PRIMARY KEY,
           slug TEXT NOT NULL UNIQUE,
           name TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'closed'))
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'offboarded')),
+          rate_limit_rpm INTEGER NOT NULL DEFAULT 60 CHECK (rate_limit_rpm BETWEEN 1 AND 100000),
+          burst_limit INTEGER NOT NULL DEFAULT 15 CHECK (burst_limit BETWEEN 1 AND 100000),
+          concurrency_limit INTEGER NOT NULL DEFAULT 5 CHECK (concurrency_limit BETWEEN 1 AND 10000),
+          daily_quota INTEGER NOT NULL DEFAULT 1000 CHECK (daily_quota BETWEEN 1 AND 10000000),
+          monthly_unit_quota INTEGER NOT NULL DEFAULT 30000 CHECK (monthly_unit_quota BETWEEN 1 AND 1000000000)
         );
+
+        CREATE TABLE organization_members (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+          user_id TEXT,
+          auth_provider TEXT,
+          external_subject TEXT,
+          member_email_sha256 TEXT,
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'developer', 'analyst', 'member', 'viewer')),
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('invited', 'active', 'suspended', 'removed')),
+          CHECK ((auth_provider IS NULL AND external_subject IS NULL) OR (auth_provider IS NOT NULL AND external_subject IS NOT NULL)),
+          CHECK (user_id IS NOT NULL OR external_subject IS NOT NULL OR member_email_sha256 IS NOT NULL)
+        );
+        CREATE UNIQUE INDEX idx_org_members_user ON organization_members (organization_id, user_id) WHERE user_id IS NOT NULL;
+        CREATE UNIQUE INDEX idx_org_members_ext ON organization_members (organization_id, auth_provider, external_subject) WHERE auth_provider IS NOT NULL AND external_subject IS NOT NULL;
+        CREATE UNIQUE INDEX idx_org_members_email ON organization_members (organization_id, member_email_sha256) WHERE member_email_sha256 IS NOT NULL;
 
         CREATE TABLE api_consumers (
           id TEXT PRIMARY KEY,
           organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
           name TEXT NOT NULL,
           environment TEXT NOT NULL CHECK (environment IN ('live', 'test')),
-          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'revoked')),
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
           UNIQUE (organization_id, id),
           UNIQUE (organization_id, id, environment),
           UNIQUE (organization_id, environment, name)
@@ -117,10 +155,13 @@ describe('VERIQ Phase 2 Batch 4A.1 — Migration 011 External Tenants & API Cred
           rotated_from_id TEXT REFERENCES api_credentials(id) ON DELETE SET NULL,
           grace_expires_at TEXT,
           revoked_at TEXT,
+          created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+          UNIQUE (organization_id, id),
           FOREIGN KEY (organization_id, consumer_id) REFERENCES api_consumers(organization_id, id) ON DELETE CASCADE,
           FOREIGN KEY (organization_id, consumer_id, environment) REFERENCES api_consumers(organization_id, id, environment) ON DELETE CASCADE,
           CHECK ((environment = 'live' AND key_prefix LIKE 'veriq_live_%') OR (environment = 'test' AND key_prefix LIKE 'veriq_test_%')),
           CHECK (rotated_from_id IS NULL OR rotated_from_id <> id),
+          CHECK (grace_expires_at IS NULL OR grace_expires_at > created_at),
           CHECK ((status <> 'revoked' AND revoked_at IS NULL) OR (status = 'revoked' AND revoked_at IS NOT NULL))
         );
       `);
@@ -192,6 +233,39 @@ describe('VERIQ Phase 2 Batch 4A.1 — Migration 011 External Tenants & API Cred
            VALUES (?, ?, ?, 'live', ?, ?, ?, 'revoked')`
         ).run('cccc6666-6666-7666-8666-666666666666', orgA, consumerA, 'pk_live_0006', 'veriq_live_pk000006', 'e'.repeat(64));
       }, /CHECK constraint failed/i);
+
+      // Rotating original credential with grace_expires_at (rotated_from_id IS NULL) succeeds
+      db.prepare(
+        `UPDATE api_credentials SET status = 'rotating', grace_expires_at = '2026-02-01T00:00:00Z' WHERE id = ?`
+      ).run(cred1);
+
+      // Offboarded org status & disabled consumer status work; legacy 'closed' or 'revoked' on consumer fail CHECK
+      db.prepare(`UPDATE organizations SET status = 'offboarded' WHERE id = ?`).run(orgB);
+      db.prepare(`UPDATE api_consumers SET status = 'disabled' WHERE id = ?`).run(consumerB);
+      assert.throws(() => {
+        db.prepare(`UPDATE organizations SET status = 'closed' WHERE id = ?`).run(orgB);
+      }, /CHECK constraint failed/i);
+      assert.throws(() => {
+        db.prepare(`UPDATE api_consumers SET status = 'revoked' WHERE id = ?`).run(consumerB);
+      }, /CHECK constraint failed/i);
+
+      // External SSO/subject member without email hash succeeds; unpaired provider or empty anchors fail
+      db.prepare(
+        `INSERT INTO organization_members (id, organization_id, auth_provider, external_subject, display_name, role)
+         VALUES ('mmmm1111-1111-7111-8111-111111111111', ?, 'oidc', 'sub-sso-001', 'Desk Editor', 'analyst')`
+      ).run(orgA);
+      assert.throws(() => {
+        db.prepare(
+          `INSERT INTO organization_members (id, organization_id, display_name, role)
+           VALUES ('mmmm2222-2222-7222-8222-222222222222', ?, 'No Identity', 'viewer')`
+        ).run(orgA);
+      }, /CHECK constraint failed/i);
+      assert.throws(() => {
+        db.prepare(
+          `INSERT INTO organization_members (id, organization_id, auth_provider, display_name, role)
+           VALUES ('mmmm3333-3333-7333-8333-333333333333', ?, 'oidc', 'Missing Subject', 'viewer')`
+        ).run(orgA);
+      }, /CHECK constraint failed/i);
     } finally {
       db.close();
     }
@@ -234,19 +308,25 @@ describe('VERIQ Phase 2 Batch 4A.2 — Migration 012 Tenant-Scoped Idempotency, 
     assert.match(sql, /chk_background_jobs_identity_kind/i);
     assert.match(sql, /'api_consumer'/i);
 
-    // Enforces XOR ownership and tenant indexes on api_idempotency_keys and background_jobs
+    // Enforces XOR ownership, composite credential FKs, and tenant indexes on api_idempotency_keys and background_jobs
+    assert.match(sql, /fk_api_idempotency_keys_org_credential/i);
     assert.match(sql, /chk_api_idempotency_keys_owner_xor/i);
     assert.match(sql, /idx_api_idempotency_keys_org_scope_unique/i);
+    assert.match(sql, /fk_background_jobs_org_credential/i);
     assert.match(sql, /chk_background_jobs_owner_xor/i);
     assert.match(sql, /idx_background_jobs_org_idempotency_unique/i);
     assert.match(sql, /idx_background_jobs_org_active_dedup/i);
 
-    // Isolated tenant_evidence_records table with composite PK & (organization_id, consumer_id) FK
+    // Isolated tenant_evidence_records table with composite PK & (organization_id, consumer_id/credential_id) FKs
     assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.tenant_evidence_records/i);
     assert.match(sql, /PRIMARY KEY\s*\(\s*organization_id,\s*entry_id\s*\)/i);
     assert.match(
       sql,
       /CONSTRAINT fk_tenant_evidence_records_org_consumer\s+FOREIGN KEY\s*\(\s*organization_id,\s*consumer_id\s*\)\s+REFERENCES public\.api_consumers\s*\(\s*organization_id,\s*id\s*\)/is
+    );
+    assert.match(
+      sql,
+      /CONSTRAINT fk_tenant_evidence_records_org_credential\s+FOREIGN KEY\s*\(\s*organization_id,\s*credential_id\s*\)\s+REFERENCES public\.api_credentials\s*\(\s*organization_id,\s*id\s*\)\s+ON DELETE SET NULL \(credential_id\)/is
     );
     for (const outcome of [
       'Supported',

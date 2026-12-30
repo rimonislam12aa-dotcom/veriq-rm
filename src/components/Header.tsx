@@ -1,7 +1,7 @@
 import React from 'react';
 import type { Language } from '../types/veriq';
 
-export type AppView = 'home' | 'report' | 'search' | 'methodology' | 'history';
+export type AppView = 'home' | 'report' | 'search' | 'methodology' | 'history' | 'evaluation';
 
 export interface HeaderProps {
   uiLanguage: Language;
