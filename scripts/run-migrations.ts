@@ -10,6 +10,255 @@ import { redactSensitiveText } from '../server/redaction.js';
 
 const REQUIRED_VERSIONS = ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013'] as const;
 
+/**
+ * Atomic, idempotent, fail-closed prerequisite guard executed immediately before
+ * Migration 013 ONLY when Migration 011 is already recorded in schema_migrations.
+ * Repairs schema drift where an earlier revision of Migration 011 created
+ * public.api_credentials without UNIQUE (organization_id, id), preventing
+ * SQLSTATE 42830 without modifying immutable migrations 001..015 or deleting data.
+ */
+export const PRE_013_API_CREDENTIALS_UNIQUE_GUARD_SQL = `
+BEGIN;
+
+SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('veriq_schema_migrations', 0));
+
+DO $$
+DECLARE
+  v_bad_col TEXT;
+  v_pk_cols NAME[];
+  v_pk_valid BOOLEAN;
+  v_uq_name TEXT;
+  v_uq_valid BOOLEAN;
+  v_uq_idx_valid BOOLEAN;
+  v_reusable_idx TEXT;
+  v_name_conflict BOOLEAN;
+  v_cred_null_count BIGINT;
+  v_cred_dup_count BIGINT;
+BEGIN
+  IF pg_catalog.to_regclass('public.api_credentials') IS NULL
+     OR pg_catalog.to_regclass('public.api_consumers') IS NULL THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed: public.api_credentials or public.api_consumers is missing.';
+  END IF;
+
+  SELECT pg_catalog.string_agg(req.label, ', ' ORDER BY req.label)
+    INTO v_bad_col
+  FROM (
+    VALUES
+      ('api_credentials.id uuid NOT NULL', 'api_credentials', 'id'),
+      ('api_credentials.organization_id uuid NOT NULL', 'api_credentials', 'organization_id'),
+      ('api_consumers.id uuid NOT NULL', 'api_consumers', 'id'),
+      ('api_consumers.organization_id uuid NOT NULL', 'api_consumers', 'organization_id')
+  ) AS req(label, relname, colname)
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = req.relname
+      AND a.attname = req.colname
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND pg_catalog.format_type(a.atttypid, a.atttypmod) = 'uuid'
+      AND a.attnotnull
+  );
+
+  IF v_bad_col IS NOT NULL THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed — missing or incompatible column(s): %.',
+      v_bad_col;
+  END IF;
+
+  SELECT
+    pg_catalog.array_agg(att.attname ORDER BY u.ord),
+    bool_and(con.convalidated AND COALESCE(idx.indisvalid AND idx.indisready AND idx.indislive, false))
+  INTO v_pk_cols, v_pk_valid
+  FROM pg_catalog.pg_constraint con
+  JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+  JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+  LEFT JOIN pg_catalog.pg_index idx ON idx.indexrelid = con.conindid
+  JOIN LATERAL pg_catalog.unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
+  JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = u.attnum
+  WHERE nsp.nspname = 'public'
+    AND rel.relname = 'api_credentials'
+    AND con.contype = 'p'
+  GROUP BY con.oid;
+
+  IF v_pk_cols IS DISTINCT FROM ARRAY['id']::NAME[] OR NOT COALESCE(v_pk_valid, false) THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed: public.api_credentials must have a valid PRIMARY KEY on (id) (observed cols=%, valid=%).',
+      v_pk_cols, v_pk_valid;
+  END IF;
+
+  -- Verify public.api_consumers(organization_id, id) UNIQUE/PK prerequisite (read-only, fail-closed)
+  v_uq_name := NULL;
+  SELECT con.conname,
+         con.convalidated,
+         COALESCE(
+           idx.indisvalid AND idx.indisready AND idx.indislive
+           AND idx.indpred IS NULL AND idx.indexprs IS NULL,
+           false
+         )
+    INTO v_uq_name, v_uq_valid, v_uq_idx_valid
+  FROM pg_catalog.pg_constraint con
+  JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+  JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+  LEFT JOIN pg_catalog.pg_index idx ON idx.indexrelid = con.conindid
+  WHERE nsp.nspname = 'public'
+    AND rel.relname = 'api_consumers'
+    AND con.contype IN ('p', 'u')
+    AND con.condeferrable = false
+    AND (
+      SELECT pg_catalog.array_agg(att.attname ORDER BY u.ord)
+      FROM pg_catalog.unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
+      JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = u.attnum
+    ) = ARRAY['organization_id', 'id']::NAME[]
+  ORDER BY (con.conname = 'uq_api_consumers_org_id') DESC, con.conname ASC
+  LIMIT 1;
+
+  IF v_uq_name IS NULL OR NOT COALESCE(v_uq_valid, false) OR NOT COALESCE(v_uq_idx_valid, false) THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed: public.api_consumers lacks a valid non-partial UNIQUE/PK constraint on ordered (organization_id, id) (found=%, validated=%, idx_ok=%).',
+      v_uq_name, v_uq_valid, v_uq_idx_valid;
+  END IF;
+
+  -- Ensure public.api_credentials(organization_id, id) UNIQUE/PK exists without duplicating constraints/indexes
+  v_uq_name := NULL;
+  SELECT con.conname,
+         con.convalidated,
+         COALESCE(
+           idx.indisvalid AND idx.indisready AND idx.indislive
+           AND idx.indpred IS NULL AND idx.indexprs IS NULL,
+           false
+         )
+    INTO v_uq_name, v_uq_valid, v_uq_idx_valid
+  FROM pg_catalog.pg_constraint con
+  JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+  JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+  LEFT JOIN pg_catalog.pg_index idx ON idx.indexrelid = con.conindid
+  WHERE nsp.nspname = 'public'
+    AND rel.relname = 'api_credentials'
+    AND con.contype IN ('p', 'u')
+    AND con.condeferrable = false
+    AND (
+      SELECT pg_catalog.array_agg(att.attname ORDER BY u.ord)
+      FROM pg_catalog.unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
+      JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = u.attnum
+    ) = ARRAY['organization_id', 'id']::NAME[]
+  ORDER BY (con.conname = 'uq_api_credentials_org_id') DESC, con.conname ASC
+  LIMIT 1;
+
+  IF v_uq_name IS NOT NULL THEN
+    IF NOT COALESCE(v_uq_valid, false) OR NOT COALESCE(v_uq_idx_valid, false) THEN
+      RAISE EXCEPTION
+        'Pre-013 prerequisite check failed: existing constraint "%" on public.api_credentials(organization_id, id) is invalid or backed by an unusable index.',
+        v_uq_name;
+    END IF;
+    RAISE NOTICE 'Pre-013 check OK: public.api_credentials(organization_id, id) already enforced by "%".', v_uq_name;
+    RETURN;
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.api_credentials'::regclass
+      AND con.conname = 'uq_api_credentials_org_id'
+  ) INTO v_name_conflict;
+
+  IF v_name_conflict THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed: constraint name uq_api_credentials_org_id already exists with an incompatible definition.';
+  END IF;
+
+  SELECT COUNT(*)
+    INTO v_cred_null_count
+  FROM public.api_credentials
+  WHERE organization_id IS NULL OR id IS NULL;
+
+  IF v_cred_null_count > 0 THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed: % public.api_credentials row(s) have NULL organization_id or id.',
+      v_cred_null_count;
+  END IF;
+
+  SELECT COUNT(*)
+    INTO v_cred_dup_count
+  FROM (
+    SELECT organization_id, id
+    FROM public.api_credentials
+    GROUP BY organization_id, id
+    HAVING COUNT(*) > 1
+  ) dup;
+
+  IF v_cred_dup_count > 0 THEN
+    RAISE EXCEPTION
+      'Pre-013 prerequisite check failed: % duplicate (organization_id, id) pair(s) in public.api_credentials.',
+      v_cred_dup_count;
+  END IF;
+
+  SELECT idx_cls.relname
+    INTO v_reusable_idx
+  FROM pg_catalog.pg_index idx
+  JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+  JOIN pg_catalog.pg_namespace nsp ON nsp.oid = tbl.relnamespace
+  JOIN pg_catalog.pg_class idx_cls ON idx_cls.oid = idx.indexrelid
+  JOIN pg_catalog.pg_am am ON am.oid = idx_cls.relam
+  WHERE nsp.nspname = 'public'
+    AND tbl.relname = 'api_credentials'
+    AND idx.indisunique = true
+    AND idx.indisvalid = true
+    AND idx.indisready = true
+    AND idx.indislive = true
+    AND idx.indpred IS NULL
+    AND idx.indexprs IS NULL
+    AND am.amname = 'btree'
+    AND idx.indnatts = 2
+    AND idx.indnkeyatts = 2
+    AND idx.indoption[0] = 0
+    AND idx.indoption[1] = 0
+    AND idx.indcollation[0] = 0
+    AND idx.indcollation[1] = 0
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint con
+      WHERE con.conindid = idx.indexrelid
+    )
+    AND (
+      SELECT pg_catalog.array_agg(att.attname ORDER BY u.ord)
+      FROM pg_catalog.unnest(idx.indkey::SMALLINT[]) WITH ORDINALITY AS u(attnum, ord)
+      JOIN pg_catalog.pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = u.attnum
+    ) = ARRAY['organization_id', 'id']::NAME[]
+  ORDER BY (idx_cls.relname = 'uq_api_credentials_org_id') DESC, idx_cls.relname ASC
+  LIMIT 1;
+
+  IF v_reusable_idx IS NOT NULL THEN
+    EXECUTE pg_catalog.format(
+      'ALTER TABLE public.api_credentials ADD CONSTRAINT uq_api_credentials_org_id UNIQUE USING INDEX %I',
+      v_reusable_idx
+    );
+    RAISE NOTICE 'Pre-013 guard promoted existing unique index "%" to uq_api_credentials_org_id.', v_reusable_idx;
+  ELSE
+    IF EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relname = 'uq_api_credentials_org_id'
+    ) THEN
+      RAISE EXCEPTION
+        'Pre-013 prerequisite check failed: public.uq_api_credentials_org_id already exists but is ineligible for UNIQUE USING INDEX.';
+    END IF;
+
+    ALTER TABLE public.api_credentials
+      ADD CONSTRAINT uq_api_credentials_org_id UNIQUE (organization_id, id);
+    RAISE NOTICE 'Pre-013 guard added uq_api_credentials_org_id UNIQUE (organization_id, id) on public.api_credentials.';
+  END IF;
+END
+$$;
+
+COMMIT;
+`.trim();
+
 export const MIGRATION_CONFIRM_ENV = 'VERIQ_MIGRATION_CONFIRM';
 export const MIGRATION_CONFIRM_VALUE = 'RUN_MIGRATIONS';
 export const MIGRATION_ALLOWED_HOST_ENV = 'VERIQ_MIGRATION_ALLOWED_HOST';
@@ -733,6 +982,14 @@ export async function runMigrations(options?: {
       if (existingVersions.has(mig.version)) {
         skipped.push(mig.filename);
         continue;
+      }
+      if (mig.version === '013' && existingVersions.has('011')) {
+        currentStage = 'pre_013_api_credentials_unique_guard';
+        currentMigration = mig;
+        activeMigration = true;
+        await client.query(PRE_013_API_CREDENTIALS_UNIQUE_GUARD_SQL);
+        activeMigration = false;
+        currentMigration = null;
       }
       const sql = fs.readFileSync(mig.fullPath, 'utf8');
       currentStage = `migration_${mig.version}`;

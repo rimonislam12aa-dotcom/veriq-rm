@@ -930,6 +930,15 @@ describe('Batch 4C.3.10 — End-User Auth, Membership RBAC & API Key Ownership',
     });
     assert.equal(await pgStore.healthCheck(), true);
     await pgStore.findUserByEmail('test@example.com');
+    await pgStore.listActiveUserSessions('11111111-1111-4111-8111-111111111111');
+    await pgStore.revokeUserSessionForUser(
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222'
+    );
+    await pgStore.revokeOtherUserSessions(
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222'
+    );
     await pgStore.close();
 
     // Verify no DELETE statements and no forbidden table writes exist anywhere in userIdentityStore.ts
@@ -941,6 +950,8 @@ describe('Batch 4C.3.10 — End-User Auth, Membership RBAC & API Key Ownership',
     assert.equal(/\bUPDATE\s+public\.organizations\b/i.test(storeSource), false);
     assert.equal(/\bUPDATE\s+public\.api_consumers\b/i.test(storeSource), false);
     assert(executedSql.some((s) => /SELECT current_user/i.test(s)));
+    assert(executedSql.some((s) => /FROM public\.user_sessions/i.test(s)));
+    assert(executedSql.some((s) => /UPDATE public\.user_sessions SET revoked_at/i.test(s)));
   });
 
   it('keeps frontend userApiKeysApi.ts contract isolated from admin routes and web storage', () => {
@@ -952,6 +963,10 @@ describe('Batch 4C.3.10 — End-User Auth, Membership RBAC & API Key Ownership',
     assert(clientSource.includes('/api/auth/login'));
     assert(clientSource.includes('/api/auth/logout'));
     assert(clientSource.includes('/api/auth/session'));
+    assert(clientSource.includes('/api/me/profile'));
+    assert(clientSource.includes('/api/me/sessions'));
+    assert(clientSource.includes('/api/me/sessions/rotate'));
+    assert(clientSource.includes('/api/me/sessions/revoke-others'));
     assert(clientSource.includes('/api/me/organizations'));
     assert(clientSource.includes("credentials: 'include'"));
     assert(clientSource.includes('veriq-client'));
@@ -1227,6 +1242,360 @@ describe('Batch 4C.3.10 — End-User Auth, Membership RBAC & API Key Ownership',
       assert(/FROM public\.users\b[^;]*FOR\s+SHARE/i.test(storeSource));
       assert(/FROM public\.organization_members\b[^;]*FOR\s+SHARE/i.test(storeSource));
       assert(/FROM public\.api_credentials\b[^;]*FOR\s+UPDATE/i.test(storeSource));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('supports /api/me profile and session lifecycle endpoints with CSRF, IDOR isolation, and zero secret exposure', async () => {
+    let nowMs = Date.parse('2026-07-01T10:00:00.000Z');
+    const h = createHarness({ clock: () => nowMs });
+    try {
+      await withServer(h.app, async (baseUrl) => {
+        // Unauthenticated requests to /api/me, /api/me/profile, /api/me/sessions fail closed
+        assert.equal((await jsonReq(baseUrl, '/api/me')).status, 401);
+        assert.equal((await jsonReq(baseUrl, '/api/me/profile')).status, 401);
+        assert.equal((await jsonReq(baseUrl, '/api/me/sessions')).status, 401);
+
+        // Register User A (session 1) and login User A again (session 2) + User B
+        const regA = await jsonReq(baseUrl, '/api/auth/register', {
+          method: 'POST',
+          body: {
+            email: 'profile-a@example.com',
+            password: 'StrongProfilePass!1',
+            displayName: 'Profile User A',
+          },
+        });
+        assert.equal(regA.status, 201);
+        const sessA1Id = (regA.body.session as { id: string }).id;
+        const cookieA1 = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(
+          extractCookieValue(regA.setCookies, USER_AUTH_COOKIE_NAME)!
+        )}`;
+
+        nowMs += 10_000;
+        const loginA2 = await jsonReq(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: {
+            email: 'profile-a@example.com',
+            password: 'StrongProfilePass!1',
+          },
+        });
+        assert.equal(loginA2.status, 200);
+        const sessA2Id = (loginA2.body.session as { id: string }).id;
+        const cookieA2 = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(
+          extractCookieValue(loginA2.setCookies, USER_AUTH_COOKIE_NAME)!
+        )}`;
+
+        nowMs += 10_000;
+        const loginA3 = await jsonReq(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: {
+            email: 'profile-a@example.com',
+            password: 'StrongProfilePass!1',
+          },
+        });
+        assert.equal(loginA3.status, 200);
+        const sessA3Id = (loginA3.body.session as { id: string }).id;
+        const cookieA3 = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(
+          extractCookieValue(loginA3.setCookies, USER_AUTH_COOKIE_NAME)!
+        )}`;
+
+        const regB = await jsonReq(baseUrl, '/api/auth/register', {
+          method: 'POST',
+          body: {
+            email: 'profile-b@example.com',
+            password: 'StrongProfilePass!2',
+            displayName: 'Profile User B',
+          },
+        });
+        assert.equal(regB.status, 201);
+        const sessBId = (regB.body.session as { id: string }).id;
+        const cookieB = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(
+          extractCookieValue(regB.setCookies, USER_AUTH_COOKIE_NAME)!
+        )}`;
+
+        // GET /api/me & GET /api/me/profile never expose passwordHash or tokenSha256
+        const meRes = await jsonReq(baseUrl, '/api/me', { cookie: cookieA1 });
+        assert.equal(meRes.status, 200);
+        assert.equal((meRes.body.user as { email: string }).email, 'profile-a@example.com');
+        assert.equal(
+          JSON.stringify(meRes.body).includes('passwordHash') ||
+            JSON.stringify(meRes.body).includes('tokenSha256'),
+          false
+        );
+
+        const profileRes = await jsonReq(baseUrl, '/api/me/profile', { cookie: cookieA1 });
+        assert.equal(profileRes.status, 200);
+        assert.equal((profileRes.body.user as { displayName: string }).displayName, 'Profile User A');
+
+        // PATCH /api/me/profile enforces CSRF & rejects untrusted fields
+        const badCsrfProfile = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: cookieA1,
+          headers: { Origin: 'https://evil.example' },
+          body: { displayName: 'Hijacked' },
+        });
+        assert.equal(badCsrfProfile.status, 403);
+        assert.equal(badCsrfProfile.body.code, 'CSRF_VALIDATION_FAILED');
+
+        const untrustedClaimProfile = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: cookieA1,
+          body: { displayName: 'Valid Name', role: 'owner' },
+        });
+        assert.equal(untrustedClaimProfile.status, 400);
+
+        const updatedProfile = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: cookieA1,
+          body: { displayName: 'Renamed Profile User A' },
+        });
+        assert.equal(updatedProfile.status, 200);
+        assert.equal(
+          (updatedProfile.body.user as { displayName: string }).displayName,
+          'Renamed Profile User A'
+        );
+
+        // GET /api/me/sessions lists only User A's active sessions and marks isCurrent accurately
+        const listA = await jsonReq(baseUrl, '/api/me/sessions', { cookie: cookieA1 });
+        assert.equal(listA.status, 200);
+        const sessionsA = listA.body.sessions as Array<{ id: string; isCurrent: boolean }>;
+        assert.equal(sessionsA.length, 3);
+        assert.equal(sessionsA.some((s) => s.id === sessBId), false);
+        assert.equal(sessionsA.find((s) => s.id === sessA1Id)?.isCurrent, true);
+        assert.equal(sessionsA.find((s) => s.id === sessA2Id)?.isCurrent, false);
+        assert.equal(JSON.stringify(listA.body).includes('tokenSha256'), false);
+
+        // IDOR protection: User B cannot revoke User A's session
+        const idorPost = await jsonReq(baseUrl, `/api/me/sessions/${sessA2Id}/revoke`, {
+          method: 'POST',
+          cookie: cookieB,
+          body: {},
+        });
+        assert.equal(idorPost.status, 404);
+        assert.equal(idorPost.body.code, 'USER_SESSION_NOT_FOUND');
+
+        const idorDelete = await jsonReq(baseUrl, `/api/me/sessions/${sessA2Id}`, {
+          method: 'DELETE',
+          cookie: cookieB,
+        });
+        assert.equal(idorDelete.status, 404);
+        assert.equal(idorDelete.body.code, 'USER_SESSION_NOT_FOUND');
+
+        // User A rotates cookieA1 -> old cookieA1 becomes invalid immediately, new cookie works
+        const rotateBadCsrf = await jsonReq(baseUrl, '/api/me/sessions/rotate', {
+          method: 'POST',
+          cookie: cookieA1,
+          headers: { 'X-Requested-With': '' },
+          body: {},
+        });
+        assert.equal(rotateBadCsrf.status, 403);
+
+        const rotated = await jsonReq(baseUrl, '/api/me/sessions/rotate', {
+          method: 'POST',
+          cookie: cookieA1,
+          body: {},
+        });
+        assert.equal(rotated.status, 200);
+        const rotatedId = (rotated.body.session as { id: string }).id;
+        assert.notEqual(rotatedId, sessA1Id);
+        const cookieA1Rotated = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(
+          extractCookieValue(rotated.setCookies, USER_AUTH_COOKIE_NAME)!
+        )}`;
+
+        const oldAfterRotate = await jsonReq(baseUrl, '/api/me/profile', { cookie: cookieA1 });
+        assert.equal(oldAfterRotate.status, 401);
+        assert.equal(oldAfterRotate.body.code, 'SESSION_REVOKED');
+
+        const newAfterRotate = await jsonReq(baseUrl, '/api/me/profile', {
+          cookie: cookieA1Rotated,
+        });
+        assert.equal(newAfterRotate.status, 200);
+
+        // User A revokes a specific non-current session (sessA2) via DELETE
+        const revokeOther = await jsonReq(baseUrl, `/api/me/sessions/${sessA2Id}`, {
+          method: 'DELETE',
+          cookie: cookieA1Rotated,
+        });
+        assert.equal(revokeOther.status, 200);
+        assert.equal(revokeOther.body.revoked, true);
+        assert.equal(revokeOther.body.loggedOutCurrent, false);
+        assert.equal((await jsonReq(baseUrl, '/api/me/profile', { cookie: cookieA2 })).status, 401);
+
+        // User A revokes all other sessions -> sessA3 invalidated, rotated & User B untouched
+        const revokeOthers = await jsonReq(baseUrl, '/api/me/sessions/revoke-others', {
+          method: 'POST',
+          cookie: cookieA1Rotated,
+          body: {},
+        });
+        assert.equal(revokeOthers.status, 200);
+        assert.equal(revokeOthers.body.revokedCount, 1);
+        assert.equal((await jsonReq(baseUrl, '/api/me/profile', { cookie: cookieA3 })).status, 401);
+        assert.equal((await jsonReq(baseUrl, '/api/me/profile', { cookie: cookieB })).status, 200);
+
+        // User A revokes current session -> cookie cleared & future request returns 401 SESSION_REVOKED
+        const revokeSelf = await jsonReq(baseUrl, `/api/me/sessions/${rotatedId}/revoke`, {
+          method: 'POST',
+          cookie: cookieA1Rotated,
+          body: {},
+        });
+        assert.equal(revokeSelf.status, 200);
+        assert.equal(revokeSelf.body.loggedOutCurrent, true);
+        assert(revokeSelf.setCookies.some((c) => c.includes('Max-Age=0')));
+
+        const afterSelfRevoke = await jsonReq(baseUrl, '/api/me/profile', {
+          cookie: cookieA1Rotated,
+        });
+        assert.equal(afterSelfRevoke.status, 401);
+        assert.equal(afterSelfRevoke.body.code, 'SESSION_REVOKED');
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('Batch 4C.3.11 Audit: rejects empty Origin CSRF bypasses, control chars/null bytes, odd-hex scrypt digests, and analyst/member privilege boundaries', async () => {
+    const h = createHarness();
+    try {
+      // Odd-length hex digest in scrypt verifier must return false cleanly
+      assert.equal(
+        verifyUserPassword('StrongPassword!123', `scrypt$${'ab'.repeat(16)}$${'cd'.repeat(32)}e`),
+        false
+      );
+
+      const org = await h.userStore.createOrganization({ slug: 'audit-org', name: 'Audit Org' });
+      const consumer = await h.userStore.createConsumer({
+        organizationId: org.id,
+        name: 'Audit Live',
+        environment: 'live',
+      });
+
+      const owner = await h.authService.registerUser({
+        email: 'audit-owner@example.com',
+        password: 'StrongAuditPass!1',
+        displayName: 'Audit Owner',
+      });
+      const analyst = await h.authService.registerUser({
+        email: 'audit-analyst@example.com',
+        password: 'StrongAuditPass!2',
+        displayName: 'Audit Analyst',
+      });
+      const member = await h.authService.registerUser({
+        email: 'audit-member@example.com',
+        password: 'StrongAuditPass!3',
+        displayName: 'Audit Member',
+      });
+
+      await h.userStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: owner.user.id,
+        displayName: 'Audit Owner',
+        role: 'owner',
+        status: 'active',
+      });
+      await h.userStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: analyst.user.id,
+        displayName: 'Audit Analyst',
+        role: 'analyst',
+        status: 'active',
+      });
+      await h.userStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: member.user.id,
+        displayName: 'Audit Member',
+        role: 'member',
+        status: 'active',
+      });
+
+      await withServer(h.app, async (baseUrl) => {
+        const ownerCookie = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(owner.rawToken)}`;
+        const analystCookie = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(analyst.rawToken)}`;
+        const memberCookie = `${USER_AUTH_COOKIE_NAME}=${encodeURIComponent(member.rawToken)}`;
+
+        // Empty Origin header must be rejected on CSRF-protected mutations
+        const emptyOriginCsrf = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: ownerCookie,
+          headers: { Origin: '' },
+          body: { displayName: 'Should Fail' },
+        });
+        assert.equal(emptyOriginCsrf.status, 403);
+        assert.equal(emptyOriginCsrf.body.code, 'CSRF_VALIDATION_FAILED');
+
+        // Null-byte / control-char payloads rejected with 400 (never 500 PG UTF-8 error)
+        const nullByteProfile = await jsonReq(baseUrl, '/api/me/profile', {
+          method: 'PATCH',
+          cookie: ownerCookie,
+          body: { displayName: 'Alice\u0000Bob' },
+        });
+        assert.equal(nullByteProfile.status, 400);
+        assert.equal(nullByteProfile.body.code, 'INVALID_DISPLAY_NAME');
+
+        const nullByteLabel = await jsonReq(
+          baseUrl,
+          `/api/me/organizations/${org.id}/api-keys`,
+          {
+            method: 'POST',
+            cookie: ownerCookie,
+            body: { consumerId: consumer.id, label: 'Prod\nKey' },
+          }
+        );
+        assert.equal(nullByteLabel.status, 400);
+        assert.equal(nullByteLabel.body.code, 'INVALID_CREDENTIAL_LABEL');
+
+        // Owner issues a key
+        const ownerKeyRes = await jsonReq(
+          baseUrl,
+          `/api/me/organizations/${org.id}/api-keys`,
+          {
+            method: 'POST',
+            cookie: ownerCookie,
+            body: { consumerId: consumer.id, label: 'Audit Key' },
+          }
+        );
+        assert.equal(ownerKeyRes.status, 201);
+        const ownerKeyId = (ownerKeyRes.body.credential as { id: string }).id;
+
+        // Analyst can list consumers and user-owned keys, but is blocked (403) on create/rename/rotate/revoke
+        assert.equal(
+          (await jsonReq(baseUrl, `/api/me/organizations/${org.id}/api-keys`, { cookie: analystCookie })).status,
+          200
+        );
+        assert.equal(
+          (
+            await jsonReq(baseUrl, `/api/me/organizations/${org.id}/api-keys`, {
+              method: 'POST',
+              cookie: analystCookie,
+              body: { consumerId: consumer.id },
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await jsonReq(baseUrl, `/api/me/organizations/${org.id}/api-keys/${ownerKeyId}/revoke`, {
+              method: 'POST',
+              cookie: analystCookie,
+              body: {},
+            })
+          ).status,
+          403
+        );
+
+        // Member can read consumers (200), but is denied (403 INSUFFICIENT_ROLE) on keys:list and mutations
+        assert.equal(
+          (await jsonReq(baseUrl, `/api/me/organizations/${org.id}/consumers`, { cookie: memberCookie })).status,
+          200
+        );
+        const memberList = await jsonReq(
+          baseUrl,
+          `/api/me/organizations/${org.id}/api-keys`,
+          { cookie: memberCookie }
+        );
+        assert.equal(memberList.status, 403);
+        assert.equal(memberList.body.code, 'INSUFFICIENT_ROLE');
+      });
     } finally {
       await h.close();
     }

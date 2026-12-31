@@ -1,7 +1,7 @@
 import express, { type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
 import { API_SCOPES, type ApiEnvironment } from './apiAuth.js';
-import { ValidationError } from './apiError.js';
+import { NotFoundError, ValidationError } from './apiError.js';
 import { sendError, sendSuccess } from './apiResponse.js';
 import { MAX_ROTATION_GRACE_SEC } from './apiTenantStore.js';
 import {
@@ -63,6 +63,12 @@ const RotateOwnedApiKeySchema = z
 const RevokeOwnedApiKeySchema = z
   .object({
     reason: z.string().trim().min(1).max(240).optional(),
+  })
+  .strict();
+
+const UpdateUserProfileSchema = z
+  .object({
+    displayName: z.string().trim().min(1).max(120),
   })
   .strict();
 
@@ -204,6 +210,107 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
   });
 
   router.use(authService.requireUserAuth);
+
+  const sendProfile = (req: Request, res: Response): void => {
+    const auth = req.userAuth!;
+    sendSuccess(
+      res,
+      {
+        user: toPublicUserSummary(auth.user),
+        session: toPublicUserSessionSummary(auth.session),
+      },
+      { req, statusCode: 200 }
+    );
+  };
+
+  router.get('/', sendProfile);
+  router.get('/profile', sendProfile);
+
+  router.patch('/profile', authService.requireCsrf, async (req: Request, res: Response) => {
+    try {
+      assertNoUntrustedOwnershipClaims(req.body);
+      const parsed = UpdateUserProfileSchema.parse(req.body ?? {});
+      const user = await authService.updateProfileDisplayName(
+        req.userAuth!.user.id,
+        parsed.displayName
+      );
+      sendSuccess(res, { user }, { req, statusCode: 200 });
+    } catch (err) {
+      sendError(res, err, { req });
+    }
+  });
+
+  router.get('/sessions', async (req: Request, res: Response) => {
+    try {
+      const auth = req.userAuth!;
+      const sessions = await authService.listActiveSessionsForUser(
+        auth.user.id,
+        auth.session.id
+      );
+      sendSuccess(res, { sessions }, { req, statusCode: 200 });
+    } catch (err) {
+      sendError(res, err, { req });
+    }
+  });
+
+  router.post('/sessions/rotate', authService.requireCsrf, async (req: Request, res: Response) => {
+    try {
+      const auth = req.userAuth!;
+      const rotated = await authService.rotateUserSession(auth.session);
+      authService.setSessionCookie(req, res, rotated.rawToken, rotated.maxAgeSec);
+      sendSuccess(res, { session: rotated.session }, { req, statusCode: 200 });
+    } catch (err) {
+      sendError(res, err, { req });
+    }
+  });
+
+  router.post(
+    '/sessions/revoke-others',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        const auth = req.userAuth!;
+        const outcome = await authService.revokeOtherUserSessions(
+          auth.user.id,
+          auth.session.id
+        );
+        sendSuccess(res, outcome, { req, statusCode: 200 });
+      } catch (err) {
+        sendError(res, err, { req });
+      }
+    }
+  );
+
+  const handleRevokeSessionById = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const auth = req.userAuth!;
+      const sessionId = parseUuidParam(req.params.sessionId, 'sessionId');
+      const revoked = await authService.revokeUserSessionForUser(auth.user.id, sessionId);
+      if (!revoked) {
+        throw new NotFoundError('User session not found.', {
+          code: 'USER_SESSION_NOT_FOUND',
+        });
+      }
+      const loggedOutCurrent = sessionId === auth.session.id;
+      if (loggedOutCurrent) {
+        authService.clearSessionCookie(req, res);
+      }
+      sendSuccess(
+        res,
+        {
+          revoked: true,
+          sessionId,
+          loggedOutCurrent,
+        },
+        { req, statusCode: 200 }
+      );
+    } catch (err) {
+      sendError(res, err, { req });
+    }
+  };
+
+  router.post('/sessions/:sessionId/revoke', authService.requireCsrf, handleRevokeSessionById);
+  router.delete('/sessions/:sessionId', authService.requireCsrf, handleRevokeSessionById);
 
   router.get('/organizations', async (req: Request, res: Response) => {
     try {

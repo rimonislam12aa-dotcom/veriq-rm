@@ -39,6 +39,10 @@ export interface PublicUserSessionSummary {
   expiresAt: string;
 }
 
+export interface PublicUserSessionListItem extends PublicUserSessionSummary {
+  isCurrent: boolean;
+}
+
 export interface UserOrganizationRecord {
   id: string;
   slug: string;
@@ -139,7 +143,7 @@ export class UserApiKeysClientError extends Error {
 
 async function requestJson<T>(
   path: string,
-  init: { method: 'GET' | 'POST' | 'PATCH'; body?: unknown }
+  init: { method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown }
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -196,6 +200,44 @@ export async function getEndUserSession(): Promise<{
   session: PublicUserSessionSummary;
 }> {
   return requestJson('/api/auth/session', { method: 'GET' });
+}
+
+export async function getMyProfile(): Promise<{
+  user: PublicUserSummary;
+  session: PublicUserSessionSummary;
+}> {
+  return requestJson('/api/me/profile', { method: 'GET' });
+}
+
+export async function updateMyProfile(input: {
+  displayName: string;
+}): Promise<{ user: PublicUserSummary }> {
+  return requestJson('/api/me/profile', { method: 'PATCH', body: input });
+}
+
+export async function listMySessions(): Promise<{
+  sessions: PublicUserSessionListItem[];
+}> {
+  return requestJson('/api/me/sessions', { method: 'GET' });
+}
+
+export async function rotateMySession(): Promise<{
+  session: PublicUserSessionSummary;
+}> {
+  return requestJson('/api/me/sessions/rotate', { method: 'POST', body: {} });
+}
+
+export async function revokeMySession(
+  sessionId: string
+): Promise<{ revoked: boolean; sessionId: string; loggedOutCurrent: boolean }> {
+  return requestJson(`/api/me/sessions/${encodeURIComponent(sessionId)}/revoke`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export async function revokeOtherMySessions(): Promise<{ revokedCount: number }> {
+  return requestJson('/api/me/sessions/revoke-others', { method: 'POST', body: {} });
 }
 
 export async function listMyOrganizations(): Promise<{
