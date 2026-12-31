@@ -9,7 +9,8 @@ export type ErrorAlertEventType =
   | 'process.uncaught_exception'
   | 'process.unhandled_rejection'
   | 'server.shutdown_error'
-  | 'server.shutdown_incomplete';
+  | 'server.shutdown_incomplete'
+  | 'smtp.delivery_test';
 
 export type ErrorAlertSeverity = 'CRITICAL' | 'HIGH' | 'WARNING';
 
@@ -160,6 +161,7 @@ const EVENT_TITLES: Record<ErrorAlertEventType, string> = {
   'process.unhandled_rejection': 'Unhandled Rejection',
   'server.shutdown_error': 'Shutdown Error',
   'server.shutdown_incomplete': 'Shutdown Incomplete',
+  'smtp.delivery_test': 'SMTP Delivery Test',
 };
 
 const EVENT_DEFAULT_SEVERITY: Record<ErrorAlertEventType, ErrorAlertSeverity> = {
@@ -168,6 +170,7 @@ const EVENT_DEFAULT_SEVERITY: Record<ErrorAlertEventType, ErrorAlertSeverity> = 
   'process.unhandled_rejection': 'CRITICAL',
   'server.shutdown_error': 'HIGH',
   'server.shutdown_incomplete': 'HIGH',
+  'smtp.delivery_test': 'WARNING',
 };
 
 function parseBooleanFlag(raw: string | undefined): boolean | null {
@@ -752,7 +755,11 @@ export function createErrorEmailAlertService(
     pruneRateWindow(currentMs, config.rateLimitWindowMs);
 
     const existing = fingerprintMap.get(fingerprint);
-    if (existing && currentMs - existing.lastSentAt < config.cooldownMs) {
+    if (
+      input.eventType !== 'smtp.delivery_test' &&
+      existing &&
+      currentMs - existing.lastSentAt < config.cooldownMs
+    ) {
       existing.suppressedCount += 1;
       suppressedCount += 1;
       return {
@@ -1023,4 +1030,155 @@ export function resetErrorEmailAlertServiceForTests(): void {
     singletonAlertService.close();
     singletonAlertService = null;
   }
+}
+
+export const SMTP_DELIVERY_TEST_FIXED_MESSAGE =
+  'Controlled SMTP delivery test triggered via authenticated internal test endpoint.';
+export const SMTP_DELIVERY_TEST_RATE_LIMIT_MS = 60_000;
+const SMTP_DELIVERY_TEST_MIN_TOKEN_LENGTH = 16;
+
+export type SmtpDeliveryTestResponseStatus =
+  | 'sent'
+  | 'failed'
+  | 'timeout'
+  | 'not_configured'
+  | 'disabled'
+  | 'unauthorized'
+  | 'rate_limited';
+
+export interface SmtpDeliveryTestHandlerOptions {
+  alertService: ErrorEmailAlertService;
+  getEnv?: () => NodeJS.ProcessEnv;
+  now?: () => number;
+  timeoutMs?: number;
+}
+
+/**
+ * Temporary SMTP test endpoint is enabled strictly when BOTH
+ * NODE_ENV=production AND VERIQ_ERROR_ALERT_TEST_ENABLED=true.
+ */
+export function isSmtpDeliveryTestEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const nodeEnv = (env.NODE_ENV ?? '').trim().toLowerCase();
+  const testFlag = (env.VERIQ_ERROR_ALERT_TEST_ENABLED ?? '').trim().toLowerCase();
+  return nodeEnv === 'production' && testFlag === 'true';
+}
+
+function timingSafeTokenEqual(candidate: string, expected: string): boolean {
+  const candidateDigest = crypto.createHash('sha256').update(candidate, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(candidateDigest, expectedDigest);
+}
+
+function extractAlertTestTokenFromRequest(req: express.Request): string | null {
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  const customHeader =
+    typeof req.headers['x-veriq-alert-test-token'] === 'string'
+      ? req.headers['x-veriq-alert-test-token'].trim()
+      : '';
+
+  let bearerToken = '';
+  if (authHeader) {
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    if (!match) return null;
+    bearerToken = match[1];
+  }
+
+  // Reject conflicting dual headers to prevent authentication ambiguity
+  if (bearerToken && customHeader && !timingSafeTokenEqual(bearerToken, customHeader)) {
+    return null;
+  }
+
+  const token = bearerToken || customHeader;
+  if (!token || HEADER_CONTROL_RE.test(token)) return null;
+  return token;
+}
+
+function mapDeliveryResultToSafeTestResponse(
+  status: ErrorAlertDeliveryStatus
+): { httpStatus: number; status: SmtpDeliveryTestResponseStatus } {
+  switch (status) {
+    case 'sent':
+      return { httpStatus: 200, status: 'sent' };
+    case 'timeout':
+      return { httpStatus: 504, status: 'timeout' };
+    case 'not_configured':
+      return { httpStatus: 503, status: 'not_configured' };
+    case 'disabled':
+      return { httpStatus: 503, status: 'disabled' };
+    case 'suppressed_rate_limit':
+    case 'suppressed_duplicate':
+      return { httpStatus: 429, status: 'rate_limited' };
+    default:
+      return { httpStatus: 502, status: 'failed' };
+  }
+}
+
+/**
+ * Express handler for temporary `POST /api/internal/alerts/test`.
+ * Never reads arbitrary message, recipient, or SMTP settings from the request.
+ * Never exposes secrets, SMTP errors, credentials, or recipients in responses.
+ */
+export function createSmtpDeliveryTestHandler(
+  options: SmtpDeliveryTestHandlerOptions
+): express.RequestHandler {
+  const getEnv = options.getEnv ?? (() => process.env);
+  const now = options.now ?? (() => Date.now());
+  let lastAttemptMs: number | null = null;
+
+  return async (req: express.Request, res: express.Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    const env = getEnv();
+
+    if (!isSmtpDeliveryTestEnabled(env)) {
+      res.status(404).json({ ok: false, status: 'disabled' });
+      return;
+    }
+
+    const expectedToken = (env.VERIQ_ALERT_TEST_TOKEN ?? '').trim();
+    if (
+      !expectedToken ||
+      expectedToken.length < SMTP_DELIVERY_TEST_MIN_TOKEN_LENGTH ||
+      HEADER_CONTROL_RE.test(expectedToken)
+    ) {
+      res.status(401).json({ ok: false, status: 'unauthorized' });
+      return;
+    }
+
+    const candidateToken = extractAlertTestTokenFromRequest(req);
+    if (!candidateToken || !timingSafeTokenEqual(candidateToken, expectedToken)) {
+      res.status(401).json({ ok: false, status: 'unauthorized' });
+      return;
+    }
+
+    const currentMs = now();
+    if (
+      lastAttemptMs !== null &&
+      currentMs - lastAttemptMs < SMTP_DELIVERY_TEST_RATE_LIMIT_MS
+    ) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((SMTP_DELIVERY_TEST_RATE_LIMIT_MS - (currentMs - lastAttemptMs)) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ ok: false, status: 'rate_limited' });
+      return;
+    }
+    lastAttemptMs = currentMs;
+
+    const delivery = await options.alertService.notifyFatal(
+      {
+        eventType: 'smtp.delivery_test',
+        severity: 'WARNING',
+        message: SMTP_DELIVERY_TEST_FIXED_MESSAGE,
+      },
+      options.timeoutMs
+    );
+
+    const mapped = mapDeliveryResultToSafeTestResponse(delivery.status);
+    res.status(mapped.httpStatus).json({
+      ok: mapped.status === 'sent',
+      status: mapped.status,
+    });
+  };
 }

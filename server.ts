@@ -24,6 +24,7 @@ import {
 import { createHistoryRouter } from './server/historyRoutes.js';
 import { logStructured } from './server/logger.js';
 import {
+  createSmtpDeliveryTestHandler,
   extractSafeHttpAlertContext,
   getErrorEmailAlertService,
   shouldAlertForHttpError,
@@ -900,6 +901,16 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       geminiGroundingEnabled: liveEnv.ENABLE_GEMINI_GROUNDING === 'true',
     });
   });
+
+  // Temporary gated SMTP delivery test endpoint (active ONLY when NODE_ENV=production
+  // AND VERIQ_ERROR_ALERT_TEST_ENABLED=true, with timing-safe VERIQ_ALERT_TEST_TOKEN auth)
+  app.post(
+    '/api/internal/alerts/test',
+    createSmtpDeliveryTestHandler({
+      alertService: errorAlertService,
+      getEnv,
+    })
+  );
 
   // Phase 2: Admin authentication (login, logout, session info) + RBAC crawler job endpoints
   app.use(

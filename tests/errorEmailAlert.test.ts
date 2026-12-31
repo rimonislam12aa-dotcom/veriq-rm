@@ -5,11 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { SendMailOptions } from 'nodemailer';
+import express from 'express';
 import {
   createErrorEmailAlertService,
+  createSmtpDeliveryTestHandler,
   extractSafeHttpAlertContext,
+  isSmtpDeliveryTestEnabled,
   resolveErrorEmailAlertConfig,
   shouldAlertForHttpError,
+  SMTP_DELIVERY_TEST_FIXED_MESSAGE,
+  SMTP_DELIVERY_TEST_RATE_LIMIT_MS,
   type ErrorEmailAlertService,
   type MailTransportFactory,
 } from '../server/services/errorEmailAlert.js';
@@ -701,4 +706,289 @@ test('No recursive notification occurs when logger re-enters notify during deliv
   assert.equal(recursiveStatus, 'reentrant_blocked');
   assert.equal(sendAttempts, 1, 'Delivery failure must never cause recursive email attempts');
   service.close();
+});
+
+const TEST_ALERT_TOKEN = 'veriq_phase5a1_alert_test_token_min_32_chars_ok';
+
+test('SMTP delivery test endpoint is disabled unless NODE_ENV=production AND VERIQ_ERROR_ALERT_TEST_ENABLED=true', () => {
+  assert.equal(isSmtpDeliveryTestEnabled({ NODE_ENV: 'production', VERIQ_ERROR_ALERT_TEST_ENABLED: 'true' }), true);
+  assert.equal(isSmtpDeliveryTestEnabled({ NODE_ENV: 'development', VERIQ_ERROR_ALERT_TEST_ENABLED: 'true' }), false);
+  assert.equal(isSmtpDeliveryTestEnabled({ NODE_ENV: 'test', VERIQ_ERROR_ALERT_TEST_ENABLED: 'true' }), false);
+  assert.equal(isSmtpDeliveryTestEnabled({ NODE_ENV: 'production', VERIQ_ERROR_ALERT_TEST_ENABLED: 'false' }), false);
+  assert.equal(isSmtpDeliveryTestEnabled({ NODE_ENV: 'production', VERIQ_ERROR_ALERT_TEST_ENABLED: '1' }), false);
+  assert.equal(isSmtpDeliveryTestEnabled({ NODE_ENV: 'production' }), false);
+  assert.equal(isSmtpDeliveryTestEnabled({}), false);
+});
+
+test('POST /api/internal/alerts/test enforces gating, timing-safe token auth, fixed payload, and safe responses on createVeriqApp', async () => {
+  const { dir, sqlitePath } = makeTempSqlitePath();
+  const sent: SendMailOptions[] = [];
+  let currentEnv: NodeJS.ProcessEnv = makeEnabledEnv({
+    NODE_ENV: 'development',
+    VERIQ_ERROR_ALERT_TEST_ENABLED: 'true',
+    VERIQ_ALERT_TEST_TOKEN: TEST_ALERT_TOKEN,
+    VERIQ_STORAGE_BACKEND: 'sqlite',
+    STRICT_ENV_VALIDATION: 'false',
+  });
+
+  const alertService = createErrorEmailAlertService({
+    getEnv: () => currentEnv,
+    logger: () => undefined,
+    createTransport: () => ({
+      sendMail: async (mailOptions) => {
+        sent.push(mailOptions);
+        return { messageId: 'smtp-test-1' };
+      },
+    }),
+  });
+
+  const veriq = await createVeriqApp({
+    sqlitePath,
+    skipFrontendMiddleware: true,
+    autoStartJobWorker: false,
+    errorAlertService: alertService,
+    getEnv: () => currentEnv,
+  });
+
+  const server = http.createServer(veriq.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Disabled when NODE_ENV !== production -> 404
+    const devRes = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(devRes.status, 404);
+    assert.equal(devRes.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await devRes.json(), { ok: false, status: 'disabled' });
+    assert.equal(sent.length, 0);
+
+    // 2. Disabled when flag is missing/false even in production -> 404
+    currentEnv = { ...currentEnv, NODE_ENV: 'production', VERIQ_ERROR_ALERT_TEST_ENABLED: 'false' };
+    const flagOffRes = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(flagOffRes.status, 404);
+    assert.deepEqual(await flagOffRes.json(), { ok: false, status: 'disabled' });
+    assert.equal(sent.length, 0);
+
+    // 3. Enabled in production -> unauthorized without valid token (including query string & conflicting headers)
+    currentEnv = { ...currentEnv, NODE_ENV: 'production', VERIQ_ERROR_ALERT_TEST_ENABLED: 'true' };
+
+    for (const [reqPath, headers] of [
+      ['/api/internal/alerts/test', {}],
+      [`/api/internal/alerts/test?token=${TEST_ALERT_TOKEN}`, {}],
+      ['/api/internal/alerts/test', { Authorization: 'Bearer wrong-token-value-1234567890' }],
+      [
+        '/api/internal/alerts/test',
+        {
+          Authorization: `Bearer ${TEST_ALERT_TOKEN}`,
+          'X-VERIQ-Alert-Test-Token': 'conflicting-token-1234567890',
+        },
+      ],
+    ] as Array<[string, Record<string, string>]>) {
+      const unauth = await fetch(`${baseUrl}${reqPath}`, { method: 'POST', headers });
+      assert.equal(unauth.status, 401);
+      assert.deepEqual(await unauth.json(), { ok: false, status: 'unauthorized' });
+    }
+    assert.equal(sent.length, 0);
+
+    // 4. Valid request ignores arbitrary body message/recipient/SMTP settings and sends fixed test email
+    const okRes = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${TEST_ALERT_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: 'ARBITRARY_ATTACKER_MESSAGE',
+        to: 'attacker@evil.example',
+        from: 'spoof@evil.example',
+        smtpHost: 'evil.smtp.example',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBodyText = await okRes.text();
+    assert.deepEqual(JSON.parse(okBodyText), { ok: true, status: 'sent' });
+    for (const forbidden of [
+      TEST_ALERT_TOKEN,
+      'super-secret-smtp-password-xyz',
+      'alert-relay-user',
+      'smtp.example.test',
+      'ops-a@example.test',
+      'ops-b@example.test',
+      'alerts@example.test',
+    ]) {
+      assert.equal(okBodyText.includes(forbidden), false, `Response leaked secret: ${forbidden}`);
+    }
+
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].subject, '[VERIQ ALERT] WARNING — SMTP Delivery Test');
+    assert.equal(sent[0].from, 'VERIQ Alerts <alerts@example.test>');
+    assert.equal(sent[0].to, 'ops-a@example.test, ops-b@example.test');
+    const mailBody = String(sent[0].text ?? '');
+    assert.match(mailBody, /Event Type: smtp\.delivery_test/);
+    assert.ok(mailBody.includes(SMTP_DELIVERY_TEST_FIXED_MESSAGE));
+    assert.equal(mailBody.includes('ARBITRARY_ATTACKER_MESSAGE'), false);
+    assert.equal(mailBody.includes('attacker@evil.example'), false);
+    assert.equal(mailBody.includes('evil.smtp.example'), false);
+
+    // 5. Immediate second request within 1 minute is rate-limited (429)
+    const rateLimited = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(rateLimited.status, 429);
+    assert.ok(Number(rateLimited.headers.get('retry-after')) >= 1);
+    assert.deepEqual(await rateLimited.json(), { ok: false, status: 'rate_limited' });
+    assert.equal(sent.length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await veriq.close();
+    alertService.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SMTP test handler covers custom header auth, 1 req/min window reset, auth failure redaction, timeout, not_configured, and short token rejection', async () => {
+  let nowMs = 10_000_000;
+  let mode: 'sent' | 'auth_fail' | 'timeout' = 'sent';
+  const logs: string[] = [];
+  const sent: SendMailOptions[] = [];
+
+  let env: NodeJS.ProcessEnv = makeEnabledEnv({
+    NODE_ENV: 'production',
+    VERIQ_ERROR_ALERT_TEST_ENABLED: 'true',
+    VERIQ_ALERT_TEST_TOKEN: TEST_ALERT_TOKEN,
+  });
+
+  const alertService = createErrorEmailAlertService({
+    getEnv: () => env,
+    now: () => nowMs,
+    cooldownMs: 300_000, // 5m cooldown must NOT block retry after the 1m endpoint limit
+    sendTimeoutMs: 500,
+    logger: (level, event, message, opts) => {
+      logs.push(JSON.stringify({ level, event, message, opts }));
+    },
+    createTransport: () => ({
+      sendMail: async (mailOptions) => {
+        if (mode === 'auth_fail') {
+          const err = new Error('535 Auth failed user=alert-relay-user pass=super-secret-smtp-password-xyz host=smtp.example.test') as Error & {
+            code?: string;
+            responseCode?: number;
+          };
+          err.code = 'EAUTH';
+          err.responseCode = 535;
+          throw err;
+        }
+        if (mode === 'timeout') {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 600);
+            t.unref?.();
+          });
+        }
+        sent.push(mailOptions);
+        return { messageId: 'ok' };
+      },
+    }),
+  });
+
+  const app = express();
+  app.post(
+    '/api/internal/alerts/test',
+    createSmtpDeliveryTestHandler({
+      alertService,
+      getEnv: () => env,
+      now: () => nowMs,
+      timeoutMs: 250,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Weak/short configured token fails closed with 401
+    env = { ...env, VERIQ_ALERT_TEST_TOKEN: 'short' };
+    const weakRes = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { 'X-VERIQ-Alert-Test-Token': 'short' },
+    });
+    assert.equal(weakRes.status, 401);
+    assert.deepEqual(await weakRes.json(), { ok: false, status: 'unauthorized' });
+
+    // Restore valid token; first request via X-VERIQ-Alert-Test-Token succeeds
+    env = { ...env, VERIQ_ALERT_TEST_TOKEN: TEST_ALERT_TOKEN };
+    const r1 = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { 'X-VERIQ-Alert-Test-Token': TEST_ALERT_TOKEN },
+    });
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { ok: true, status: 'sent' });
+
+    // Advance 60s -> auth failure returns safe failed status with zero secrets
+    nowMs += SMTP_DELIVERY_TEST_RATE_LIMIT_MS;
+    mode = 'auth_fail';
+    const r2 = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(r2.status, 502);
+    const r2Text = await r2.text();
+    assert.deepEqual(JSON.parse(r2Text), { ok: false, status: 'failed' });
+    for (const forbidden of [
+      '535',
+      'super-secret-smtp-password-xyz',
+      'alert-relay-user',
+      'smtp.example.test',
+      'ops-a@example.test',
+      TEST_ALERT_TOKEN,
+    ]) {
+      assert.equal(r2Text.includes(forbidden), false);
+      assert.equal(logs.join('\n').includes(forbidden), false);
+    }
+
+    // Advance 60s -> SMTP timeout returns safe 504 timeout status
+    nowMs += SMTP_DELIVERY_TEST_RATE_LIMIT_MS;
+    mode = 'timeout';
+    const r3 = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(r3.status, 504);
+    assert.deepEqual(await r3.json(), { ok: false, status: 'timeout' });
+
+    // Advance 60s -> incomplete SMTP config returns 503 not_configured
+    nowMs += SMTP_DELIVERY_TEST_RATE_LIMIT_MS;
+    mode = 'sent';
+    env = { ...env, SMTP_HOST: '' };
+    const r4 = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(r4.status, 503);
+    assert.deepEqual(await r4.json(), { ok: false, status: 'not_configured' });
+
+    // Advance 60s -> alert service disabled returns 503 disabled
+    nowMs += SMTP_DELIVERY_TEST_RATE_LIMIT_MS;
+    env = { ...env, SMTP_HOST: 'smtp.example.test', VERIQ_ERROR_ALERT_ENABLED: 'false' };
+    const r5 = await fetch(`${baseUrl}/api/internal/alerts/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_ALERT_TOKEN}` },
+    });
+    assert.equal(r5.status, 503);
+    assert.deepEqual(await r5.json(), { ok: false, status: 'disabled' });
+    assert.equal(sent.length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    alertService.close();
+  }
 });
