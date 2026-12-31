@@ -2,6 +2,7 @@ import { URL, pathToFileURL } from 'node:url';
 import type { PostgresNodeAdapter } from '../server/postgresAdapter.js';
 import { redactSensitiveText } from '../server/redaction.js';
 import {
+  FORBIDDEN_HISTORY_ADMIN_DB_ROLES,
   HISTORY_LIVE_ALLOWED_HOST_ENV,
   HISTORY_LIVE_BLOCKED_HOSTS_ENV,
   NeonBranchGuardError,
@@ -14,12 +15,7 @@ import {
   validateLiveNeonTarget,
 } from '../server/services/neonBranchGuard.js';
 
-export const FORBIDDEN_ADMIN_ROLES = new Set([
-  'veriq_api_history',
-  'veriq_api_ro',
-  'veriq_backup_ro',
-  'veriq_crawler_rw',
-]);
+export const FORBIDDEN_ADMIN_ROLES = FORBIDDEN_HISTORY_ADMIN_DB_ROLES;
 
 const REQUIRED_MIGRATION_VERSIONS = ['001', '002', '003', '004', '005', '006', '007', '008'] as const;
 

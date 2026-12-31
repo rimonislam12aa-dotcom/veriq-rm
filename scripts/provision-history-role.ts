@@ -5,6 +5,7 @@ import { URL, pathToFileURL } from 'node:url';
 import type { PostgresNodeAdapter } from '../server/postgresAdapter.js';
 import { redactSensitiveText } from '../server/redaction.js';
 import {
+  FORBIDDEN_HISTORY_ADMIN_DB_ROLES,
   HISTORY_LIVE_ALLOWED_HOST_ENV,
   HISTORY_LIVE_BLOCKED_HOSTS_ENV,
   NeonBranchGuardError,
@@ -12,6 +13,7 @@ import {
   type ValidatedLiveNeonTarget,
   type VerifiedNeonServerIdentity,
   connectVerifiedLiveNeonAdapter,
+  extractPostgresDsnCredentials,
   isLoopbackHostname,
   isNeonPoolerHostname,
   validateLiveNeonTarget,
@@ -26,12 +28,7 @@ export const HISTORY_ROLE_SQL_PATH = 'db/roles/005_history_role_grants.sql';
 const SCRAM_SHA256_VERIFIER_RE =
   /^SCRAM-SHA-256\$[1-9][0-9]*:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/;
 
-const FORBIDDEN_ADMIN_PROVISION_ROLES = new Set([
-  'veriq_api_history',
-  'veriq_api_ro',
-  'veriq_backup_ro',
-  'veriq_crawler_rw',
-]);
+const FORBIDDEN_ADMIN_PROVISION_ROLES = FORBIDDEN_HISTORY_ADMIN_DB_ROLES;
 
 export interface ValidatedHistoryRoleProvisionConfig {
   target: ValidatedLiveNeonTarget;
@@ -64,14 +61,15 @@ export function validateHistoryRoleProvisionConfig(
     );
   }
 
-  const adminDsn = (env[HISTORY_ROLE_ADMIN_DSN_ENV] ?? '').trim();
+  const adminDsnRaw = env[HISTORY_ROLE_ADMIN_DSN_ENV];
   const target = validateLiveNeonTarget({
-    dsn: adminDsn,
+    dsn: adminDsnRaw,
     dsnLabel: HISTORY_ROLE_ADMIN_DSN_ENV,
     requireDirect: true,
     forbiddenUsernames: FORBIDDEN_ADMIN_PROVISION_ROLES,
     env,
   });
+  const adminDsn = target.normalizedDsn;
 
   if (isLoopbackHostname(target.hostname)) {
     throw new NeonBranchGuardError(
@@ -111,35 +109,31 @@ export function validateHistoryRoleProvisionConfig(
     );
   }
 
-  const parsedAdmin = new URL(adminDsn);
-  const adminPassword = parsedAdmin.password ? decodeURIComponent(parsedAdmin.password) : '';
+  const adminCreds = extractPostgresDsnCredentials(target.normalizedDsn);
+  const adminPassword = adminCreds?.password ?? '';
   const runtimeCandidates = [
     (env.DATABASE_URL_HISTORY ?? '').trim(),
     (env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim(),
   ].filter(Boolean);
 
   for (const runtimeDsn of runtimeCandidates) {
-    if (runtimeDsn === adminDsn) {
+    if (runtimeDsn === target.normalizedDsn) {
       throw new NeonBranchGuardError(
         `Provisioning blocked: ${HISTORY_ROLE_ADMIN_DSN_ENV} must not be identical to runtime history credentials.`
       );
     }
-    try {
-      const parsedRuntime = new URL(runtimeDsn);
-      const rtUser = parsedRuntime.username ? decodeURIComponent(parsedRuntime.username).trim() : '';
-      const rtPassword = parsedRuntime.password ? decodeURIComponent(parsedRuntime.password) : '';
-      if (rtUser && rtUser === target.username) {
+    const rtCreds = extractPostgresDsnCredentials(runtimeDsn);
+    if (rtCreds) {
+      if (rtCreds.user && rtCreds.user === target.username) {
         throw new NeonBranchGuardError(
           `Provisioning blocked: ${HISTORY_ROLE_ADMIN_DSN_ENV} must use a separate role from runtime history credentials.`
         );
       }
-      if (adminPassword && rtPassword && rtPassword === adminPassword) {
+      if (adminPassword && rtCreds.password && rtCreds.password === adminPassword) {
         throw new NeonBranchGuardError(
           `Provisioning blocked: ${HISTORY_ROLE_ADMIN_DSN_ENV} must not reuse the runtime history password.`
         );
       }
-    } catch (err) {
-      if (err instanceof NeonBranchGuardError) throw err;
     }
   }
 
