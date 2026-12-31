@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccountDashboardView } from './components/AccountDashboardView';
 import { AuthView } from './components/AuthView';
 import { ChatFooter, type ChatAttachment } from './components/ChatFooter';
@@ -281,6 +281,11 @@ export default function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [errorState, setErrorState] = useState<{ code: string; message: string } | null>(null);
 
+  const uiLanguageRef = useRef<Language>(uiLanguage);
+  uiLanguageRef.current = uiLanguage;
+  const prefsCalmRef = useRef<boolean>(prefs.calm);
+  prefsCalmRef.current = prefs.calm;
+
   const t = TRANSLATIONS[uiLanguage];
   const currentThreadKey = activeThreadId ?? '__new__';
   const currentThreadLoading = loadingByThread[currentThreadKey] ?? null;
@@ -305,7 +310,7 @@ export default function App() {
     activeThreadIdRef.current = activeThreadId;
   }, [activeThreadId]);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
@@ -314,7 +319,7 @@ export default function App() {
       setToastMsg(null);
       toastTimerRef.current = null;
     }, 3500);
-  };
+  }, []);
 
   useEffect(() => {
     document.documentElement.lang = uiLanguage;
@@ -617,21 +622,26 @@ export default function App() {
     );
   };
 
-  const handleAccountLoggedOut = () => {
+  const scrollChatTop = useCallback(() => {
+    chatRef.current?.scrollTo({ top: 0, behavior: prefsCalmRef.current ? 'auto' : 'smooth' });
+  }, []);
+
+  const handleAccountLoggedOut = useCallback(() => {
+    const lang = uiLanguageRef.current;
     setAuthUser(null);
     setAuthSession(null);
     setAuthStatus('unauthenticated');
     setAuthMode('login');
     setAuthNotice(
-      uiLanguage === 'bn'
+      lang === 'bn'
         ? 'আপনি সফলভাবে সাইন আউট করেছেন। আপনার বেনামি অনুসন্ধান ইতিহাস অপরিবর্তিত রয়েছে।'
         : 'You have signed out. Your anonymous search history remains intact.'
     );
     setActiveView('auth');
     scrollChatTop();
-  };
+  }, [scrollChatTop]);
 
-  const handleAccountSessionExpired = (message: string) => {
+  const handleAccountSessionExpired = useCallback((message: string) => {
     setAuthUser(null);
     setAuthSession(null);
     setAuthStatus('unauthenticated');
@@ -639,7 +649,12 @@ export default function App() {
     setAuthNotice(message);
     setActiveView('auth');
     scrollChatTop();
-  };
+  }, [scrollChatTop]);
+
+  const handleAccountBack = useCallback(() => {
+    setActiveView('home');
+    scrollChatTop();
+  }, [scrollChatTop]);
 
   const applyDetectedLanguage = (lang: Language) => {
     setUiLanguage(lang);
@@ -673,10 +688,6 @@ export default function App() {
           : 'Photo set, but it could not be saved on this device.'
       );
     }
-  };
-
-  const scrollChatTop = () => {
-    chatRef.current?.scrollTo({ top: 0, behavior: prefs.calm ? 'auto' : 'smooth' });
   };
 
   const scrollChatBottom = () => {
@@ -1939,6 +1950,7 @@ export default function App() {
             </div>
           ) : authStatus === 'authenticated' && authUser ? (
             <AccountDashboardView
+              key={authUser.id}
               uiLanguage={uiLanguage}
               user={authUser}
               session={authSession}
@@ -1946,10 +1958,7 @@ export default function App() {
               onSessionUpdated={setAuthSession}
               onLoggedOut={handleAccountLoggedOut}
               onSessionExpired={handleAccountSessionExpired}
-              onBack={() => {
-                setActiveView('home');
-                scrollChatTop();
-              }}
+              onBack={handleAccountBack}
               onToast={showToast}
             />
           ) : null

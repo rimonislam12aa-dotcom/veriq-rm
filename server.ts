@@ -127,9 +127,11 @@ import {
 } from './server/postgresAdapter.js';
 import { runIntelligentWebSearchWithMeta } from './server/search.js';
 import {
+  buildAuthenticatedUserRateLimitKey,
   createCorsAndSecurityMiddleware,
   createHelmetMiddleware,
   createRateLimiter,
+  isGlobalApiLimiterExcludedPath,
   validateSecurityEnvironment,
 } from './server/security.js';
 import type { ConversationTurnContext, InvestigationReport, Language } from './src/types/veriq.js';
@@ -661,8 +663,32 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     app.use(apiOrchestrator.createShutdownGateMiddleware());
   }
 
-  const apiRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
-  const heavyEndpointLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
+  const apiRateLimiter = createRateLimiter({
+    name: 'api_global',
+    limiterScope: 'ip',
+    windowMs: 60_000,
+    maxRequests: 60,
+    skip: (req) => isGlobalApiLimiterExcludedPath(req.path),
+  });
+  const heavyEndpointLimiter = createRateLimiter({
+    name: 'heavy_endpoint',
+    limiterScope: 'ip',
+    windowMs: 60_000,
+    maxRequests: 20,
+  });
+  const healthRateLimiter = createRateLimiter({
+    name: 'health_probe',
+    limiterScope: 'ip',
+    windowMs: 60_000,
+    maxRequests: 180,
+  });
+  const dashboardRateLimiter = createRateLimiter({
+    name: 'dashboard_account',
+    limiterScope: 'user_session_or_ip',
+    windowMs: 60_000,
+    maxRequests: 120,
+    keyGenerator: (req) => buildAuthenticatedUserRateLimitKey(req),
+  });
 
   app.use('/api', createCorsAndSecurityMiddleware(getEnv));
   app.use('/api', eventService.correlationMiddleware());
@@ -675,6 +701,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     })
   );
   app.use('/api', (req, res, next) => apiRateLimiter.middleware(req, res, next));
+  app.use('/api/health', (req, res, next) => healthRateLimiter.middleware(req, res, next));
   app.use('/api/admin', express.json({ limit: '64kb' }));
   app.use('/api/auth', express.json({ limit: '64kb' }));
   app.use('/api/me', express.json({ limit: '64kb' }));
@@ -954,6 +981,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   );
   app.use(
     '/api/me',
+    (req, res, next) => dashboardRateLimiter.middleware(req, res, next),
     createUserApiKeysRouter({
       authService: userAuthService,
       membershipService: organizationMembershipService,

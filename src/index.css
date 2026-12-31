@@ -89,6 +89,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  width: 100%;
   height: 100vh;
   height: 100dvh;
   max-width: 480px;
@@ -209,7 +210,10 @@
 /* Main chat canvas — exact VERIQ (4).html pure black, smooth momentum scroll */
 #veriq-chat {
   flex: 1;
+  min-height: 0;
+  width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px 16px 32px;
   overscroll-behavior: contain;
   scroll-behavior: smooth;
@@ -218,6 +222,11 @@
   scrollbar-color: var(--line) transparent;
   background: #000;
   box-shadow: none;
+}
+
+.veriq-wrap-anywhere {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Empty home screen */
@@ -1904,15 +1913,24 @@ textarea::placeholder {
 
 .veriq-session-kv {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px 12px;
+  min-width: 0;
   font-size: 13.5px;
   padding: 5px 0;
   color: #cfcfcf;
 }
 
+.veriq-session-kv > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .veriq-session-kv strong {
+  min-width: 0;
+  max-width: 100%;
   color: #fff;
   font-weight: 600;
   text-align: right;
@@ -1976,6 +1994,12 @@ textarea::placeholder {
 }
 
 @media (max-width: 399px) {
+  #veriq-chat {
+    padding: 16px 12px 28px;
+  }
+  .veriq-session-kv strong {
+    text-align: left;
+  }
   #veriq-clip,
   #veriq-mic,
   #veriq-send {
