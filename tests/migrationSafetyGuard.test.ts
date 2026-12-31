@@ -76,7 +76,7 @@ describe('Migration runner production safety guard', () => {
   it('allows dry-run without database credentials, expected hostname, or authorization', async () => {
     const result = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(result.dryRun, true);
-    assert.equal(result.total, 15);
+    assert.equal(result.total, 16);
     assert.deepEqual(result.applied, []);
     assert.deepEqual(result.skipped, []);
   });
@@ -550,13 +550,13 @@ describe('Migration runner production safety guard', () => {
         env: {} as NodeJS.ProcessEnv,
       });
       assert.equal(result.dryRun, true);
-      assert.equal(result.total, 15);
+      assert.equal(result.total, 16);
       assert.equal(connectCalled, false);
       assert.equal(queryCalled, false);
       assert.ok(result.staticChecks);
       assert.deepEqual(
         result.staticChecks.map((c) => c.version),
-        ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016']
+        ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017']
       );
       assert.ok(
         result.staticChecks.every((c) => c.passed),
@@ -788,8 +788,8 @@ describe('Migration runner production safety guard', () => {
           }
           if (sql.includes('SELECT version FROM public.schema_migrations')) {
             return {
-              rows: ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016'].map((version) => ({ version })),
-              rowCount: 15,
+              rows: ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017'].map((version) => ({ version })),
+              rowCount: 16,
             };
           }
           return { rows: [], rowCount: 0 };
@@ -802,8 +802,8 @@ describe('Migration runner production safety guard', () => {
           adapter,
           env: makeValidEnv({ DATABASE_URL: encodedUrl }),
         });
-        assert.equal(result.total, 15);
-        assert.equal(result.skipped.length, 15);
+        assert.equal(result.total, 16);
+        assert.equal(result.skipped.length, 16);
         assert.equal(result.applied.length, 0);
         assert.ok(queries[0].includes('current_database()'));
       } finally {
@@ -1068,8 +1068,8 @@ describe('Migration runner production safety guard', () => {
           }
           if (sql.includes('SELECT version FROM public.schema_migrations')) {
             return {
-              rows: ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016'].map((version) => ({ version })),
-              rowCount: 15,
+              rows: ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017'].map((version) => ({ version })),
+              rowCount: 16,
             };
           }
           return { rows: [], rowCount: 0 };

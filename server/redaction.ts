@@ -112,6 +112,8 @@ const ENCODED_SENSITIVE_PARAM_DOUBLE_RE =
 
 // Pass 2: Verifiers and password hashes (matches full and truncated forms)
 const SCRAM_VERIFIER_RE = /SCRAM-SHA-256\$[^\s"',)]*/gi;
+const ARGON2_HASH_RE = /\$?argon2(?:id|i|d)\$[^\s"',)]*/gi;
+const PHC_SCRYPT_HASH_RE = /\$scrypt\$[^\s"',)]*/gi;
 const SCRYPT_HASH_RE = /scrypt\$[^\s"',)]*/gi;
 
 // Pass 3: Authorization headers, JWTs, and known API/platform secret token prefixes
@@ -521,6 +523,8 @@ function redactSensitiveTextCore(input: string, options?: InternalRedactionOptio
   // Pass 2: Verifiers and password hashes
   out = out
     .replace(SCRAM_VERIFIER_RE, '[REDACTED_SCRAM_VERIFIER]')
+    .replace(ARGON2_HASH_RE, '[REDACTED_HASH]')
+    .replace(PHC_SCRYPT_HASH_RE, '[REDACTED_HASH]')
     .replace(SCRYPT_HASH_RE, '[REDACTED_HASH]');
 
   // Pass 3: Authorization headers, JWTs, and secret tokens
