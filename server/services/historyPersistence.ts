@@ -269,6 +269,13 @@ export function logSafeHistoryPersistenceFailure(
   return diagnostic;
 }
 
+export interface HistoryOwnershipCheckHooks {
+  /** Returns the owning registered user ID for a history session, or null if still anonymous. */
+  getOwnerUserId: (sessionId: string) => Promise<string | null>;
+  /** Returns the currently authenticated user ID from verified cookies, or null. */
+  resolveAuthenticatedUserId: (req: Request) => Promise<string | null>;
+}
+
 export interface HistoryPersistenceServiceOptions {
   getEnv?: () => NodeJS.ProcessEnv;
   sessionCreateRateLimitMax?: number;
@@ -277,6 +284,7 @@ export interface HistoryPersistenceServiceOptions {
   auditStore?: Phase2Store;
   auditService?: AuditService;
   eventService?: EventService;
+  historyOwnershipCheck?: HistoryOwnershipCheckHooks;
 }
 
 export class HistoryPersistenceService {
@@ -285,6 +293,7 @@ export class HistoryPersistenceService {
   private readonly identityService: IdentityService;
   private readonly sessionLifecycle: SessionLifecycleService;
   private readonly eventService: EventService | null;
+  private readonly historyOwnershipCheck: HistoryOwnershipCheckHooks | null;
 
   constructor(store: HistoryStore, options?: HistoryPersistenceServiceOptions) {
     this.store = store;
@@ -293,6 +302,7 @@ export class HistoryPersistenceService {
       options?.identityService ??
       createIdentityService({ eventService: options?.eventService });
     this.eventService = options?.eventService ?? null;
+    this.historyOwnershipCheck = options?.historyOwnershipCheck ?? null;
     this.sessionLifecycle =
       options?.sessionLifecycle ??
       createSessionLifecycleService(store, {
@@ -303,6 +313,31 @@ export class HistoryPersistenceService {
         eventService: options?.eventService,
         sessionCreateRateLimitMax: options?.sessionCreateRateLimitMax,
       });
+  }
+
+  private async isLinkedSessionAccessible(
+    ownerSessionId: string,
+    req: Request
+  ): Promise<boolean> {
+    if (!this.historyOwnershipCheck) return true;
+    const ownerUserId = await this.historyOwnershipCheck.getOwnerUserId(ownerSessionId);
+    if (!ownerUserId) return true;
+    const callerUserId = await this.historyOwnershipCheck.resolveAuthenticatedUserId(req);
+    return Boolean(callerUserId && callerUserId.toLowerCase() === ownerUserId.toLowerCase());
+  }
+
+  private async assertLinkedSessionAccessible(
+    ownerSessionId: string,
+    req: Request
+  ): Promise<void> {
+    const allowed = await this.isLinkedSessionAccessible(ownerSessionId, req);
+    if (!allowed) {
+      throw new HistoryValidationError(
+        'HISTORY_SESSION_FORBIDDEN',
+        'This history session belongs to another user account.',
+        403
+      );
+    }
   }
 
   public get backend(): HistoryBackend {
@@ -405,7 +440,9 @@ export class HistoryPersistenceService {
       validated.identity,
       ownerSessionId
     );
-    if (!ownership.allowed) {
+    const linkedAllowed =
+      ownership.allowed && (await this.isLinkedSessionAccessible(ownerSessionId, req));
+    if (!ownership.allowed || !linkedAllowed) {
       if (this.eventService) {
         await this.eventService.emitSafe({
           eventType: 'history.ownership_denied',
@@ -421,7 +458,7 @@ export class HistoryPersistenceService {
             id: entryId,
           },
           metadata: {
-            reason: ownership.reason ?? 'ownership_mismatch',
+            reason: ownership.reason ?? 'account_ownership_mismatch',
             operation: 'get_evidence_verification',
           },
         });
@@ -550,7 +587,9 @@ export class HistoryPersistenceService {
       validated.identity,
       ownerSessionId
     );
-    if (!ownership.allowed) {
+    const linkedAllowed =
+      ownership.allowed && (await this.isLinkedSessionAccessible(ownerSessionId, req));
+    if (!ownership.allowed || !linkedAllowed) {
       if (this.eventService) {
         await this.eventService.emitSafe({
           eventType: 'history.ownership_denied',
@@ -566,7 +605,7 @@ export class HistoryPersistenceService {
             id: ownerSessionId,
           },
           metadata: {
-            reason: ownership.reason ?? 'ownership_mismatch',
+            reason: ownership.reason ?? 'account_ownership_mismatch',
             operation: 'list_history',
           },
         });
@@ -628,6 +667,7 @@ export class HistoryPersistenceService {
       ensured.identity,
       normalized.entry
     );
+    await this.assertLinkedSessionAccessible(association.ownerSessionId, req);
 
     const finalNormalized = options?.preserveOriginalCreatedAt
       ? await this.preserveExistingCreatedAt(association.ownerSessionId, normalized, maxEntries)
@@ -776,6 +816,7 @@ export class HistoryPersistenceService {
     }
 
     const ownerSessionId = this.identityService.getHistoryOwnerSessionId(ensured.identity);
+    await this.assertLinkedSessionAccessible(ownerSessionId, req);
     const result = await this.store.importEntries(ownerSessionId, normalizedItems, maxEntries);
     if (this.eventService) {
       await this.eventService.emitSafe({
@@ -840,6 +881,7 @@ export class HistoryPersistenceService {
       };
     }
     const ownerSessionId = this.identityService.getHistoryOwnerSessionId(validated.identity);
+    await this.assertLinkedSessionAccessible(ownerSessionId, req);
     const ownership = this.identityService.verifyHistoryOwnership(
       validated.identity,
       ownerSessionId
@@ -912,6 +954,15 @@ export class HistoryPersistenceService {
   }> {
     if (!this.store.isConfigured()) {
       throw new DatabaseNotConfiguredError('Persistent history storage is not configured.');
+    }
+    if (this.historyOwnershipCheck) {
+      const existing = await this.sessionLifecycle.validateRequestSession(req, undefined, {
+        touch: false,
+        clearInvalidCookie: false,
+      });
+      if (existing.valid && existing.session) {
+        await this.assertLinkedSessionAccessible(existing.session.id, req);
+      }
     }
     const revoked = await this.sessionLifecycle.revokeCurrentSession(req, res);
     if (this.eventService) {

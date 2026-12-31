@@ -307,6 +307,36 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       eventService,
     });
 
+  const userIdentityStore =
+    options?.userIdentityStore ??
+    createUserIdentityStore({
+      sqliteDb:
+        historyStore instanceof HistorySqliteStore
+          ? historyStore.getDatabase()
+          : undefined,
+      sqlitePath: options?.sqlitePath,
+      // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
+      // or options.apiGatewayPostgresAdapter (VERIQ_API_GATEWAY_DATABASE_URL).
+      controlPlaneAdapter: options?.apiControlPlanePostgresAdapter,
+      enforceControlPlaneRoleVerification: options?.enforceControlPlaneRoleVerification,
+      getEnv,
+    });
+
+  const userAuthService =
+    options?.userAuthService ??
+    createUserAuthService({
+      store: userIdentityStore,
+      getEnv,
+      loginRateLimitMax: options?.loginRateLimitMax,
+      lockoutMaxAttempts: options?.lockoutMaxAttempts,
+    });
+
+  // Enable account-linked history ownership enforcement automatically on SQLite,
+  // and on Postgres once Migration 016 is applied and VERIQ_HISTORY_ACCOUNT_OWNERSHIP_ENABLED=true.
+  const historyAccountOwnershipEnabled =
+    userIdentityStore.backend === 'sqlite' ||
+    env.VERIQ_HISTORY_ACCOUNT_OWNERSHIP_ENABLED === 'true';
+
   const historyService =
     options?.historyService ??
     createHistoryPersistenceService(historyStore, {
@@ -316,6 +346,20 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       auditStore: store,
       auditService,
       eventService,
+      ...(historyAccountOwnershipEnabled
+        ? {
+            historyOwnershipCheck: {
+              getOwnerUserId: (sessionId: string) =>
+                userAuthService.getHistorySessionOwnerUserId(sessionId),
+              resolveAuthenticatedUserId: async (req: express.Request) => {
+                const validated = await userAuthService.validateRequestSession(req, {
+                  touch: false,
+                });
+                return validated.valid && validated.user ? validated.user.id : null;
+              },
+            },
+          }
+        : {}),
     });
 
   const threadStore =
@@ -369,30 +413,6 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       postgresAdapter: options?.apiGatewayPostgresAdapter,
       enforceGatewayRoleVerification: options?.enforceApiGatewayRoleVerification,
       getEnv,
-    });
-
-  const userIdentityStore =
-    options?.userIdentityStore ??
-    createUserIdentityStore({
-      sqliteDb:
-        historyStore instanceof HistorySqliteStore
-          ? historyStore.getDatabase()
-          : undefined,
-      sqlitePath: options?.sqlitePath,
-      // Strict role separation: NEVER fall back to generic options.postgresAdapter (DATABASE_URL)
-      // or options.apiGatewayPostgresAdapter (VERIQ_API_GATEWAY_DATABASE_URL).
-      controlPlaneAdapter: options?.apiControlPlanePostgresAdapter,
-      enforceControlPlaneRoleVerification: options?.enforceControlPlaneRoleVerification,
-      getEnv,
-    });
-
-  const userAuthService =
-    options?.userAuthService ??
-    createUserAuthService({
-      store: userIdentityStore,
-      getEnv,
-      loginRateLimitMax: options?.loginRateLimitMax,
-      lockoutMaxAttempts: options?.lockoutMaxAttempts,
     });
 
   const organizationMembershipService =
@@ -928,6 +948,14 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       membershipService: organizationMembershipService,
       store: userIdentityStore,
       getEnv,
+      ...(historyAccountOwnershipEnabled
+        ? {
+            resolveVerifiedHistorySessionId: async (req: express.Request) => {
+              const { session } = await historyService.resolveExistingSession(req);
+              return session?.id ?? null;
+            },
+          }
+        : {}),
     })
   );
 

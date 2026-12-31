@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
+    "@noble/hashes": "2.5.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/cors": "2.8.19",
     "@types/nodemailer": "8.0.2",
