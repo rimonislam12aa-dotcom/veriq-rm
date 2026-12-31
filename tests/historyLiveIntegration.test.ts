@@ -28,7 +28,9 @@ import {
   NeonBranchGuardError,
   assertSafeHistoryLiveDsn,
   connectVerifiedLiveNeonAdapter,
+  extractPostgresDsnCredentials,
   isProductionHostnameToken,
+  normalizePostgresDsnInput,
   validateHistoryLiveTestEnv,
   validateLiveNeonTarget,
 } from '../server/services/neonBranchGuard.js';
@@ -331,17 +333,19 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
       );
     }
 
-    // Pure spaces-only secret is also rejected without fallback
-    assert.throws(
-      () =>
-        validateHistoryLiveTestEnv(
-          makeSyntheticEnv({
-            VERIQ_HISTORY_LIVE_DB_URL: '   \t  ',
-            DATABASE_URL: SYNTH_VALID_DSN,
-          })
-        ),
-      /Missing required secret configuration/i
-    );
+    // Pure whitespace or single CR/LF-only secrets are also rejected as empty without fallback
+    for (const emptyLikeVal of ['   \t  ', '\n', '\r\n', '  \t\r\n  ']) {
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({
+              VERIQ_HISTORY_LIVE_DB_URL: emptyLikeVal,
+              DATABASE_URL: SYNTH_VALID_DSN,
+            })
+          ),
+        /Missing required secret configuration/i
+      );
+    }
   });
 
   it('3 & 4. rejects missing password and missing username without leaking secrets', () => {
@@ -373,16 +377,40 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
     }
   });
 
-  it('5 & 6. trims harmless surrounding ASCII spaces/tabs cleanly while rejecting internal whitespace', () => {
+  it('5 & 6. trims harmless surrounding ASCII spaces/tabs and a single trailing CR/LF while rejecting internal whitespace', () => {
     const encodedPw = 'Abc%2BDef%402026%23Pw';
     const cleanDsn = `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
-    const paddedDsn = `  \t${cleanDsn}\t  `;
 
-    const validated = validateHistoryLiveTestEnv(
-      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: paddedDsn })
-    );
-    assert.equal(validated.runtimeDsn, cleanDsn);
-    assert.equal(validated.runtimeUrl.password, encodedPw);
+    for (const copyPastedDsn of [
+      `  \t${cleanDsn}\t  `,
+      `${cleanDsn}\n`,
+      `${cleanDsn}\r\n`,
+      `${cleanDsn}\r`,
+      `  ${cleanDsn} \r\n  `,
+    ]) {
+      const env = makeSyntheticEnv({
+        VERIQ_HISTORY_LIVE_DB_URL: copyPastedDsn,
+        VERIQ_HISTORY_LIVE_ADMIN_URL: `${SYNTH_ADMIN_DSN}\r\n`,
+      });
+      const validated = validateHistoryLiveTestEnv(env);
+      assert.equal(validated.runtimeDsn, cleanDsn);
+      assert.equal(validated.runtimeUrl.password, encodedPw);
+      assert.equal(validated.adminDsn, SYNTH_ADMIN_DSN);
+
+      const safe = assertSafeHistoryLiveDsn(copyPastedDsn, 'VERIQ_HISTORY_LIVE_DB_URL', false, env);
+      assert.equal(safe.normalizedDsn, cleanDsn);
+
+      const creds = extractPostgresDsnCredentials(copyPastedDsn);
+      assert.deepEqual(creds, {
+        user: 'veriq_api_history',
+        password: decodeURIComponent(encodedPw),
+      });
+
+      const preflight = runHistoryLivePreflight(env);
+      assert.equal(preflight.ok, true);
+      assert.match(preflight.summaryLine, /^Preflight PASS:/);
+      assert.equal(preflight.summaryLine.includes(encodedPw), false);
+    }
 
     for (const internalWsUrl of [
       `postgresql://veriq_api_history:Pw With Space@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
@@ -401,13 +429,14 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
           return true;
         }
       );
+      assert.equal(extractPostgresDsnCredentials(internalWsUrl), null);
     }
   });
 
-  it('7 & 8. rejects CRLF, newlines, UTF-8 BOM, and invisible Unicode or ASCII control characters anywhere in the value', () => {
+  it('7 & 8. rejects multiline/leading/internal CRLF, UTF-8 BOM, and invisible Unicode or ASCII control characters anywhere in the value', () => {
     const contaminatedInputs: Array<{ label: string; value: string; expectedPattern: RegExp }> = [
-      { label: 'trailing LF', value: `${SYNTH_VALID_DSN}\n`, expectedPattern: /CRLF or line break/i },
-      { label: 'trailing CRLF', value: `${SYNTH_VALID_DSN}\r\n`, expectedPattern: /CRLF or line break/i },
+      { label: 'double trailing LF', value: `${SYNTH_VALID_DSN}\n\n`, expectedPattern: /CRLF or line break/i },
+      { label: 'double trailing CRLF', value: `${SYNTH_VALID_DSN}\r\n\r\n`, expectedPattern: /CRLF or line break/i },
       { label: 'leading newline', value: `\n${SYNTH_VALID_DSN}`, expectedPattern: /CRLF or line break/i },
       { label: 'internal CRLF', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\r\n@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /CRLF or line break/i },
       { label: 'Unicode line separator U+2028', value: `${SYNTH_VALID_DSN}\u2028`, expectedPattern: /CRLF or line break/i },
@@ -701,9 +730,25 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
       );
     }
 
-    // Control characters, BOM, zero-width chars, CRLF, and malformed percent escapes in options still fail closed
+    // Centralized normalization consistency across validateHistoryLiveTestEnv, assertSafeHistoryLiveDsn, and extractPostgresDsnCredentials
+    const rawWithOptionsAndCrlf = `  ${baseAuthority}?sslmode=verify-full&options=-c search_path=public\r\n`;
+    assert.equal(normalizePostgresDsnInput(rawWithOptionsAndCrlf, 'VERIQ_HISTORY_LIVE_DB_URL'), expectedNormalized);
+    const directSafe = assertSafeHistoryLiveDsn(
+      rawWithOptionsAndCrlf,
+      'VERIQ_HISTORY_LIVE_DB_URL',
+      false,
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: rawWithOptionsAndCrlf })
+    );
+    assert.equal(directSafe.normalizedDsn, expectedNormalized);
+    assert.deepEqual(extractPostgresDsnCredentials(rawWithOptionsAndCrlf), {
+      user: 'veriq_api_history',
+      password: decodeURIComponent(encodedPw),
+    });
+
+    // Control characters, BOM, zero-width chars, embedded/multiline CRLF, and malformed percent escapes in options still fail closed
     const badOptionsPayloads = [
-      `${baseAuthority}?sslmode=verify-full&options=-c search_path=public\r\n`,
+      `${baseAuthority}?sslmode=verify-full&options=-c\r\nsearch_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c search_path=public\r\n\r\n`,
       `\uFEFF${baseAuthority}?sslmode=verify-full&options=-c search_path=public`,
       `${baseAuthority}?sslmode=verify-full&options=-c\u200Bsearch_path=public`,
       `${baseAuthority}?sslmode=verify-full&options=-c\x00search_path=public`,

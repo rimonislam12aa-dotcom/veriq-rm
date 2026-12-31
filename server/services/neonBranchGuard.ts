@@ -139,6 +139,17 @@ function trimSurroundingAsciiWhitespace(raw: string): string {
 }
 
 /**
+ * Strips harmless leading/trailing ASCII spaces/tabs and at most ONE trailing
+ * CR/LF sequence (commonly introduced by secret copy/paste) without modifying
+ * any internal characters, leading newlines, or multi-line breaks.
+ */
+function trimHarmlessDsnBoundaryWhitespace(raw: string): string {
+  return raw
+    .replace(/^[ \t]+/, '')
+    .replace(/[ \t]*(?:\r\n|\r|\n)?[ \t]*$/, '');
+}
+
+/**
  * Encodes literal ASCII spaces (' ') as %20 strictly inside the value of the
  * PostgreSQL `options` query parameter (after the URL path `/`), preserving all
  * other URL components and leaving spaces elsewhere to fail strict checks.
@@ -186,6 +197,21 @@ function encodeSpacesInOptionsQueryParam(dsn: string): string {
     return dsn;
   }
   return `${dsn.slice(0, queryStart + 1)}${normalizedSegments.join('&')}${dsn.slice(queryEnd)}`;
+}
+
+/**
+ * Centralized DSN input normalization policy used by every live-guard path:
+ * 1. Strips harmless leading/trailing ASCII spaces/tabs and a single trailing CR/LF.
+ * 2. Fails closed on BOM, leading/internal/multi-line CR/LF, invisible Unicode, and ASCII control chars.
+ * 3. Encodes literal ASCII spaces (' ') as %20 strictly inside the `options` query parameter.
+ */
+export function normalizePostgresDsnInput(
+  rawInput: string,
+  dsnLabel: string = 'DSN'
+): string {
+  const trimmed = trimHarmlessDsnBoundaryWhitespace(rawInput);
+  assertNoForbiddenRawChars(trimmed, dsnLabel);
+  return encodeSpacesInOptionsQueryParam(trimmed);
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -345,9 +371,10 @@ function extractSafeHostnameFromUrl(parsed: URL, dsnLabel: string): string {
 
 /**
  * Validates raw DSN syntax & character hygiene using standard URL parsing without
- * reconstructing or mutating credentials. Leading/trailing ASCII spaces/tabs are
- * safely trimmed; BOM, CRLF/newlines, invisible Unicode chars, ASCII control
- * characters, and internal whitespace fail closed with clear non-secret reasons.
+ * reconstructing or mutating credentials. Harmless leading/trailing ASCII
+ * spaces/tabs and a single trailing CR/LF are normalized; BOM, leading/internal
+ * or multi-line line breaks, invisible Unicode chars, ASCII control characters,
+ * and internal whitespace fail closed with clear non-secret reasons.
  */
 export function normalizeAndValidatePostgresDsn(
   rawInput: string | undefined,
@@ -368,16 +395,13 @@ export function normalizeAndValidatePostgresDsn(
     );
   }
 
-  assertNoForbiddenRawChars(rawInput, dsnLabel);
-  const trimmedDsn = trimSurroundingAsciiWhitespace(rawInput);
+  const normalizedDsn = normalizePostgresDsnInput(rawInput, dsnLabel);
 
-  if (!trimmedDsn || /change_me/i.test(trimmedDsn)) {
+  if (!normalizedDsn || /change_me/i.test(normalizedDsn)) {
     throw new NeonBranchGuardError(
       `Live test connection blocked: ${dsnLabel} must be explicitly configured (DATABASE_URL fallback is forbidden).`
     );
   }
-
-  const normalizedDsn = encodeSpacesInOptionsQueryParam(trimmedDsn);
 
   if (ANY_WHITESPACE_RE.test(normalizedDsn)) {
     throw new NeonBranchGuardError(
@@ -499,9 +523,7 @@ export function extractPostgresDsnCredentials(
 ): ExtractedPostgresCredentials | null {
   if (!rawDsn) return null;
   try {
-    assertNoForbiddenRawChars(rawDsn, 'DSN');
-    const trimmed = trimSurroundingAsciiWhitespace(rawDsn);
-    const normalized = encodeSpacesInOptionsQueryParam(trimmed);
+    const normalized = normalizePostgresDsnInput(rawDsn, 'DSN');
     if (!normalized || ANY_WHITESPACE_RE.test(normalized)) return null;
     const parsed = new URL(normalized);
     if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
@@ -764,12 +786,21 @@ export function assertSafeHistoryLiveDsn(
     }
   } else if (label === HISTORY_LIVE_ADMIN_URL_ENV) {
     for (const candidateRaw of [env[HISTORY_LIVE_DB_URL_ENV], env.DATABASE_URL_HISTORY]) {
-      if (candidateRaw === undefined || trimSurroundingAsciiWhitespace(candidateRaw) === '') {
+      if (candidateRaw === undefined) {
+        continue;
+      }
+      let normalizedCandidate: string;
+      try {
+        normalizedCandidate = normalizePostgresDsnInput(candidateRaw, HISTORY_LIVE_DB_URL_ENV);
+      } catch {
+        normalizedCandidate = trimSurroundingAsciiWhitespace(candidateRaw);
+      }
+      if (normalizedCandidate === '') {
         continue;
       }
       const rtCreds = extractPostgresDsnCredentials(candidateRaw);
       const adminCreds = extractPostgresDsnCredentials(target.normalizedDsn);
-      if (target.normalizedDsn === encodeSpacesInOptionsQueryParam(trimSurroundingAsciiWhitespace(candidateRaw))) {
+      if (target.normalizedDsn === normalizedCandidate) {
         throw new NeonBranchGuardError(
           'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from runtime history credentials.'
         );
@@ -811,15 +842,15 @@ export function validateHistoryLiveTestEnv(
       `Missing required secret configuration: ${HISTORY_LIVE_DB_URL_ENV} (mapped from GitHub Secret ${HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName}) is not set (DATABASE_URL fallback is forbidden).`
     );
   }
-  assertNoForbiddenRawChars(runtimeRaw, HISTORY_LIVE_DB_URL_ENV);
-  if (!trimSurroundingAsciiWhitespace(runtimeRaw)) {
+  const normalizedRuntimeInput = normalizePostgresDsnInput(runtimeRaw, HISTORY_LIVE_DB_URL_ENV);
+  if (!normalizedRuntimeInput) {
     throw new NeonBranchGuardError(
       `Missing required secret configuration: ${HISTORY_LIVE_DB_URL_ENV} (mapped from GitHub Secret ${HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName}) is empty (DATABASE_URL fallback is forbidden).`
     );
   }
 
   const runtimeValidated = assertSafeHistoryLiveDsn(
-    runtimeRaw,
+    normalizedRuntimeInput,
     HISTORY_LIVE_DB_URL_ENV,
     false,
     env
@@ -831,14 +862,14 @@ export function validateHistoryLiveTestEnv(
 
   const adminRaw = env[HISTORY_LIVE_ADMIN_URL_ENV];
   if (adminRaw !== undefined && adminRaw !== '') {
-    assertNoForbiddenRawChars(adminRaw, HISTORY_LIVE_ADMIN_URL_ENV);
-    if (trimSurroundingAsciiWhitespace(adminRaw) === '') {
+    const normalizedAdminInput = normalizePostgresDsnInput(adminRaw, HISTORY_LIVE_ADMIN_URL_ENV);
+    if (normalizedAdminInput === '') {
       throw new NeonBranchGuardError(
         `${HISTORY_LIVE_ADMIN_URL_ENV} is malformed (contains whitespace without a connection URL).`
       );
     }
     const adminValidated = assertSafeHistoryLiveDsn(
-      adminRaw,
+      normalizedAdminInput,
       HISTORY_LIVE_ADMIN_URL_ENV,
       true,
       env
