@@ -144,7 +144,15 @@ export class OrganizationMembershipService {
   }
 
   public getRolePermissions(role: OrganizationMemberRole): RolePermissionEntry {
-    return ORG_ROLE_PERMISSION_MATRIX[role];
+    return (
+      ORG_ROLE_PERMISSION_MATRIX[role] ?? {
+        canReadOrg: false,
+        canReadConsumers: false,
+        listKeysScope: 'none',
+        canCreateKeys: false,
+        manageKeysScope: 'none',
+      }
+    );
   }
 
   public isAdminCredentialManagementAllowed(): boolean {

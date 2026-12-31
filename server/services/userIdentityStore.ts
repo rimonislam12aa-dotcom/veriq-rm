@@ -478,14 +478,26 @@ export function normalizeCredentialLabel(raw: string | null | undefined): string
 }
 
 function normalizeIsoTimestamp(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? new Date().toISOString() : value.toISOString();
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+  }
   if (typeof value === 'string') return value;
   return new Date().toISOString();
 }
 
 function normalizeNullableIsoTimestamp(value: unknown): string | null {
   if (value === null || value === undefined) return null;
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
   if (typeof value === 'string') return value;
   return null;
 }
@@ -2430,11 +2442,15 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   public async findUserById(userId: string): Promise<UserRecord | null> {
     if (!isValidUuid(userId)) return null;
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'SELECT * FROM public.users WHERE id = $1::uuid LIMIT 1;',
-      [userId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    try {
+      const res = await adapter.query(
+        'SELECT * FROM public.users WHERE id = $1::uuid LIMIT 1;',
+        [userId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to look up user account.');
+    }
   }
 
   public async updateUserLastLoginAt(userId: string, loggedInAtIso: string): Promise<void> {
@@ -2575,46 +2591,50 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
     tokenSha256: string
   ): Promise<UserSessionLookupResult | null> {
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      `SELECT
-         s.id AS sess_id, s.user_id AS sess_user_id, s.token_sha256 AS sess_token_sha256,
-         s.created_at AS sess_created_at, s.last_seen_at AS sess_last_seen_at,
-         s.expires_at AS sess_expires_at, s.revoked_at AS sess_revoked_at,
-         u.id AS user_id, u.email_normalized AS user_email_normalized,
-         u.email_verified_at AS user_email_verified_at, u.password_hash AS user_password_hash,
-         u.display_name AS user_display_name, u.status AS user_status,
-         u.last_login_at AS user_last_login_at, u.created_at AS user_created_at,
-         u.updated_at AS user_updated_at
-       FROM public.user_sessions s
-       JOIN public.users u ON u.id = s.user_id
-       WHERE s.token_sha256 = $1
-       LIMIT 1;`,
-      [tokenSha256]
-    );
-    const row = res.rows[0];
-    if (!row) return null;
-    return {
-      session: mapUserSessionRow({
-        id: row.sess_id,
-        user_id: row.sess_user_id,
-        token_sha256: row.sess_token_sha256,
-        created_at: row.sess_created_at,
-        last_seen_at: row.sess_last_seen_at,
-        expires_at: row.sess_expires_at,
-        revoked_at: row.sess_revoked_at,
-      }),
-      user: mapUserRow({
-        id: row.user_id,
-        email_normalized: row.user_email_normalized,
-        email_verified_at: row.user_email_verified_at,
-        password_hash: row.user_password_hash,
-        display_name: row.user_display_name,
-        status: row.user_status,
-        last_login_at: row.user_last_login_at,
-        created_at: row.user_created_at,
-        updated_at: row.user_updated_at,
-      }),
-    };
+    try {
+      const res = await adapter.query(
+        `SELECT
+           s.id AS sess_id, s.user_id AS sess_user_id, s.token_sha256 AS sess_token_sha256,
+           s.created_at AS sess_created_at, s.last_seen_at AS sess_last_seen_at,
+           s.expires_at AS sess_expires_at, s.revoked_at AS sess_revoked_at,
+           u.id AS user_id, u.email_normalized AS user_email_normalized,
+           u.email_verified_at AS user_email_verified_at, u.password_hash AS user_password_hash,
+           u.display_name AS user_display_name, u.status AS user_status,
+           u.last_login_at AS user_last_login_at, u.created_at AS user_created_at,
+           u.updated_at AS user_updated_at
+         FROM public.user_sessions s
+         JOIN public.users u ON u.id = s.user_id
+         WHERE s.token_sha256 = $1
+         LIMIT 1;`,
+        [tokenSha256]
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        session: mapUserSessionRow({
+          id: row.sess_id,
+          user_id: row.sess_user_id,
+          token_sha256: row.sess_token_sha256,
+          created_at: row.sess_created_at,
+          last_seen_at: row.sess_last_seen_at,
+          expires_at: row.sess_expires_at,
+          revoked_at: row.sess_revoked_at,
+        }),
+        user: mapUserRow({
+          id: row.user_id,
+          email_normalized: row.user_email_normalized,
+          email_verified_at: row.user_email_verified_at,
+          password_hash: row.user_password_hash,
+          display_name: row.user_display_name,
+          status: row.user_status,
+          last_login_at: row.user_last_login_at,
+          created_at: row.user_created_at,
+          updated_at: row.user_updated_at,
+        }),
+      };
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to validate user session.');
+    }
   }
 
   public async listActiveUserSessions(
@@ -2640,10 +2660,14 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   public async touchUserSessionLastSeenAt(sessionId: string, lastSeenAtIso: string): Promise<void> {
     if (!isValidUuid(sessionId)) return;
     const adapter = await this.ensureAdapterReady();
-    await adapter.query(
-      'UPDATE public.user_sessions SET last_seen_at = $2::timestamptz WHERE id = $1::uuid AND revoked_at IS NULL;',
-      [sessionId.trim().toLowerCase(), lastSeenAtIso]
-    );
+    try {
+      await adapter.query(
+        'UPDATE public.user_sessions SET last_seen_at = GREATEST(created_at, $2::timestamptz) WHERE id = $1::uuid AND revoked_at IS NULL;',
+        [sessionId.trim().toLowerCase(), lastSeenAtIso]
+      );
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to update user session activity.');
+    }
   }
 
   public async revokeUserSessionById(
@@ -2652,11 +2676,15 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<boolean> {
     if (!isValidUuid(sessionId)) return false;
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $2::timestamptz) WHERE id = $1::uuid;',
-      [sessionId.trim().toLowerCase(), revokedAtIso]
-    );
-    return Number(res.rowCount ?? 0) > 0;
+    try {
+      const res = await adapter.query(
+        'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $2::timestamptz) WHERE id = $1::uuid;',
+        [sessionId.trim().toLowerCase(), revokedAtIso]
+      );
+      return Number(res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to revoke user session.');
+    }
   }
 
   public async revokeUserSessionForUser(
@@ -2701,11 +2729,15 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
     revokedAtIso = new Date().toISOString()
   ): Promise<boolean> {
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $2::timestamptz) WHERE token_sha256 = $1;',
-      [tokenSha256, revokedAtIso]
-    );
-    return Number(res.rowCount ?? 0) > 0;
+    try {
+      const res = await adapter.query(
+        'UPDATE public.user_sessions SET revoked_at = COALESCE(revoked_at, $2::timestamptz) WHERE token_sha256 = $1;',
+        [tokenSha256, revokedAtIso]
+      );
+      return Number(res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to revoke user session.');
+    }
   }
 
   public async rotateUserSession(
@@ -2880,48 +2912,52 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<UserOrganizationMembershipSummary[]> {
     if (!isValidUuid(userId)) return [];
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      `SELECT
-         o.id AS org_id, o.slug AS org_slug, o.name AS org_name, o.status AS org_status,
-         o.plan_tier AS org_plan_tier, o.rate_limit_rpm AS org_rate_limit_rpm,
-         o.burst_limit AS org_burst_limit, o.concurrency_limit AS org_concurrency_limit,
-         o.daily_quota AS org_daily_quota, o.monthly_unit_quota AS org_monthly_unit_quota,
-         o.created_at AS org_created_at, o.updated_at AS org_updated_at,
-         m.id AS mem_id, m.organization_id AS mem_organization_id, m.user_id AS mem_user_id,
-         m.display_name AS mem_display_name, m.role AS mem_role, m.status AS mem_status,
-         m.created_at AS mem_created_at, m.updated_at AS mem_updated_at
-       FROM public.organization_members m
-       JOIN public.organizations o ON o.id = m.organization_id
-       WHERE m.user_id = $1::uuid AND m.status = 'active'
-       ORDER BY o.created_at DESC;`,
-      [userId.trim().toLowerCase()]
-    );
-    return res.rows.map((row) => ({
-      organization: mapOrgRow({
-        id: row.org_id,
-        slug: row.org_slug,
-        name: row.org_name,
-        status: row.org_status,
-        plan_tier: row.org_plan_tier,
-        rate_limit_rpm: row.org_rate_limit_rpm,
-        burst_limit: row.org_burst_limit,
-        concurrency_limit: row.org_concurrency_limit,
-        daily_quota: row.org_daily_quota,
-        monthly_unit_quota: row.org_monthly_unit_quota,
-        created_at: row.org_created_at,
-        updated_at: row.org_updated_at,
-      }),
-      membership: mapMemberRow({
-        id: row.mem_id,
-        organization_id: row.mem_organization_id,
-        user_id: row.mem_user_id,
-        display_name: row.mem_display_name,
-        role: row.mem_role,
-        status: row.mem_status,
-        created_at: row.mem_created_at,
-        updated_at: row.mem_updated_at,
-      }),
-    }));
+    try {
+      const res = await adapter.query(
+        `SELECT
+           o.id AS org_id, o.slug AS org_slug, o.name AS org_name, o.status AS org_status,
+           o.plan_tier AS org_plan_tier, o.rate_limit_rpm AS org_rate_limit_rpm,
+           o.burst_limit AS org_burst_limit, o.concurrency_limit AS org_concurrency_limit,
+           o.daily_quota AS org_daily_quota, o.monthly_unit_quota AS org_monthly_unit_quota,
+           o.created_at AS org_created_at, o.updated_at AS org_updated_at,
+           m.id AS mem_id, m.organization_id AS mem_organization_id, m.user_id AS mem_user_id,
+           m.display_name AS mem_display_name, m.role AS mem_role, m.status AS mem_status,
+           m.created_at AS mem_created_at, m.updated_at AS mem_updated_at
+         FROM public.organization_members m
+         JOIN public.organizations o ON o.id = m.organization_id
+         WHERE m.user_id = $1::uuid AND m.status = 'active'
+         ORDER BY o.created_at DESC;`,
+        [userId.trim().toLowerCase()]
+      );
+      return res.rows.map((row) => ({
+        organization: mapOrgRow({
+          id: row.org_id,
+          slug: row.org_slug,
+          name: row.org_name,
+          status: row.org_status,
+          plan_tier: row.org_plan_tier,
+          rate_limit_rpm: row.org_rate_limit_rpm,
+          burst_limit: row.org_burst_limit,
+          concurrency_limit: row.org_concurrency_limit,
+          daily_quota: row.org_daily_quota,
+          monthly_unit_quota: row.org_monthly_unit_quota,
+          created_at: row.org_created_at,
+          updated_at: row.org_updated_at,
+        }),
+        membership: mapMemberRow({
+          id: row.mem_id,
+          organization_id: row.mem_organization_id,
+          user_id: row.mem_user_id,
+          display_name: row.mem_display_name,
+          role: row.mem_role,
+          status: row.mem_status,
+          created_at: row.mem_created_at,
+          updated_at: row.mem_updated_at,
+        }),
+      }));
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to list organization memberships.');
+    }
   }
 
   public async getMembershipForUser(
@@ -2930,21 +2966,29 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<OrganizationMemberRecord | null> {
     if (!isValidUuid(organizationId) || !isValidUuid(userId)) return null;
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'SELECT * FROM public.organization_members WHERE organization_id = $1::uuid AND user_id = $2::uuid LIMIT 1;',
-      [organizationId.trim().toLowerCase(), userId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapMemberRow(res.rows[0]) : null;
+    try {
+      const res = await adapter.query(
+        'SELECT * FROM public.organization_members WHERE organization_id = $1::uuid AND user_id = $2::uuid LIMIT 1;',
+        [organizationId.trim().toLowerCase(), userId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapMemberRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to look up organization membership.');
+    }
   }
 
   public async getOrganizationById(organizationId: string): Promise<ApiOrganizationRecord | null> {
     if (!isValidUuid(organizationId)) return null;
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'SELECT * FROM public.organizations WHERE id = $1::uuid LIMIT 1;',
-      [organizationId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapOrgRow(res.rows[0]) : null;
+    try {
+      const res = await adapter.query(
+        'SELECT * FROM public.organizations WHERE id = $1::uuid LIMIT 1;',
+        [organizationId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapOrgRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to look up organization.');
+    }
   }
 
   public async createConsumer(input: {
@@ -2995,16 +3039,20 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
     const cleanOrg = organizationId.trim().toLowerCase();
     const limit = Math.min(Math.max(Math.floor(options?.limit ?? 100), 1), 200);
     const adapter = await this.ensureAdapterReady();
-    const res = options?.environment
-      ? await adapter.query(
-          'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid AND environment = $2 ORDER BY created_at DESC LIMIT $3;',
-          [cleanOrg, options.environment, limit]
-        )
-      : await adapter.query(
-          'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid ORDER BY created_at DESC LIMIT $2;',
-          [cleanOrg, limit]
-        );
-    return res.rows.map(mapConsumerRow);
+    try {
+      const res = options?.environment
+        ? await adapter.query(
+            'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid AND environment = $2 ORDER BY created_at DESC LIMIT $3;',
+            [cleanOrg, options.environment, limit]
+          )
+        : await adapter.query(
+            'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid ORDER BY created_at DESC LIMIT $2;',
+            [cleanOrg, limit]
+          );
+      return res.rows.map(mapConsumerRow);
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to list organization API consumers.');
+    }
   }
 
   public async issueOwnedCredential(
@@ -3159,14 +3207,18 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
       clauses.push(`status = $${params.length}`);
     }
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      `SELECT ${PUBLIC_CREDENTIAL_SELECT_COLS}
-       FROM public.api_credentials
-       WHERE ${clauses.join(' AND ')}
-       ORDER BY created_at DESC;`,
-      params
-    );
-    return res.rows.map(mapPublicCredentialRow);
+    try {
+      const res = await adapter.query(
+        `SELECT ${PUBLIC_CREDENTIAL_SELECT_COLS}
+         FROM public.api_credentials
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC;`,
+        params
+      );
+      return res.rows.map(mapPublicCredentialRow);
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to list API credentials.');
+    }
   }
 
   public async getCredentialById(
@@ -3175,14 +3227,18 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   ): Promise<PublicOwnedApiCredentialSummary | null> {
     if (!isValidUuid(organizationId) || !isValidUuid(credentialId)) return null;
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      `SELECT ${PUBLIC_CREDENTIAL_SELECT_COLS}
-       FROM public.api_credentials
-       WHERE organization_id = $1::uuid AND id = $2::uuid
-       LIMIT 1;`,
-      [organizationId.trim().toLowerCase(), credentialId.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapPublicCredentialRow(res.rows[0]) : null;
+    try {
+      const res = await adapter.query(
+        `SELECT ${PUBLIC_CREDENTIAL_SELECT_COLS}
+         FROM public.api_credentials
+         WHERE organization_id = $1::uuid AND id = $2::uuid
+         LIMIT 1;`,
+        [organizationId.trim().toLowerCase(), credentialId.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapPublicCredentialRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to look up API credential.');
+    }
   }
 
   public async renameOwnedCredential(

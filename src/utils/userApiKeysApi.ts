@@ -134,13 +134,85 @@ export interface RotatedUserApiKeyResponse {
 export class UserApiKeysClientError extends Error {
   public readonly status: number;
   public readonly code: string;
+  public readonly correlationId?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, correlationId?: string) {
     super(message);
     this.name = 'UserApiKeysClientError';
     this.status = status;
     this.code = code;
+    if (correlationId) {
+      this.correlationId = correlationId;
+    }
   }
+}
+
+const SAFE_CORRELATION_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/;
+const HEX_64_DIGEST_RE = /^[0-9a-f]{64}$/i;
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+function sanitizeCorrelationToken(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || HEX_64_DIGEST_RE.test(trimmed) || !SAFE_CORRELATION_ID_RE.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function extractSafeCorrelationId(res: Response, payload: unknown): string | undefined {
+  const headerCandidates = [
+    res.headers?.get('x-veriq-correlation-id'),
+    res.headers?.get('x-correlation-id'),
+    res.headers?.get('x-request-id'),
+  ];
+  for (const candidate of headerCandidates) {
+    const safe = sanitizeCorrelationToken(candidate);
+    if (safe) return safe;
+  }
+  if (isRecord(payload)) {
+    return (
+      sanitizeCorrelationToken(payload.correlationId) ??
+      sanitizeCorrelationToken(payload.requestId)
+    );
+  }
+  return undefined;
+}
+
+export interface DashboardDiagnosticLogEntry {
+  event: 'dashboard.api.failed';
+  endpoint: string;
+  status: number;
+  errorCode: string;
+  correlationId?: string;
+}
+
+export function buildDashboardDiagnosticLogEntry(
+  endpoint: string,
+  err: unknown
+): DashboardDiagnosticLogEntry {
+  const cleanEndpoint = endpoint.split(/[?#]/)[0] || '/api';
+  const status = err instanceof UserApiKeysClientError ? err.status : 0;
+  const rawCode =
+    err instanceof UserApiKeysClientError ? err.code : 'REQUEST_FAILED';
+  const errorCode = SAFE_ERROR_CODE_RE.test(rawCode) ? rawCode : 'REQUEST_FAILED';
+  const correlationId =
+    err instanceof UserApiKeysClientError
+      ? sanitizeCorrelationToken(err.correlationId)
+      : undefined;
+
+  return {
+    event: 'dashboard.api.failed',
+    endpoint: cleanEndpoint,
+    status,
+    errorCode,
+    ...(correlationId ? { correlationId } : {}),
+  };
+}
+
+export function logDashboardDiagnosticFailure(endpoint: string, err: unknown): void {
+  const entry = buildDashboardDiagnosticLogEntry(endpoint, err);
+  console.warn(JSON.stringify(entry));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -158,12 +230,21 @@ async function requestJson<T>(
     headers['X-Requested-With'] = 'veriq-client';
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(apiUrl(path), {
-    method: init.method,
-    credentials: 'include',
-    headers,
-    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      method: init.method,
+      credentials: 'include',
+      headers,
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    });
+  } catch {
+    throw new UserApiKeysClientError(
+      0,
+      'NETWORK_ERROR',
+      'Unable to reach the server. Please check your connection and try again.'
+    );
+  }
   const rawText = await res.text();
   const trimmed = rawText.trim();
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -181,6 +262,8 @@ async function requestJson<T>(
     }
   }
 
+  const correlationId = extractSafeCorrelationId(res, payload);
+
   if (!res.ok) {
     if (isRecord(payload)) {
       const code = typeof payload.code === 'string' ? payload.code : 'REQUEST_FAILED';
@@ -188,7 +271,7 @@ async function requestJson<T>(
         typeof payload.message === 'string'
           ? payload.message
           : `Request failed with status ${res.status}.`;
-      throw new UserApiKeysClientError(res.status, code, message);
+      throw new UserApiKeysClientError(res.status, code, message, correlationId);
     }
     const isMissingRoute =
       res.status === 404 ||
@@ -200,7 +283,8 @@ async function requestJson<T>(
       isMissingRoute ? 'BACKEND_UNREACHABLE' : 'INVALID_API_RESPONSE',
       isMissingRoute
         ? 'Authentication endpoint was not found on the server.'
-        : `Received an unexpected non-JSON response (HTTP ${res.status || 502}).`
+        : `Received an unexpected non-JSON response (HTTP ${res.status || 502}).`,
+      correlationId
     );
   }
 
@@ -208,7 +292,8 @@ async function requestJson<T>(
     throw new UserApiKeysClientError(
       res.status || 502,
       'INVALID_API_RESPONSE',
-      'Received an empty or invalid JSON response from the server.'
+      'Received an empty or invalid JSON response from the server.',
+      correlationId
     );
   }
   return payload as T;

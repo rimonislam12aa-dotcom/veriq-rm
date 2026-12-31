@@ -214,6 +214,41 @@ function logAuthFailure(
   });
 }
 
+function logAccountApiFailure(
+  endpoint: string,
+  req: Request,
+  res: Response,
+  err: unknown,
+  storageBackend: string,
+  stage: string
+): void {
+  const apiError = classifyError(err);
+  const pgDiag = getSanitizedPgDiagnostics(err);
+  const pgCode = extractSafeDiagnosticCode({ code: pgDiag.code ?? (err as { code?: unknown })?.code });
+  const sqlStateCategory = classifySqlStateCategory(pgCode);
+  const correlationId =
+    getRequestContext(req)?.correlationId ??
+    (typeof res.locals?.veriqCorrelationId === 'string' ? res.locals.veriqCorrelationId : undefined);
+  const level = apiError.statusCode >= 500 ? 'error' : 'warn';
+
+  logStructured(level, 'account.api.failed', 'Account API request failed.', {
+    context: {
+      endpoint,
+      method: req.method,
+      stage,
+      errorCode: apiError.code,
+      statusCode: apiError.statusCode,
+      ...(pgCode ? { pgCode } : {}),
+      ...(sqlStateCategory ? { sqlStateCategory } : {}),
+      ...(pgDiag.constraint ? { constraint: pgDiag.constraint } : {}),
+      ...(pgDiag.table ? { table: pgDiag.table } : {}),
+      ...(pgDiag.detail ? { pgDetail: pgDiag.detail } : {}),
+      storageBackend,
+      ...(correlationId ? { correlationId } : {}),
+    },
+  });
+}
+
 /**
  * End-user authentication router (`/api/auth/*`).
  * Strictly separate from `/api/admin/auth/*` (crawler_admin JWT) and anonymous `/api/sessions/*`.
@@ -435,20 +470,25 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
 
   router.use(authService.requireUserAuth);
 
-  const sendProfile = (req: Request, res: Response): void => {
-    const auth = req.userAuth!;
-    sendSuccess(
-      res,
-      {
-        user: toPublicUserSummary(auth.user),
-        session: toPublicUserSessionSummary(auth.session),
-      },
-      { req, statusCode: 200 }
-    );
+  const sendProfile = (endpoint: '/api/me' | '/api/me/profile') => (req: Request, res: Response): void => {
+    try {
+      const auth = req.userAuth!;
+      sendSuccess(
+        res,
+        {
+          user: toPublicUserSummary(auth.user),
+          session: toPublicUserSessionSummary(auth.session),
+        },
+        { req, statusCode: 200 }
+      );
+    } catch (err) {
+      logAccountApiFailure(endpoint, req, res, err, store.backend, 'serialize_profile');
+      sendError(res, err, { req });
+    }
   };
 
-  router.get('/', sendProfile);
-  router.get('/profile', sendProfile);
+  router.get('/', sendProfile('/api/me'));
+  router.get('/profile', sendProfile('/api/me/profile'));
 
   router.patch('/profile', authService.requireCsrf, async (req: Request, res: Response) => {
     try {
@@ -460,6 +500,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       );
       sendSuccess(res, { user }, { req, statusCode: 200 });
     } catch (err) {
+      logAccountApiFailure('/api/me/profile', req, res, err, store.backend, 'update_profile');
       sendError(res, err, { req });
     }
   });
@@ -473,6 +514,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       );
       sendSuccess(res, { sessions }, { req, statusCode: 200 });
     } catch (err) {
+      logAccountApiFailure('/api/me/sessions', req, res, err, store.backend, 'list_sessions');
       sendError(res, err, { req });
     }
   });
@@ -484,6 +526,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       authService.setSessionCookie(req, res, rotated.rawToken, rotated.maxAgeSec);
       sendSuccess(res, { session: rotated.session }, { req, statusCode: 200 });
     } catch (err) {
+      logAccountApiFailure('/api/me/sessions/rotate', req, res, err, store.backend, 'rotate_session');
       sendError(res, err, { req });
     }
   });
@@ -500,6 +543,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
         );
         sendSuccess(res, outcome, { req, statusCode: 200 });
       } catch (err) {
+        logAccountApiFailure('/api/me/sessions/revoke-others', req, res, err, store.backend, 'revoke_other_sessions');
         sendError(res, err, { req });
       }
     }
@@ -529,6 +573,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
         { req, statusCode: 200 }
       );
     } catch (err) {
+      logAccountApiFailure('/api/me/sessions/:sessionId/revoke', req, res, err, store.backend, 'revoke_session');
       sendError(res, err, { req });
     }
   };
@@ -542,6 +587,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       const sessions = await authService.listHistorySessionsForUser(auth.user.id);
       sendSuccess(res, { sessions }, { req, statusCode: 200 });
     } catch (err) {
+      logAccountApiFailure('/api/me/history/sessions', req, res, err, store.backend, 'list_history_sessions');
       sendError(res, err, { req });
     }
   });
@@ -582,6 +628,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
         );
         sendSuccess(res, { linked: true, link }, { req, statusCode: 200 });
       } catch (err) {
+        logAccountApiFailure('/api/me/history/claim-session', req, res, err, store.backend, 'claim_history_session');
         sendError(res, err, { req });
       }
     }
@@ -603,6 +650,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
         { req, statusCode: 200 }
       );
     } catch (err) {
+      logAccountApiFailure('/api/me/organizations', req, res, err, store.backend, 'list_organizations');
       sendError(res, err, { req });
     }
   });
@@ -618,6 +666,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       });
       sendSuccess(res, { consumers }, { req, statusCode: 200 });
     } catch (err) {
+      logAccountApiFailure('/api/me/organizations/:organizationId/consumers', req, res, err, store.backend, 'list_consumers');
       sendError(res, err, { req });
     }
   });
@@ -644,6 +693,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       );
       sendSuccess(res, { apiKeys }, { req, statusCode: 200 });
     } catch (err) {
+      logAccountApiFailure('/api/me/organizations/:organizationId/api-keys', req, res, err, store.backend, 'list_api_keys');
       sendError(res, err, { req });
     }
   });
@@ -682,6 +732,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
           { req, statusCode: 201 }
         );
       } catch (err) {
+        logAccountApiFailure('/api/me/organizations/:organizationId/api-keys', req, res, err, store.backend, 'create_api_key');
         sendError(res, err, { req });
       }
     }
@@ -712,6 +763,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
         });
         sendSuccess(res, { credential }, { req, statusCode: 200 });
       } catch (err) {
+        logAccountApiFailure('/api/me/organizations/:organizationId/api-keys/:credentialId', req, res, err, store.backend, 'rename_api_key');
         sendError(res, err, { req });
       }
     }
@@ -754,6 +806,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
           { req, statusCode: 201 }
         );
       } catch (err) {
+        logAccountApiFailure('/api/me/organizations/:organizationId/api-keys/:credentialId/rotate', req, res, err, store.backend, 'rotate_api_key');
         sendError(res, err, { req });
       }
     }
@@ -784,6 +837,7 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
         });
         sendSuccess(res, { credential }, { req, statusCode: 200 });
       } catch (err) {
+        logAccountApiFailure('/api/me/organizations/:organizationId/api-keys/:credentialId/revoke', req, res, err, store.backend, 'revoke_api_key');
         sendError(res, err, { req });
       }
     }

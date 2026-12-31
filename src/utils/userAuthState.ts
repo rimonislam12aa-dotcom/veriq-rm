@@ -191,6 +191,47 @@ export function mapAuthErrorMessage(err: unknown, uiLanguage: Language): string 
     : 'Unable to complete the request. Please try again.';
 }
 
+export type DashboardSectionKey = 'account' | 'organizations' | 'sessions';
+
+export function mapDashboardSectionErrorMessage(
+  section: DashboardSectionKey,
+  err: unknown,
+  uiLanguage: Language
+): string {
+  const isBn = uiLanguage === 'bn';
+  if (isUnauthenticatedError(err)) {
+    return mapAuthErrorMessage(err, uiLanguage);
+  }
+  if (err instanceof UserApiKeysClientError) {
+    if (
+      err.code === 'DATABASE_NOT_CONFIGURED' ||
+      err.code === 'SERVICE_UNAVAILABLE' ||
+      err.code === 'BACKEND_UNREACHABLE' ||
+      err.code === 'ACCOUNT_INACTIVE' ||
+      err.code === 'CSRF_VALIDATION_FAILED'
+    ) {
+      return mapAuthErrorMessage(err, uiLanguage);
+    }
+    if (err.status >= 500 || err.status === 0 || err.code === 'INTERNAL_SERVER_ERROR') {
+      switch (section) {
+        case 'account':
+          return isBn
+            ? 'অ্যাকাউন্টের সর্বশেষ তথ্য লোড করা যায়নি। অনুগ্রহ করে পরে আবার রিফ্রেশ করুন।'
+            : 'Unable to refresh account details right now. Please try refreshing again.';
+        case 'organizations':
+          return isBn
+            ? 'অর্গানাইজেশনের তথ্য লোড করা যায়নি। আপনার অ্যাকাউন্ট সক্রিয় রয়েছে; পরে আবার রিফ্রেশ করুন।'
+            : 'Unable to load organization memberships right now. Please try refreshing again.';
+        case 'sessions':
+          return isBn
+            ? 'সক্রিয় সেশনের তালিকা লোড করা যায়নি। অনুগ্রহ করে পরে আবার রিফ্রেশ করুন।'
+            : 'Unable to load active sessions right now. Please try refreshing again.';
+      }
+    }
+  }
+  return mapAuthErrorMessage(err, uiLanguage);
+}
+
 export function getRoleLabel(role: OrganizationMemberRole, uiLanguage: Language): string {
   const isBn = uiLanguage === 'bn';
   switch (role) {
