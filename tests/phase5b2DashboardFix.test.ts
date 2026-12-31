@@ -2,10 +2,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import express from 'express';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  discoverMigrations,
+  MIGRATION_ALLOWED_HOST_ENV,
+  MIGRATION_BLOCKED_HOSTS_ENV,
+  MIGRATION_CONFIRM_ENV,
+  MIGRATION_CONFIRM_VALUE,
+  MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV,
+  MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV,
+  MIGRATION_LOCK_TIMEOUT_MS_ENV,
+  MIGRATION_STATEMENT_TIMEOUT_MS_ENV,
+  runMigrations,
+  runStaticMigrationChecks,
+} from '../scripts/run-migrations.js';
 import {
   AccountDashboardView,
   loadDashboardSections,
@@ -910,5 +924,284 @@ describe('Phase 5B.2: Dashboard Partial Failure Isolation & Backend Root-Cause V
     assert.match(role008, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.user_sessions TO veriq_api_control_plane;/);
     assert.match(role008, /GRANT SELECT, INSERT ON TABLE public\.organizations TO veriq_api_control_plane;/);
     assert.match(role008, /GRANT SELECT, INSERT, UPDATE ON TABLE public\.organization_members TO veriq_api_control_plane;/);
+  });
+
+  it('Migration 018 is additive, transactional, advisory-locked, preserves rows/ownership/roles, and restores missing organization quota columns', async () => {
+    const mig018Path = path.resolve(
+      process.cwd(),
+      'db/migrations/018_restore_organization_quota_columns.sql'
+    );
+    const mig018 = fs.readFileSync(mig018Path, 'utf8');
+    const codeOnly = mig018
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('--'))
+      .join('\n');
+
+    // Registered cleanly with the existing migration runner & static checker
+    const discovered = discoverMigrations();
+    const entry018 = discovered.find((m) => m.version === '018');
+    assert.ok(entry018, 'Migration 018 must be discovered by run-migrations.ts');
+    assert.equal(entry018.filename, '018_restore_organization_quota_columns.sql');
+    const [staticCheck] = runStaticMigrationChecks([entry018]);
+    assert.equal(
+      staticCheck.passed,
+      true,
+      `Migration 018 static check failed: ${staticCheck.issues.join('; ')}`
+    );
+
+    // Transaction, advisory lock before ledger check, lock/statement timeouts
+    const beginIdx = codeOnly.search(/^\s*BEGIN\s*;/im);
+    const lockIdx = codeOnly.search(
+      /SELECT\s+pg_advisory_xact_lock\(hashtextextended\('veriq_schema_migrations',\s*0\)\);/i
+    );
+    const ledgerCheckIdx = codeOnly.search(
+      /IF EXISTS\s*\(\s*SELECT 1 FROM public\.schema_migrations WHERE version = '018'\s*\)/i
+    );
+    assert.ok(beginIdx >= 0 && lockIdx > beginIdx && ledgerCheckIdx > lockIdx);
+    assert.match(codeOnly, /^\s*COMMIT\s*;/im);
+    assert.match(codeOnly, /SET LOCAL lock_timeout = '5s';/i);
+    assert.match(codeOnly, /SET LOCAL statement_timeout = '60s';/i);
+
+    // Prerequisites check 001..013, 015..017 while keeping 014 reserved
+    for (const ver of [
+      '001', '002', '003', '004', '005', '006', '007',
+      '008', '009', '010', '011', '012', '013', '015', '016', '017',
+    ]) {
+      assert.match(codeOnly, new RegExp(`'${ver}'`), `Migration 018 must verify prerequisite ${ver}`);
+    }
+    assert.doesNotMatch(
+      codeOnly.split("'018'")[0],
+      /'014'/,
+      'Migration 018 must keep version 014 reserved and excluded from prerequisites'
+    );
+
+    // Exact idempotent ADD COLUMN IF NOT EXISTS + defaults & CHECK bounds matching Migration 011
+    assert.match(
+      codeOnly,
+      /ALTER TABLE public\.organizations\s+ADD COLUMN IF NOT EXISTS burst_limit INTEGER NOT NULL DEFAULT 15;/i
+    );
+    assert.match(
+      codeOnly,
+      /ALTER TABLE public\.organizations\s+ADD COLUMN IF NOT EXISTS concurrency_limit INTEGER NOT NULL DEFAULT 5;/i
+    );
+    assert.match(
+      codeOnly,
+      /ALTER TABLE public\.organizations\s+ADD COLUMN IF NOT EXISTS monthly_unit_quota INTEGER NOT NULL DEFAULT 30000;/i
+    );
+    assert.match(codeOnly, /CHECK\s*\(\s*burst_limit BETWEEN 1 AND 100000\s*\)/i);
+    assert.match(codeOnly, /CHECK\s*\(\s*concurrency_limit BETWEEN 1 AND 10000\s*\)/i);
+    assert.match(codeOnly, /CHECK\s*\(\s*monthly_unit_quota BETWEEN 1 AND 1000000000\s*\)/i);
+
+    // Post-DDL catalog verification & schema_migrations '018' ledger insert
+    assert.match(codeOnly, /pg_catalog\.pg_attribute/i);
+    assert.match(codeOnly, /pg_catalog\.pg_constraint/i);
+    assert.match(
+      codeOnly,
+      /INSERT INTO public\.schema_migrations[\s\S]*'018'[\s\S]*'018_restore_organization_quota_columns\.sql'/i
+    );
+
+    // Must never alter ownership, grant SUPERUSER/broad privileges, or run destructive SQL
+    assert.doesNotMatch(codeOnly, /\bOWNER\s+TO\b/i);
+    assert.doesNotMatch(codeOnly, /\bSUPERUSER\b/i);
+    assert.doesNotMatch(codeOnly, /\bGRANT\b/i);
+    assert.doesNotMatch(
+      codeOnly,
+      /\b(?:DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|DROP\s+COLUMN|UPDATE\s+public\.organizations)\b/i
+    );
+
+    // Runner executes ONLY 018 when 001..013, 015..017 are already applied
+    const appliedSqlStatements: string[] = [];
+    const testHost = 'ep-veriq-rm-test.us-east-2.aws.neon.tech';
+    const runnerAdapter = makeFakePgAdapter(async (sql) => {
+      appliedSqlStatements.push(sql);
+      if (sql.includes('current_database()')) {
+        return {
+          rows: [
+            {
+              db_name: 'neondb',
+              schema_name: 'public',
+              db_user: 'neondb_owner',
+              neon_project_id: 'proj_test',
+              neon_branch_id: 'br_test',
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("to_regclass('public.schema_migrations')")) {
+        return { rows: [{ tbl: 'public.schema_migrations' }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT version FROM public.schema_migrations')) {
+        const appliedSoFar = appliedSqlStatements.some((s) =>
+          s.includes('018_restore_organization_quota_columns.sql')
+        );
+        const versions = [
+          '001', '002', '003', '004', '005', '006', '007',
+          '008', '009', '010', '011', '012', '013', '015', '016', '017',
+          ...(appliedSoFar ? ['018'] : []),
+        ];
+        return { rows: versions.map((version) => ({ version })), rowCount: versions.length };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    (runnerAdapter as unknown as { getPool: () => unknown }).getPool = () => ({
+      connect: async () => ({
+        query: (sql: string) => runnerAdapter.query(sql),
+        release: () => {},
+      }),
+    });
+
+    const migrationRun = await runMigrations({
+      adapter: runnerAdapter,
+      env: {
+        DATABASE_URL: `postgresql://neondb_owner:SafeTestSecret@${testHost}:5432/neondb?sslmode=verify-full`,
+        [MIGRATION_ALLOWED_HOST_ENV]: testHost,
+        [MIGRATION_BLOCKED_HOSTS_ENV]: 'ep-prod.us-east-2.aws.neon.tech',
+        [MIGRATION_EXPECTED_NEON_PROJECT_ID_ENV]: 'proj_test',
+        [MIGRATION_EXPECTED_NEON_BRANCH_ID_ENV]: 'br_test',
+        [MIGRATION_LOCK_TIMEOUT_MS_ENV]: '5000',
+        [MIGRATION_STATEMENT_TIMEOUT_MS_ENV]: '60000',
+        [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
+      } as NodeJS.ProcessEnv,
+    });
+    assert.deepEqual(migrationRun.applied, ['018_restore_organization_quota_columns.sql']);
+    assert.equal(migrationRun.skipped.length, 16);
+  });
+
+  it('preserves existing organization rows when adding burst_limit, concurrency_limit, and monthly_unit_quota and fixes listOrganizationsForUser()', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      // Simulate drifted organizations table missing the 3 quota columns, WITH pre-existing data
+      db.exec(`
+        CREATE TABLE organizations (
+          id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'active',
+          plan_tier TEXT NOT NULL DEFAULT 'pilot',
+          rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+          daily_quota INTEGER NOT NULL DEFAULT 1000,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO organizations (
+          id, slug, name, status, plan_tier, rate_limit_rpm, daily_quota, created_at, updated_at
+        ) VALUES (
+          '01950000-0000-7000-8000-000000000041',
+          'veriq-editorial-lab',
+          'VERIQ Editorial Lab',
+          'active',
+          'newsroom',
+          120,
+          5000,
+          '2026-12-01T00:00:00.000Z',
+          '2026-12-01T00:00:00.000Z'
+        );
+      `);
+
+      // Apply additive Migration 018 columns & constraints cleanly over existing rows
+      db.exec(`
+        ALTER TABLE organizations
+          ADD COLUMN burst_limit INTEGER NOT NULL DEFAULT 15 CHECK (burst_limit BETWEEN 1 AND 100000);
+        ALTER TABLE organizations
+          ADD COLUMN concurrency_limit INTEGER NOT NULL DEFAULT 5 CHECK (concurrency_limit BETWEEN 1 AND 10000);
+        ALTER TABLE organizations
+          ADD COLUMN monthly_unit_quota INTEGER NOT NULL DEFAULT 30000 CHECK (monthly_unit_quota BETWEEN 1 AND 1000000000);
+      `);
+
+      const existingRows = db.prepare('SELECT * FROM organizations;').all() as Array<
+        Record<string, unknown>
+      >;
+      assert.equal(existingRows.length, 1);
+      assert.equal(existingRows[0].id, '01950000-0000-7000-8000-000000000041');
+      assert.equal(existingRows[0].slug, 'veriq-editorial-lab');
+      assert.equal(existingRows[0].name, 'VERIQ Editorial Lab');
+      assert.equal(existingRows[0].plan_tier, 'newsroom');
+      assert.equal(existingRows[0].rate_limit_rpm, 120);
+      assert.equal(existingRows[0].daily_quota, 5000);
+      assert.equal(existingRows[0].burst_limit, 15);
+      assert.equal(existingRows[0].concurrency_limit, 5);
+      assert.equal(existingRows[0].monthly_unit_quota, 30000);
+
+      // Verify CHECK bounds reject invalid quota inserts
+      assert.throws(() =>
+        db.exec(`
+          INSERT INTO organizations (id, slug, name, burst_limit, created_at, updated_at)
+          VALUES ('01950000-0000-7000-8000-000000000042', 'bad-burst', 'Bad Burst', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+        `)
+      );
+      assert.throws(() =>
+        db.exec(`
+          INSERT INTO organizations (id, slug, name, concurrency_limit, created_at, updated_at)
+          VALUES ('01950000-0000-7000-8000-000000000043', 'bad-conc', 'Bad Conc', 10001, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+        `)
+      );
+      assert.throws(() =>
+        db.exec(`
+          INSERT INTO organizations (id, slug, name, monthly_unit_quota, created_at, updated_at)
+          VALUES ('01950000-0000-7000-8000-000000000044', 'bad-quota', 'Bad Quota', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+        `)
+      );
+
+      // Feed restored row into PostgresUserIdentityStore.listOrganizationsForUser() query contract
+      const restoredOrg = existingRows[0];
+      const pgAdapter = makeFakePgAdapter(async (sql, params = []) => {
+        if (/SELECT current_user/i.test(sql)) {
+          return {
+            rows: [
+              { current_user: 'veriq_api_control_plane', session_user: 'veriq_api_control_plane' },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (/FROM public\.organization_members m\s+JOIN public\.organizations o/i.test(sql)) {
+          // Assert the exact three restored columns are present in SELECT projection
+          assert.match(sql, /\bo\.burst_limit\b/);
+          assert.match(sql, /\bo\.concurrency_limit\b/);
+          assert.match(sql, /\bo\.monthly_unit_quota\b/);
+          assert.equal(params[0], SAMPLE_USER.id);
+          return {
+            rows: [
+              {
+                org_id: restoredOrg.id,
+                org_slug: restoredOrg.slug,
+                org_name: restoredOrg.name,
+                org_status: restoredOrg.status,
+                org_plan_tier: restoredOrg.plan_tier,
+                org_rate_limit_rpm: restoredOrg.rate_limit_rpm,
+                org_burst_limit: restoredOrg.burst_limit,
+                org_concurrency_limit: restoredOrg.concurrency_limit,
+                org_daily_quota: restoredOrg.daily_quota,
+                org_monthly_unit_quota: restoredOrg.monthly_unit_quota,
+                org_created_at: restoredOrg.created_at,
+                org_updated_at: restoredOrg.updated_at,
+                mem_id: '01950000-0000-7000-8000-000000000051',
+                mem_organization_id: restoredOrg.id,
+                mem_user_id: SAMPLE_USER.id,
+                mem_display_name: SAMPLE_USER.displayName,
+                mem_role: 'developer',
+                mem_status: 'active',
+                mem_created_at: restoredOrg.created_at,
+                mem_updated_at: restoredOrg.updated_at,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        throw new Error(`Unexpected SQL: ${sql}`);
+      });
+
+      const store = new PostgresUserIdentityStore({ adapter: pgAdapter });
+      const orgs = await store.listOrganizationsForUser(SAMPLE_USER.id);
+      assert.equal(orgs.length, 1);
+      assert.equal(orgs[0].organization.id, restoredOrg.id);
+      assert.equal(orgs[0].organization.burstLimit, 15);
+      assert.equal(orgs[0].organization.concurrencyLimit, 5);
+      assert.equal(orgs[0].organization.monthlyUnitQuota, 30000);
+      assert.equal(orgs[0].membership.role, 'developer');
+    } finally {
+      db.close();
+    }
   });
 });
