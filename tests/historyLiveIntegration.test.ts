@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { URL } from 'node:url';
 import express from 'express';
+import { runHistoryLivePreflight } from '../scripts/preflight-history-live.js';
 import { createHistoryRouter } from '../server/historyRoutes.js';
 import {
   FORBIDDEN_HISTORY_DB_ROLES,
@@ -16,39 +19,38 @@ import {
 import { DatabaseNotConfiguredError } from '../server/phase2Db.js';
 import type { PostgresNodeAdapter } from '../server/postgresAdapter.js';
 import {
-  connectVerifiedLiveNeonAdapter,
+  EXPECTED_NEON_BRANCH_ID_ENV,
+  EXPECTED_NEON_PROJECT_ID_ENV,
+  FORBIDDEN_HISTORY_ADMIN_DB_ROLES,
+  HISTORY_LIVE_ALLOWED_HOST_ENV,
+  HISTORY_LIVE_BLOCKED_HOSTS_ENV,
+  HISTORY_LIVE_TEST_ENV_CONTRACT,
   NeonBranchGuardError,
+  assertAuthoritativePostgresSslMode,
+  assertSafeHistoryLiveDsn,
+  connectVerifiedLiveNeonAdapter,
+  extractPostgresDsnCredentials,
+  isProductionHostnameToken,
+  validateHistoryLiveTestEnv,
   validateLiveNeonTarget,
 } from '../server/services/neonBranchGuard.js';
 import type { HistoryEntry, InvestigationReport, WebSearchResponse } from '../src/types/veriq.js';
 
 /**
- * Opt-in LIVE PostgreSQL integration suite for Phase 3F History Persistence.
+ * Phase 3F History Persistence Neon Migration-Test Integration & Env Contract Suite.
  *
- * Strictly skipped unless VERIQ_HISTORY_LIVE_TESTS=1 is explicitly set.
- * Designed ONLY for an isolated Test database (e.g. Neon Migration_test branch
- * or disposable loopback PostgreSQL 18 instance) — NEVER Production.
- *
- * Required env vars when VERIQ_HISTORY_LIVE_TESTS=1:
- *   VERIQ_HISTORY_LIVE_DB_URL                Dedicated veriq_api_history DSN (sslmode=verify-full for remote)
- *   VERIQ_HISTORY_LIVE_ALLOWED_HOST          Exact approved bare hostname of the isolated Test database
- *   VERIQ_HISTORY_LIVE_BLOCKED_HOSTS         Comma-separated Production/blocked hostnames (mandatory)
- *   VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID Expected server-reported neon.project_id
- *   VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID  Expected server-reported neon.branch_id
- *
- * Optional env vars (enable admin-assisted ledger/idempotency/expiry checks):
- *   VERIQ_HISTORY_LIVE_ADMIN_URL       Direct admin/owner DSN for Migration_test (read-only ledger check + test-row expiry backdate)
- *
- * Optional live Render Test HTTP smoke check:
- *   VERIQ_HISTORY_LIVE_BASE_URL        e.g. https://veriq-test.onrender.com
+ * - Offline regression suite (always runs, ZERO DB connections): validates the
+ *   authoritative History env contract, GitHub Actions secret mapping, URL parsing,
+ *   BOM/CRLF/invisible-control rejection, credential checks, and Neon branch guards.
+ * - Live integration suite (strictly skipped unless VERIQ_HISTORY_LIVE_TESTS=1):
+ *   Designed ONLY for an isolated Test database (Neon migration-test branch or
+ *   disposable loopback PostgreSQL instance) — NEVER Production.
  */
 
 const LIVE_ENABLED = process.env.VERIQ_HISTORY_LIVE_TESTS === '1';
-const HISTORY_DSN = (process.env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim();
-const ADMIN_DSN = (process.env.VERIQ_HISTORY_LIVE_ADMIN_URL ?? '').trim();
+const RAW_HISTORY_DSN = process.env.VERIQ_HISTORY_LIVE_DB_URL;
+const RAW_ADMIN_DSN = process.env.VERIQ_HISTORY_LIVE_ADMIN_URL;
 const LIVE_BASE_URL = (process.env.VERIQ_HISTORY_LIVE_BASE_URL ?? '').trim().replace(/\/+$/, '');
-
-const PROD_HOST_TOKEN_RE = /(?:^|[.\-_])(prod|production)(?:$|[.\-_])/i;
 
 const UNRELATED_TABLES = [
   'public.crawl_domains',
@@ -62,91 +64,15 @@ const UNRELATED_TABLES = [
   'public.schema_migrations',
 ] as const;
 
-export const FORBIDDEN_ADMIN_ROLES = new Set([
-  'veriq_api_history',
-  'veriq_api_ro',
-  'veriq_backup_ro',
-  'veriq_crawler_rw',
-]);
-
-function extractCredentials(dsn: string): { user: string; password: string } | null {
-  try {
-    const parsed = new URL(dsn);
-    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') return null;
-    return {
-      user: parsed.username ? decodeURIComponent(parsed.username).trim() : '',
-      password: parsed.password ? decodeURIComponent(parsed.password) : '',
-    };
-  } catch {
-    return null;
-  }
-}
+export const FORBIDDEN_ADMIN_ROLES = FORBIDDEN_HISTORY_ADMIN_DB_ROLES;
 
 export function assertSafeTestDsn(
-  dsn: string,
+  dsn: string | undefined,
   label: string,
   requireDirect: boolean,
   env: NodeJS.ProcessEnv = process.env
 ): URL {
-  const configuredRequiredRole = (env.HISTORY_REQUIRED_DB_ROLE ?? '').trim();
-  if (!configuredRequiredRole || configuredRequiredRole !== HISTORY_DEFAULT_REQUIRED_DB_ROLE) {
-    throw new NeonBranchGuardError(
-      `Live test connection blocked: HISTORY_REQUIRED_DB_ROLE is mandatory and must be "${HISTORY_DEFAULT_REQUIRED_DB_ROLE}".`
-    );
-  }
-
-  const isRuntimeHistoryDsn = label === 'VERIQ_HISTORY_LIVE_DB_URL';
-  if (isRuntimeHistoryDsn) {
-    const runtimeDsn = (env.DATABASE_URL_HISTORY ?? '').trim();
-    if (runtimeDsn) {
-      validateLiveNeonTarget({
-        dsn: runtimeDsn,
-        dsnLabel: 'DATABASE_URL_HISTORY',
-        requireDirect: false,
-        expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
-        forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
-        env,
-      });
-    }
-  } else if (label === 'VERIQ_HISTORY_LIVE_ADMIN_URL') {
-    const runtimeCandidates = [
-      (env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim(),
-      (env.DATABASE_URL_HISTORY ?? '').trim(),
-    ].filter(Boolean);
-    const adminCreds = extractCredentials(dsn);
-    for (const rt of runtimeCandidates) {
-      if (dsn === rt) {
-        throw new NeonBranchGuardError(
-          'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from runtime history credentials.'
-        );
-      }
-      const rtCreds = extractCredentials(rt);
-      if (adminCreds && rtCreds) {
-        if (adminCreds.user && rtCreds.user && adminCreds.user === rtCreds.user) {
-          throw new NeonBranchGuardError(
-            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history database role.'
-          );
-        }
-        if (adminCreds.password && rtCreds.password && adminCreds.password === rtCreds.password) {
-          throw new NeonBranchGuardError(
-            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history password.'
-          );
-        }
-      }
-    }
-  }
-
-  validateLiveNeonTarget({
-    dsn,
-    dsnLabel: label,
-    requireDirect,
-    expectedUsername: isRuntimeHistoryDsn ? HISTORY_DEFAULT_REQUIRED_DB_ROLE : undefined,
-    forbiddenUsernames: isRuntimeHistoryDsn
-      ? FORBIDDEN_HISTORY_DB_ROLES
-      : FORBIDDEN_ADMIN_ROLES,
-    env,
-  });
-  return new URL(dsn);
+  return assertSafeHistoryLiveDsn(dsn, label, requireDirect, env).url;
 }
 
 function makeTestReport(id: string, query: string, createdAt: string): InvestigationReport {
@@ -334,16 +260,649 @@ async function startHistoryTestServer(store: HistoryPostgresStore) {
   };
 }
 
+describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression Suite (Offline)', () => {
+  const SYNTH_ALLOWED_HOST = 'ep-synth-migtest-123456.us-east-2.aws.neon.tech';
+  const SYNTH_OTHER_HOST = 'ep-synth-other-branch.us-east-2.aws.neon.tech';
+  const SYNTH_PROD_DIRECT = 'ep-synth-prod-main.us-east-2.aws.neon.tech';
+  const SYNTH_PROD_POOLER = 'ep-synth-prod-main-pooler.us-east-2.aws.neon.tech';
+  const SYNTH_BLOCKED_EXPLICIT = 'ep-synth-restricted-primary.us-east-2.aws.neon.tech';
+  const SYNTH_PROJECT_ID = 'proj_synth_migtest_contract';
+  const SYNTH_BRANCH_ID = 'br_synth_migtest_contract';
+  const SYNTH_RUNTIME_PW = 'SynthHistoryPw_9988';
+  const SYNTH_ADMIN_PW = 'SynthAdminPw_7766';
+  const SYNTH_VALID_DSN = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+  const SYNTH_ADMIN_DSN = `postgresql://neondb_owner:${SYNTH_ADMIN_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+
+  function makeSyntheticEnv(overrides?: Partial<Record<string, string | undefined>>): NodeJS.ProcessEnv {
+    const base: NodeJS.ProcessEnv = {
+      VERIQ_HISTORY_LIVE_TESTS: '0',
+      HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history',
+      VERIQ_HISTORY_LIVE_DB_URL: SYNTH_VALID_DSN,
+      VERIQ_HISTORY_LIVE_ALLOWED_HOST: SYNTH_ALLOWED_HOST,
+      VERIQ_HISTORY_LIVE_BLOCKED_HOSTS: `${SYNTH_PROD_DIRECT},${SYNTH_PROD_POOLER},${SYNTH_BLOCKED_EXPLICIT}`,
+      VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: SYNTH_PROJECT_ID,
+      VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: SYNTH_BRANCH_ID,
+    };
+    if (overrides) {
+      for (const [k, v] of Object.entries(overrides)) {
+        if (v === undefined) delete base[k];
+        else base[k] = v;
+      }
+    }
+    return base;
+  }
+
+  it('1. accepts a valid PostgreSQL URL with required role, sslmode=verify-full, and optional isolated admin URL', () => {
+    const env = makeSyntheticEnv({
+      VERIQ_HISTORY_LIVE_ADMIN_URL: SYNTH_ADMIN_DSN,
+      VERIQ_HISTORY_LIVE_TESTS: '1',
+    });
+    const validated = validateHistoryLiveTestEnv(env);
+    assert.equal(validated.liveEnabled, true);
+    assert.equal(validated.requiredRole, 'veriq_api_history');
+    assert.equal(validated.runtimeDsn, SYNTH_VALID_DSN);
+    assert.equal(validated.runtimeTarget.hostname, SYNTH_ALLOWED_HOST);
+    assert.equal(validated.runtimeTarget.databaseName, 'neondb');
+    assert.equal(validated.runtimeTarget.username, 'veriq_api_history');
+    assert.equal(validated.adminDsn, SYNTH_ADMIN_DSN);
+    assert.equal(validated.adminTarget?.username, 'neondb_owner');
+
+    const preflight = runHistoryLivePreflight(env);
+    assert.equal(preflight.ok, true);
+    assert.match(preflight.summaryLine, /^Preflight PASS:/);
+    assert.equal(preflight.summaryLine.includes(SYNTH_RUNTIME_PW), false);
+    assert.equal(preflight.summaryLine.includes(SYNTH_ADMIN_PW), false);
+  });
+
+  it('2. fails closed on missing or empty URL without falling back to DATABASE_URL', () => {
+    for (const badVal of [undefined, '']) {
+      const env = makeSyntheticEnv({
+        VERIQ_HISTORY_LIVE_DB_URL: badVal,
+        DATABASE_URL: SYNTH_VALID_DSN,
+      });
+      assert.throws(
+        () => validateHistoryLiveTestEnv(env),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.match(err.message, /Missing required secret configuration/i);
+          assert.match(err.message, /DATABASE_URL_HISTORY/);
+          assert.match(err.message, /DATABASE_URL fallback is forbidden/i);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+
+    // Pure spaces/tabs-only secret is also rejected as empty without fallback
+    for (const emptyLikeVal of ['   \t  ', '   ']) {
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({
+              VERIQ_HISTORY_LIVE_DB_URL: emptyLikeVal,
+              DATABASE_URL: SYNTH_VALID_DSN,
+            })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_EMPTY');
+          assert.match(err.message, /Missing required secret configuration/i);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('3 & 4. rejects missing password and missing username without leaking secrets', () => {
+    const missingPasswordUrl = `postgresql://veriq_api_history@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () =>
+        validateHistoryLiveTestEnv(
+          makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: missingPasswordUrl })
+        ),
+      /missing database password/i
+    );
+
+    for (const missingUserUrl of [
+      `postgresql://:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+      `postgresql://${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+    ]) {
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: missingUserUrl })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.match(err.message, /missing database username/i);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('5 & 6. rejects accidental leading/trailing whitespace without silent trimming and rejects pre-query internal whitespace by component', () => {
+    const encodedPw = 'Abc%2BDef%402026%23Pw';
+    const cleanDsn = `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+
+    for (const boundaryWsDsn of [
+      ` ${cleanDsn}`,
+      `${cleanDsn} `,
+      `  \t${cleanDsn}\t  `,
+      `\t${cleanDsn}`,
+    ]) {
+      const env = makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: boundaryWsDsn });
+      assert.throws(
+        () => validateHistoryLiveTestEnv(env),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_BOUNDARY_WHITESPACE');
+          assert.match(err.message, /leading or trailing whitespace/i);
+          assert.equal(err.message.includes(encodedPw), false);
+          return true;
+        }
+      );
+      assert.equal(extractPostgresDsnCredentials(boundaryWsDsn), null);
+      const preflight = runHistoryLivePreflight(env);
+      assert.equal(preflight.ok, false);
+      assert.equal(preflight.code, 'DSN_BOUNDARY_WHITESPACE');
+      assert.equal(preflight.summaryLine.includes(encodedPw), false);
+    }
+
+    const componentWhitespaceCases: Array<{ url: string; expectedCode: string }> = [
+      {
+        url: `postgresql://veriq api:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_USERNAME',
+      },
+      {
+        url: `postgresql://veriq_api_history:Pw With Space@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_PASSWORD',
+      },
+      {
+        url: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST} :5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_HOST',
+      },
+      {
+        url: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neon db?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_DATABASE',
+      },
+      {
+        url: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full\textra`,
+        expectedCode: 'DSN_CONTROL_CHAR',
+      },
+    ];
+
+    for (const tc of componentWhitespaceCases) {
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.url })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, tc.expectedCode);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          assert.equal(err.message.includes(encodedPw), false);
+          return true;
+        }
+      );
+      assert.equal(extractPostgresDsnCredentials(tc.url), null);
+    }
+  });
+
+  it('7 & 8. rejects CR/LF, newlines, UTF-8 BOM, and invisible Unicode or ASCII control characters anywhere in the value', () => {
+    const contaminatedInputs: Array<{ label: string; value: string; expectedPattern: RegExp; expectedCode: string }> = [
+      { label: 'trailing LF', value: `${SYNTH_VALID_DSN}\n`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'trailing CRLF', value: `${SYNTH_VALID_DSN}\r\n`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'leading newline', value: `\n${SYNTH_VALID_DSN}`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'internal CRLF', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\r\n@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'Unicode line separator U+2028', value: `${SYNTH_VALID_DSN}\u2028`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'leading UTF-8 BOM', value: `\uFEFF${SYNTH_VALID_DSN}`, expectedPattern: /UTF-8 BOM/i, expectedCode: 'DSN_BOM' },
+      { label: 'internal UTF-8 BOM', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@\uFEFF${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /UTF-8 BOM/i, expectedCode: 'DSN_BOM' },
+      { label: 'zero-width space U+200B', value: `${SYNTH_VALID_DSN}\u200B`, expectedPattern: /invisible Unicode/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'RTL override U+202E', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\u202E@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /invisible Unicode/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'non-breaking space U+00A0', value: `\u00A0${SYNTH_VALID_DSN}`, expectedPattern: /invisible Unicode/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'C1 control U+0085', value: `${SYNTH_VALID_DSN}\u0085`, expectedPattern: /invisible Unicode or C1 control/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'NUL control char', value: `${SYNTH_VALID_DSN}\x00`, expectedPattern: /ASCII control/i, expectedCode: 'DSN_CONTROL_CHAR' },
+    ];
+
+    for (const tc of contaminatedInputs) {
+      assert.ok(tc.expectedCode.length > 0);
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.value })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `${tc.label}: expected NeonBranchGuardError`);
+          assert.equal(err.code, tc.expectedCode);
+          assert.match(err.message, tc.expectedPattern, `${tc.label}: unexpected message "${err.message}"`);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+
+      const preflight = runHistoryLivePreflight(
+        makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.value })
+      );
+      assert.equal(preflight.ok, false);
+      assert.equal(preflight.code, tc.expectedCode);
+      assert.match(preflight.summaryLine, /^Preflight BLOCKED \[/);
+      assert.equal(preflight.summaryLine.includes(SYNTH_RUNTIME_PW), false);
+    }
+
+    // Contaminated optional admin URL must also fail closed instead of silently skipping
+    assert.throws(
+      () =>
+        validateHistoryLiveTestEnv(
+          makeSyntheticEnv({ VERIQ_HISTORY_LIVE_ADMIN_URL: `\uFEFF${SYNTH_ADMIN_DSN}` })
+        ),
+      /UTF-8 BOM/i
+    );
+  });
+
+  it('9. preserves valid percent-encoded passwords untouched and rejects invalid percent escapes', () => {
+    const encodedPassword = 'P%40ss%2BWord%232026%2F%25%20Tail';
+    const dsn = `postgresql://veriq_api_history:${encodedPassword}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+    const validated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dsn })
+    );
+    assert.equal(validated.runtimeDsn, dsn);
+    assert.equal(validated.runtimeUrl.password, encodedPassword);
+
+    for (const badPercentPw of ['Pw%ZZBad', 'Pw%2', 'Pw%']) {
+      const badDsn = `postgresql://veriq_api_history:${badPercentPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: badDsn })),
+        /invalid percent-encoding in password/i
+      );
+    }
+  });
+
+  it('10. rejects malformed URLs, copied key-value strings, unencoded #, wrong scheme, and query overrides', () => {
+    const malformedUrls = [
+      `DATABASE_URL_HISTORY=${SYNTH_VALID_DSN}`,
+      `"${SYNTH_VALID_DSN}"`,
+      `${SYNTH_ALLOWED_HOST}:5432/neondb`,
+      `mysql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:3306/neondb?sslmode=verify-full`,
+      `postgresql://veriq_api_history:pw#fragment@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+      `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/`,
+      `${SYNTH_VALID_DSN}#frag`,
+      `${SYNTH_VALID_DSN}&user=neondb_owner`,
+      `${SYNTH_VALID_DSN}&host=${SYNTH_PROD_DIRECT}`,
+    ];
+
+    for (const badUrl of malformedUrls) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: badUrl })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `Expected failure for ${badUrl}`);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('11 & 12. rejects wrong hostname and Production direct/pooler hostnames before connecting', () => {
+    const wrongHostDsn = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_OTHER_HOST}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: wrongHostDsn })),
+      /does not match VERIQ_HISTORY_LIVE_ALLOWED_HOST/i
+    );
+
+    for (const prodHost of [SYNTH_PROD_DIRECT, SYNTH_PROD_POOLER, SYNTH_BLOCKED_EXPLICIT]) {
+      const prodDsn = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${prodHost}:5432/neondb?sslmode=verify-full`;
+      // Blocked when allowed host is test host
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: prodDsn })),
+        /Production\/blocked/i
+      );
+      // Blocked even if accidentally copied into allowed host
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({
+              VERIQ_HISTORY_LIVE_DB_URL: prodDsn,
+              VERIQ_HISTORY_LIVE_ALLOWED_HOST: prodHost,
+            })
+          ),
+        /Production\/blocked/i
+      );
+    }
+  });
+
+  it('13. rejects wrong Neon project ID and branch ID both pre-connect and post-connect without test queries', async () => {
+    for (const badGuardEnv of [
+      makeSyntheticEnv({ VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: undefined }),
+      makeSyntheticEnv({ VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: undefined }),
+      makeSyntheticEnv({ VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: 'CHANGE_ME' }),
+      makeSyntheticEnv({ VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: `br\uFEFF_bad` }),
+    ]) {
+      assert.throws(() => validateHistoryLiveTestEnv(badGuardEnv), NeonBranchGuardError);
+    }
+
+    for (const mismatch of [
+      { label: 'wrong project', project: 'proj_wrong', branch: SYNTH_BRANCH_ID, pattern: /project ID does not match/i },
+      { label: 'wrong branch', project: SYNTH_PROJECT_ID, branch: 'br_production', pattern: /branch ID does not match/i },
+    ]) {
+      let queriesSeen = 0;
+      let closed = false;
+      await assert.rejects(
+        () =>
+          connectVerifiedLiveNeonAdapter({
+            dsn: SYNTH_VALID_DSN,
+            dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
+            expectedUsername: 'veriq_api_history',
+            forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
+            env: makeSyntheticEnv(),
+            createAdapter: () => ({
+              async query() {
+                queriesSeen += 1;
+                return {
+                  rows: [
+                    {
+                      db_name: 'neondb',
+                      schema_name: 'public',
+                      db_user: 'veriq_api_history',
+                      neon_project_id: mismatch.project,
+                      neon_branch_id: mismatch.branch,
+                    },
+                  ],
+                };
+              },
+              async close() {
+                closed = true;
+              },
+            }),
+          }),
+        mismatch.pattern
+      );
+      assert.equal(queriesSeen, 1, `${mismatch.label}: expected only identity query before abort`);
+      assert.equal(closed, true, `${mismatch.label}: expected adapter close`);
+    }
+  });
+
+  it('14. verifies GitHub Actions secret mapping, workflow guardrails, and DATABASE_URL_HISTORY separation', () => {
+    // Missing GitHub Secret mapping (empty/unset VERIQ_HISTORY_LIVE_DB_URL) reports exact secret mapping
+    const missingSecretPreflight = runHistoryLivePreflight(
+      makeSyntheticEnv({
+        VERIQ_HISTORY_LIVE_DB_URL: undefined,
+        DATABASE_URL_HISTORY: SYNTH_VALID_DSN,
+      })
+    );
+    assert.equal(missingSecretPreflight.ok, false);
+    assert.match(missingSecretPreflight.summaryLine, /DATABASE_URL_HISTORY/);
+    assert.match(missingSecretPreflight.summaryLine, /VERIQ_HISTORY_LIVE_DB_URL/);
+
+    // Verify authoritative contract constants
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName, 'DATABASE_URL_HISTORY');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.runtimeDsnEnv, 'VERIQ_HISTORY_LIVE_DB_URL');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.githubAdminSecretName, 'VERIQ_HISTORY_LIVE_ADMIN_URL');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.adminDsnEnv, 'VERIQ_HISTORY_LIVE_ADMIN_URL');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.enableTestsEnv, 'VERIQ_HISTORY_LIVE_TESTS');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.requiredRoleEnv, 'HISTORY_REQUIRED_DB_ROLE');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.expectedRequiredRole, 'veriq_api_history');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.allowedHostEnv, 'VERIQ_HISTORY_LIVE_ALLOWED_HOST');
+    assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.blockedHostsEnv, 'VERIQ_HISTORY_LIVE_BLOCKED_HOSTS');
+
+    // Verify GitHub Actions workflow enforces exact mappings, secret masking, isolation, and removes duplicate preflight step
+    const workflowYaml = fs.readFileSync(
+      path.resolve(process.cwd(), '.github/workflows/history-neon-test-integration.yml'),
+      'utf8'
+    );
+    assert.match(workflowYaml, /environment:\s*migration-test/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_DB_URL:\s*\$\{\{\s*secrets\.DATABASE_URL_HISTORY\s*\}\}/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_ADMIN_URL:\s*\$\{\{\s*secrets\.VERIQ_HISTORY_LIVE_ADMIN_URL\s*\}\}/);
+    assert.match(workflowYaml, /HISTORY_REQUIRED_DB_ROLE:\s*'veriq_api_history'/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_TESTS=0\b/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_TESTS:\s*'1'/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_ALLOWED_HOST:/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_BLOCKED_HOSTS:/);
+    assert.doesNotMatch(workflowYaml, /validate required Neon migration-test guards & preflight/i);
+    assert.match(workflowYaml, /tests\/historyLiveIntegration\.test\.ts/);
+    assert.match(workflowYaml, /-u DATABASE_URL\b/);
+    assert.match(workflowYaml, /-u DATABASE_URL_HISTORY\b/);
+    assert.match(workflowYaml, /::add-mask::/);
+  });
+
+  it('15. accepts ordinary spaces inside PostgreSQL URL query values unmodified while rejecting invalid components and pre-query whitespace', () => {
+    const encodedPw = 'P%40ss%2BWord%232026';
+    const baseAuthority = `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb`;
+
+    // Ordinary space inside query values (options=-c search_path=public, application_name=veriq app) + SSL params are accepted unmodified
+    const dsnWithQuerySpaces = `${baseAuthority}?sslmode=verify-full&channel_binding=require&options=-c search_path=public&application_name=veriq app`;
+    const validated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({
+        VERIQ_HISTORY_LIVE_DB_URL: dsnWithQuerySpaces,
+        VERIQ_HISTORY_LIVE_ADMIN_URL: SYNTH_ADMIN_DSN,
+      })
+    );
+    assert.equal(validated.runtimeDsn, dsnWithQuerySpaces);
+    assert.equal(validated.runtimeUrl.password, encodedPw);
+    assert.equal(validated.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+    assert.equal(validated.runtimeUrl.searchParams.get('channel_binding'), 'require');
+    assert.equal(validated.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+    assert.equal(validated.runtimeUrl.searchParams.get('application_name'), 'veriq app');
+
+    // postgres:// scheme is also accepted identically
+    const postgresSchemeDsn = `postgres://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+    const postgresValidated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: postgresSchemeDsn })
+    );
+    assert.equal(postgresValidated.runtimeDsn, postgresSchemeDsn);
+
+    const preflight = runHistoryLivePreflight(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dsnWithQuerySpaces })
+    );
+    assert.equal(preflight.ok, true);
+    assert.match(preflight.summaryLine, /^Preflight PASS: role=veriq_api_history, ssl=verify-full/);
+    assert.equal(preflight.summaryLine.includes(encodedPw), false);
+
+    // Consistency across assertSafeHistoryLiveDsn and extractPostgresDsnCredentials without rewriting
+    const directSafe = assertSafeHistoryLiveDsn(
+      dsnWithQuerySpaces,
+      'VERIQ_HISTORY_LIVE_DB_URL',
+      false,
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dsnWithQuerySpaces })
+    );
+    assert.equal(directSafe.normalizedDsn, dsnWithQuerySpaces);
+    assert.deepEqual(extractPostgresDsnCredentials(dsnWithQuerySpaces), {
+      user: 'veriq_api_history',
+      password: decodeURIComponent(encodedPw),
+    });
+
+    // Missing hostname, missing password, invalid SSL, and spaces in query keys fail with component-specific codes
+    const invalidCases: Array<{ url: string; expectedCode: string }> = [
+      {
+        url: `postgresql://veriq_api_history:${encodedPw}@:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_URL',
+      },
+      {
+        url: `postgresql://veriq_api_history@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_PASSWORD',
+      },
+      {
+        url: `${baseAuthority}?sslmode=disable`,
+        expectedCode: 'DSN_INSECURE_SSL',
+      },
+      {
+        url: `${baseAuthority}?sslmode=verify-full&bad key=val`,
+        expectedCode: 'DSN_INVALID_QUERY',
+      },
+      {
+        url: `${baseAuthority}?sslmode=verify-full&options=-c%ZZsearch_path=public`,
+        expectedCode: 'DSN_INVALID_QUERY',
+      },
+      {
+        url: `${baseAuthority}?sslmode=verify-full&options=-c%0Asearch_path=public`,
+        expectedCode: 'DSN_INVALID_QUERY',
+      },
+    ];
+    for (const tc of invalidCases) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.url })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `Expected rejection for ${tc.url}`);
+          assert.equal(err.code, tc.expectedCode);
+          assert.equal(err.message.includes(encodedPw), false);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('16. authoritative SSL mode validation: enforces single sslmode=verify-full and rejects insecure, missing, duplicate, or conflicting SSL settings', () => {
+    const baseAuthority = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb`;
+
+    // 1. ?sslmode=verify-full -> PASS
+    const validVerifyFull = `${baseAuthority}?sslmode=verify-full`;
+    const res1 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: validVerifyFull })
+    );
+    assert.equal(res1.runtimeDsn, validVerifyFull);
+    assert.equal(res1.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+
+    // 2. ?sslmode=require -> REJECT
+    const requireDsn = `${baseAuthority}?sslmode=require`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: requireDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_INSECURE_SSL');
+        assert.match(err.message, /requires explicit sslmode=verify-full/i);
+        assert.match(err.message, /received "require"/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 3. ?sslmode=prefer -> REJECT
+    const preferDsn = `${baseAuthority}?sslmode=prefer`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: preferDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_INSECURE_SSL');
+        assert.match(err.message, /insecure sslmode "prefer" is not permitted/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 4. Missing sslmode -> REJECT
+    const missingSslDsn = `${baseAuthority}?options=-c search_path=public`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: missingSslDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_INSECURE_SSL');
+        assert.match(err.message, /requires explicit sslmode=verify-full/i);
+        assert.match(err.message, /missing sslmode parameter/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 5. Duplicate sslmode (identical) -> REJECT
+    for (const dupDsn of [
+      `${baseAuthority}?sslmode=verify-full&sslmode=verify-full`,
+      `${baseAuthority}?sslmode=verify-full&SSLMODE=verify-full`,
+    ]) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dupDsn })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_INSECURE_SSL');
+          assert.match(err.message, /duplicate sslmode parameter/i);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+
+    // 6. Conflicting sslmode -> REJECT
+    for (const conflictDsn of [
+      `${baseAuthority}?sslmode=verify-full&sslmode=require`,
+      `${baseAuthority}?sslmode=require&sslmode=verify-full`,
+      `${baseAuthority}?sslmode=verify-full&SSLMODE=disable`,
+    ]) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: conflictDsn })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_INSECURE_SSL');
+          assert.match(err.message, /conflicting sslmode parameters/i);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+
+    // 7. URL-encoded query parameter values -> correct parsing
+    const encodedSslDsn = `${baseAuthority}?sslmode=verify%2Dfull&options=-c%20search_path%3Dpublic`;
+    const res7 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: encodedSslDsn })
+    );
+    assert.equal(res7.runtimeDsn, encodedSslDsn);
+    assert.equal(res7.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+    assert.equal(res7.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+
+    // Direct invocation of assertAuthoritativePostgresSslMode
+    assert.doesNotThrow(() =>
+      assertAuthoritativePostgresSslMode({
+        parsedUrl: res7.runtimeUrl,
+        dsnLabel: 'TEST_DSN',
+        hostname: SYNTH_ALLOWED_HOST,
+        env: makeSyntheticEnv(),
+      })
+    );
+
+    // 8. SSL parameter alongside options=-c search_path=public -> PASS
+    const sslWithOptions = `${baseAuthority}?options=-c search_path=public&sslmode=verify-full`;
+    const res8 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: sslWithOptions })
+    );
+    assert.equal(res8.runtimeDsn, sslWithOptions);
+    assert.equal(res8.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+    assert.equal(res8.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+
+    // 9. Production hostname -> REJECT
+    const prodDsn = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_PROD_DIRECT}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: prodDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_FORBIDDEN_HOST');
+        assert.match(err.message, /Production\/blocked/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 10. Authorized migration-test hostname -> PASS
+    const migTestDsn = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+    const res10 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: migTestDsn })
+    );
+    assert.equal(res10.runtimeTarget.hostname, SYNTH_ALLOWED_HOST);
+    assert.equal(res10.runtimeTarget.allowedHostname, SYNTH_ALLOWED_HOST);
+    assert.equal(res10.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+  });
+});
+
 describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolated Test DB)', () => {
   const skipReason = LIVE_ENABLED
     ? false
     : 'Requires VERIQ_HISTORY_LIVE_TESTS=1 with isolated Test PostgreSQL credentials (never Production)';
 
   it('verifies migration 006 schema ledger, idempotency readiness, and veriq_api_history privilege isolation', { skip: skipReason }, async () => {
-    assertSafeTestDsn(HISTORY_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false);
+    const validatedEnv = validateHistoryLiveTestEnv(process.env);
+    assertSafeTestDsn(RAW_HISTORY_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false);
 
     const { adapter: historyAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
-      dsn: HISTORY_DSN,
+      dsn: validatedEnv.runtimeDsn,
       dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
       requireDirect: false,
       expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
@@ -441,10 +1000,10 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
       }
 
       // 4. Optional admin verification of schema_migrations 001..006 & HistoryPostgresStore refusal of admin role
-      if (ADMIN_DSN) {
-        assertSafeTestDsn(ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true);
+      if (validatedEnv.adminDsn) {
+        assertSafeTestDsn(RAW_ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true);
         const { adapter: adminAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
-          dsn: ADMIN_DSN,
+          dsn: validatedEnv.adminDsn,
           dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
           requireDirect: true,
           forbiddenUsernames: FORBIDDEN_ADMIN_ROLES,
@@ -481,10 +1040,11 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
   });
 
   it('verifies live CRUD, session isolation, 50-entry cap, legacy import idempotency, cookie/CSRF, refresh persistence, and expiry', { skip: skipReason }, async () => {
-    assertSafeTestDsn(HISTORY_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false);
+    const validatedEnv = validateHistoryLiveTestEnv(process.env);
+    assertSafeTestDsn(RAW_HISTORY_DSN, 'VERIQ_HISTORY_LIVE_DB_URL', false);
 
     const { adapter: historyAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
-      dsn: HISTORY_DSN,
+      dsn: validatedEnv.runtimeDsn,
       dsnLabel: 'VERIQ_HISTORY_LIVE_DB_URL',
       requireDirect: false,
       expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
@@ -668,10 +1228,10 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
       assert.equal(capBody.entries.length, HISTORY_DEFAULT_MAX_ENTRIES);
 
       // 8. Optional session expiry & 90-day absolute cap test (only affects this synthetic test row)
-      if (ADMIN_DSN) {
-        assertSafeTestDsn(ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true);
+      if (validatedEnv.adminDsn) {
+        assertSafeTestDsn(RAW_ADMIN_DSN, 'VERIQ_HISTORY_LIVE_ADMIN_URL', true);
         const { adapter: adminAdapter } = await connectVerifiedLiveNeonAdapter<PostgresNodeAdapter>({
-          dsn: ADMIN_DSN,
+          dsn: validatedEnv.adminDsn,
           dsnLabel: 'VERIQ_HISTORY_LIVE_ADMIN_URL',
           requireDirect: true,
           forbiddenUsernames: FORBIDDEN_ADMIN_ROLES,
@@ -731,7 +1291,7 @@ describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolate
       smokeUrl.protocol === 'https:' || smokeHost === '127.0.0.1' || smokeHost === 'localhost',
       'Live smoke check requires HTTPS transport for remote hosts'
     );
-    assert.ok(!PROD_HOST_TOKEN_RE.test(smokeHost), 'Refusing production host');
+    assert.ok(!isProductionHostnameToken(smokeHost), 'Refusing production host');
     const blockedRaw = (process.env.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS ?? '').trim();
     if (blockedRaw) {
       for (const part of blockedRaw.split(',')) {

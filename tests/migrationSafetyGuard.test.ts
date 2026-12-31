@@ -19,6 +19,11 @@ import {
   validateMigrationTarget,
   verifyConnectedDatabaseIdentity,
 } from '../scripts/run-migrations.js';
+import {
+  verifyLiveNeonServerIdentity,
+  NeonBranchGuardError,
+  type ValidatedLiveNeonTarget,
+} from '../server/services/neonBranchGuard.js';
 
 const TEST_HOST = 'ep-veriq-rm-test.us-east-2.aws.neon.tech';
 const PROD_BLOCKED_HOST = 'ep-cool-morning-987654.us-east-2.aws.neon.tech';
@@ -1248,3 +1253,70 @@ describe('Migration runner production safety guard', () => {
     assert.doesNotMatch(provisionAll, /004_backup_readonly_role\.sql/);
   });
 });
+
+describe('Live Neon server identity schema verification (neonBranchGuard)', () => {
+  const baseTarget: ValidatedLiveNeonTarget = {
+    normalizedDsn: 'postgresql://veriq_api_history:test@ep-veriq-rm-test.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full',
+    hostname: TEST_HOST,
+    allowedHostname: TEST_HOST,
+    databaseName: 'neondb',
+    username: 'veriq_api_history',
+    expectedUsername: 'veriq_api_history',
+    expectedNeonProjectId: TEST_PROJECT_ID,
+    expectedNeonBranchId: TEST_BRANCH_ID,
+    blockedHosts: new Set([PROD_BLOCKED_HOST, PROD_BLOCKED_POOLER_HOST]),
+  };
+
+  it('(ক) allows default schema "pg_catalog" when databaseUser is "veriq_api_history"', async () => {
+    const client = {
+      query: async () => ({
+        rows: [
+          {
+            db_name: 'neondb',
+            schema_name: 'pg_catalog',
+            db_user: 'veriq_api_history',
+            neon_project_id: TEST_PROJECT_ID,
+            neon_branch_id: TEST_BRANCH_ID,
+          },
+        ],
+      }),
+    };
+
+    const identity = await verifyLiveNeonServerIdentity(client, baseTarget);
+    assert.equal(identity.schemaName, 'pg_catalog');
+    assert.equal(identity.databaseUser, 'veriq_api_history');
+    assert.equal(identity.databaseName, 'neondb');
+  });
+
+  it('(খ) blocks default schema "pg_catalog" when databaseUser is any other role', async () => {
+    const otherRoleTarget: ValidatedLiveNeonTarget = {
+      ...baseTarget,
+      username: 'test_owner',
+      expectedUsername: 'test_owner',
+    };
+
+    const client = {
+      query: async () => ({
+        rows: [
+          {
+            db_name: 'neondb',
+            schema_name: 'pg_catalog',
+            db_user: 'test_owner',
+            neon_project_id: TEST_PROJECT_ID,
+            neon_branch_id: TEST_BRANCH_ID,
+          },
+        ],
+      }),
+    };
+
+    await assert.rejects(
+      () => verifyLiveNeonServerIdentity(client, otherRoleTarget),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.match(err.message, /connected default schema "pg_catalog" is not "public"/);
+        return true;
+      }
+    );
+  });
+});
+

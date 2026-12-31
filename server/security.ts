@@ -543,3 +543,61 @@ export function createRateLimiter(options: RateLimiterOptions) {
     },
   };
 }
+
+export const VERIQ_WS_DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024;
+export const VERIQ_WS_MAX_ALLOWED_PAYLOAD_BYTES = 1024 * 1024;
+export const VERIQ_WS_DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+export interface HardenedWebSocketOptions {
+  maxPayload: number;
+  perMessageDeflate: false;
+  skipUTF8Validation: false;
+  handshakeTimeout: number;
+  clientTracking: boolean;
+}
+
+/**
+ * Produces fail-closed WebSocket configuration bounds for any server/client `ws`
+ * initialization: enforces a finite payload ceiling, disables `perMessageDeflate`
+ * compression to eliminate decompression amplification vectors, and keeps strict
+ * UTF-8 and handshake timeout enforcement enabled.
+ */
+export function createHardenedWebSocketOptions(overrides?: {
+  maxPayload?: number;
+  handshakeTimeout?: number;
+  clientTracking?: boolean;
+}): HardenedWebSocketOptions {
+  const maxPayload = overrides?.maxPayload ?? VERIQ_WS_DEFAULT_MAX_PAYLOAD_BYTES;
+  if (
+    typeof maxPayload !== 'number' ||
+    !Number.isInteger(maxPayload) ||
+    maxPayload <= 0 ||
+    maxPayload > VERIQ_WS_MAX_ALLOWED_PAYLOAD_BYTES
+  ) {
+    throw new Error(
+      `WebSocket maxPayload must be a finite integer between 1 and ${VERIQ_WS_MAX_ALLOWED_PAYLOAD_BYTES} bytes.`
+    );
+  }
+
+  const handshakeTimeout =
+    overrides?.handshakeTimeout ?? VERIQ_WS_DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  if (
+    typeof handshakeTimeout !== 'number' ||
+    !Number.isInteger(handshakeTimeout) ||
+    handshakeTimeout < 100 ||
+    handshakeTimeout > 60_000
+  ) {
+    throw new Error(
+      'WebSocket handshakeTimeout must be a finite integer between 100 and 60000 ms.'
+    );
+  }
+
+  return {
+    maxPayload,
+    perMessageDeflate: false,
+    skipUTF8Validation: false,
+    handshakeTimeout,
+    clientTracking: overrides?.clientTracking ?? true,
+  };
+}
+

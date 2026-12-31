@@ -115,95 +115,37 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Validate required Neon migration-test guards & preflight (zero DB connections)
-        env:
-          RAW_HISTORY_SECRET: ${{ secrets.DATABASE_URL_HISTORY }}
-          VERIQ_HISTORY_LIVE_ALLOWED_HOST: ${{ vars.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
-          VERIQ_HISTORY_LIVE_BLOCKED_HOSTS: ${{ vars.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
-          VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
-          VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
-          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
-          PGSSLMODE: 'verify-full'
-        run: |
-          set -euo pipefail
-          MISSING=""
-          for VAR_NAME in \
-            RAW_HISTORY_SECRET \
-            VERIQ_HISTORY_LIVE_ALLOWED_HOST \
-            VERIQ_HISTORY_LIVE_BLOCKED_HOSTS \
-            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID \
-            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID; do
-            if [ -z "${!VAR_NAME:-}" ]; then
-              MISSING="${MISSING} ${VAR_NAME}"
-            fi
-          done
-
-          if [ -n "$MISSING" ]; then
-            echo "::error::BLOCKED: Missing required migration-test configuration:${MISSING}. Zero database connections opened."
-            {
-              echo "### VERIQ Phase 3F History Neon Migration-Test Integration"
-              echo "- **Status:** \`BLOCKED\`"
-              echo "- **Missing guards/secrets:** \`${MISSING# }\`"
-              echo "- **Connections opened:** \`0\`"
-              echo "- **DATABASE_URL fallback:** Disabled"
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-          printf '::add-mask::%s\n' "$RAW_HISTORY_SECRET"
-
-          env \
-            -u DATABASE_URL \
-            -u ALLOW_SHARED_HISTORY_DATABASE_URL \
-            -u DATABASE_URL_READONLY \
-            -u DATABASE_URL_HISTORY \
-            -u ADMIN_DIRECT_DATABASE_URL \
-            -u VERIQ_HISTORY_LIVE_ADMIN_URL \
-            -u VERIQ_HISTORY_LIVE_BASE_URL \
-            -u RENDER_EXTERNAL_URL \
-            -u PGHOST \
-            -u PGHOSTADDR \
-            -u PGPORT \
-            -u PGUSER \
-            -u PGPASSWORD \
-            -u PGDATABASE \
-            -u PGSSLROOTCERT \
-            -u PGSSLCERT \
-            -u PGSSLKEY \
-            -u PGSERVICE \
-            -u PGSERVICEFILE \
-            VERIQ_HISTORY_LIVE_DB_URL="$RAW_HISTORY_SECRET" \
-            VERIQ_HISTORY_LIVE_TESTS=0 \
-            node --import tsx -e "
-              import { assertSafeTestDsn } from './tests/historyLiveIntegration.test.js';
-              import { redactSensitiveText } from './server/redaction.js';
-              try {
-                const url = assertSafeTestDsn(
-                  process.env.VERIQ_HISTORY_LIVE_DB_URL ?? '',
-                  'VERIQ_HISTORY_LIVE_DB_URL',
-                  false
-                );
-                console.log('Preflight PASS: role=' + (url.username || 'unknown') + ', ssl=verify-full, host_match=true, prod_blocked=true.');
-              } catch (err) {
-                console.error('Preflight BLOCKED:', redactSensitiveText(err instanceof Error ? err.message : String(err)));
-                process.exit(1);
-              }
-            "
-
       - name: Run live Phase 3F History integration tests on Neon migration-test
         if: inputs.mode == 'live-integration'
         env:
-          RAW_HISTORY_SECRET: ${{ secrets.DATABASE_URL_HISTORY }}
+          VERIQ_HISTORY_LIVE_DB_URL: ${{ secrets.DATABASE_URL_HISTORY }}
+          VERIQ_HISTORY_LIVE_ADMIN_URL: ${{ secrets.VERIQ_HISTORY_LIVE_ADMIN_URL }}
+          VERIQ_HISTORY_LIVE_TESTS: '1'
+          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
           VERIQ_HISTORY_LIVE_ALLOWED_HOST: ${{ vars.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_HISTORY_LIVE_ALLOWED_HOST || secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
           VERIQ_HISTORY_LIVE_BLOCKED_HOSTS: ${{ vars.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_HISTORY_LIVE_BLOCKED_HOSTS || secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
           VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
           VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ vars.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID || secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
-          HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
           PGSSLMODE: 'verify-full'
           NODE_ENV: 'production'
         run: |
           set -euo pipefail
-          printf '::add-mask::%s\n' "$RAW_HISTORY_SECRET"
+
+          mask_secret_lines() {
+            local val="${1:-}"
+            if [ -n "$val" ]; then
+              printf '::add-mask::%s\n' "$val"
+              while IFS= read -r _line || [ -n "$_line" ]; do
+                _line="${_line%$'\r'}"
+                if [ -n "$_line" ]; then
+                  printf '::add-mask::%s\n' "$_line"
+                fi
+              done <<< "$val"
+            fi
+          }
+
+          mask_secret_lines "${VERIQ_HISTORY_LIVE_DB_URL:-}"
+          mask_secret_lines "${VERIQ_HISTORY_LIVE_ADMIN_URL:-}"
 
           set +e
           TEST_OUTPUT="$(
@@ -213,7 +155,6 @@ jobs:
               -u DATABASE_URL_READONLY \
               -u DATABASE_URL_HISTORY \
               -u ADMIN_DIRECT_DATABASE_URL \
-              -u VERIQ_HISTORY_LIVE_ADMIN_URL \
               -u VERIQ_HISTORY_LIVE_BASE_URL \
               -u RENDER_EXTERNAL_URL \
               -u PGHOST \
@@ -227,8 +168,6 @@ jobs:
               -u PGSSLKEY \
               -u PGSERVICE \
               -u PGSERVICEFILE \
-              VERIQ_HISTORY_LIVE_DB_URL="$RAW_HISTORY_SECRET" \
-              VERIQ_HISTORY_LIVE_TESTS=1 \
               node --import tsx --test tests/historyLiveIntegration.test.ts 2>&1
           )"
           TEST_RC=$?

@@ -8,10 +8,13 @@ import {
 import {
   EXPECTED_NEON_BRANCH_ID_ENV,
   EXPECTED_NEON_PROJECT_ID_ENV,
+  FORBIDDEN_HISTORY_ADMIN_DB_ROLES,
   HISTORY_LIVE_ALLOWED_HOST_ENV,
   HISTORY_LIVE_BLOCKED_HOSTS_ENV,
+  extractPostgresDsnCredentials,
   isLoopbackHostname,
   isNeonPoolerHostname,
+  isProductionHostnameToken,
   normalizeBareHostname,
   validateLiveNeonTarget,
 } from '../server/services/neonBranchGuard.js';
@@ -32,14 +35,6 @@ export interface EnvCheckEntry {
 
 const SCRAM_SHA256_VERIFIER_RE =
   /^SCRAM-SHA-256\$[1-9][0-9]*:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/;
-const PROD_HOST_TOKEN_RE = /(?:^|[.\-_])(prod|production)(?:$|[.\-_])/i;
-const FORBIDDEN_ADMIN_ROLES = new Set([
-  'veriq_api_history',
-  'veriq_api_ro',
-  'veriq_backup_ro',
-  'veriq_crawler_rw',
-]);
-
 const PLACEHOLDER_ID_RE = /(?:change_me|placeholder|^<.*>$|^todo$|^tbd$|^example)/i;
 
 function checkNeonId(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
@@ -98,7 +93,7 @@ function checkAllowedHost(
     if (
       isLoopbackHostname(host) ||
       isNeonPoolerHostname(host) ||
-      PROD_HOST_TOKEN_RE.test(host) ||
+      isProductionHostnameToken(host) ||
       blockedHosts.has(host) ||
       !/\.neon\.tech$/i.test(host)
     ) {
@@ -123,14 +118,15 @@ function checkTlsEnvOverrides(env: NodeJS.ProcessEnv): EnvCheckStatus {
 }
 
 function checkAdminDsn(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
-  const raw = (env[key] ?? '').trim();
-  if (!raw) return 'MISSING';
+  const raw = env[key];
+  if (raw === undefined || raw === '') return 'MISSING';
+  if (!raw.trim()) return 'FAIL';
   try {
     const target = validateLiveNeonTarget({
       dsn: raw,
       dsnLabel: key,
       requireDirect: true,
-      forbiddenUsernames: FORBIDDEN_ADMIN_ROLES,
+      forbiddenUsernames: FORBIDDEN_HISTORY_ADMIN_DB_ROLES,
       env,
     });
     if (!target.username || isLoopbackHostname(target.hostname)) {
@@ -143,14 +139,10 @@ function checkAdminDsn(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
 }
 
 function checkRuntimeDsn(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
-  const raw = (env[key] ?? '').trim();
-  if (!raw) return 'MISSING';
+  const raw = env[key];
+  if (raw === undefined || raw === '') return 'MISSING';
+  if (!raw.trim()) return 'FAIL';
   try {
-    assertHistoryRuntimeDsnRole(raw, {
-      ...env,
-      NODE_ENV: 'production',
-      HISTORY_REQUIRED_DB_ROLE: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
-    });
     const target = validateLiveNeonTarget({
       dsn: raw,
       dsnLabel: key,
@@ -158,6 +150,11 @@ function checkRuntimeDsn(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
       expectedUsername: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
       forbiddenUsernames: FORBIDDEN_HISTORY_DB_ROLES,
       env,
+    });
+    assertHistoryRuntimeDsnRole(target.normalizedDsn, {
+      ...env,
+      NODE_ENV: 'production',
+      HISTORY_REQUIRED_DB_ROLE: HISTORY_DEFAULT_REQUIRED_DB_ROLE,
     });
     if (isLoopbackHostname(target.hostname)) {
       return 'FAIL';
@@ -168,35 +165,22 @@ function checkRuntimeDsn(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
   }
 }
 
-function extractCredentials(dsn: string): { user: string; password: string } | null {
-  try {
-    const parsed = new URL(dsn);
-    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') return null;
-    return {
-      user: parsed.username ? decodeURIComponent(parsed.username).trim() : '',
-      password: parsed.password ? decodeURIComponent(parsed.password) : '',
-    };
-  } catch {
-    return null;
-  }
-}
-
 function checkCredentialSeparation(env: NodeJS.ProcessEnv): EnvCheckStatus {
   const admins = [
-    (env[HISTORY_ROLE_ADMIN_DSN_ENV] ?? '').trim(),
-    (env.VERIQ_HISTORY_LIVE_ADMIN_URL ?? '').trim(),
-  ].filter(Boolean);
+    env[HISTORY_ROLE_ADMIN_DSN_ENV],
+    env.VERIQ_HISTORY_LIVE_ADMIN_URL,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
   const runtimes = [
-    (env.DATABASE_URL_HISTORY ?? '').trim(),
-    (env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim(),
-  ].filter(Boolean);
+    env.DATABASE_URL_HISTORY,
+    env.VERIQ_HISTORY_LIVE_DB_URL,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 
   if (admins.length === 0 && runtimes.length === 0) return 'MISSING';
   for (const admin of admins) {
-    const adminCreds = extractCredentials(admin);
+    const adminCreds = extractPostgresDsnCredentials(admin);
     for (const rt of runtimes) {
       if (admin === rt) return 'FAIL';
-      const rtCreds = extractCredentials(rt);
+      const rtCreds = extractPostgresDsnCredentials(rt);
       if (adminCreds && rtCreds) {
         if (adminCreds.user && rtCreds.user && adminCreds.user === rtCreds.user) return 'FAIL';
         if (adminCreds.password && rtCreds.password && adminCreds.password === rtCreds.password) {

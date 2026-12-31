@@ -30,6 +30,17 @@ import {
 
 export { generateOpaqueSessionToken, hashSessionToken, isValidSessionTokenFormat };
 
+const historySessionQueues = new Map<string, Promise<void>>();
+
+function runPerSession<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+  const run = (historySessionQueues.get(sessionId) ?? Promise.resolve()).then(task);
+  const tail: Promise<void> = run.then(() => {}, () => {}).then(() => {
+    if (historySessionQueues.get(sessionId) === tail) historySessionQueues.delete(sessionId);
+  });
+  historySessionQueues.set(sessionId, tail);
+  return run;
+}
+
 export type HistoryBackend = 'postgres' | 'sqlite';
 
 export const HISTORY_DEFAULT_TTL_DAYS = 30;
@@ -1446,7 +1457,7 @@ export class HistoryPostgresStore implements HistoryStore {
     await this.verifyRuntimeRoleSafety(adapter);
     const { entry, payloadJson } = normalized;
 
-    return adapter.transaction(async (client) => {
+    return runPerSession(sessionId, () => adapter.transaction(async (client) => {
       // Serialize concurrent upserts & cap enforcement per session without blocking other sessions
       await client.query(
         "SELECT pg_advisory_xact_lock(hashtextextended('veriq_history_session:' || $1::text, 0));",
@@ -1512,7 +1523,7 @@ export class HistoryPostgresStore implements HistoryStore {
       return listRes.rows
         .map((r) => mapRowToHistoryEntry(r as Record<string, unknown>))
         .filter((item): item is HistoryEntry => item !== null);
-    });
+    }));
   }
 
   public async importEntries(
