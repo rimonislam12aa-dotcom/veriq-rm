@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { HistoryEntry, Language } from '../types/veriq';
 import type { CurrentSessionInfoResponse } from '../utils/veriqAdapter';
+import type { PublicUserSummary } from '../utils/userApiKeysApi';
+import type { AuthFormMode, AuthStatus } from '../utils/userAuthState';
 import { ApiKeysPanel } from './ApiKeysPanel';
 
 export interface VeriqUserPrefs {
@@ -24,10 +26,14 @@ interface ProfileSheetProps {
   threadCount?: number;
   sessionInfo?: CurrentSessionInfoResponse | null;
   sessionBusy?: boolean;
+  authStatus?: AuthStatus;
+  authUser?: PublicUserSummary | null;
   onRefreshSession?: () => void;
   onRenewSession?: () => void;
   onRotateSession?: () => void;
   onRevokeSession?: () => void;
+  onOpenAuth?: (mode: AuthFormMode) => void;
+  onOpenAccount?: () => void;
   onClose: () => void;
   onChangeLanguage: (lang: Language) => void;
   onUpdatePrefs: (patch: Partial<VeriqUserPrefs>) => void;
@@ -48,10 +54,14 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
   threadCount = 0,
   sessionInfo = null,
   sessionBusy = false,
+  authStatus = 'unauthenticated',
+  authUser = null,
   onRefreshSession,
   onRenewSession,
   onRotateSession,
   onRevokeSession,
+  onOpenAuth,
+  onOpenAccount,
   onClose,
   onChangeLanguage,
   onUpdatePrefs,
@@ -202,8 +212,13 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
     onRevokeSession?.();
   };
 
-  const displayName = prefs.name.trim() || (isBn ? 'আপনার প্রোফাইল' : 'Your profile');
-  const displaySub = prefs.email?.trim() || (isBn ? 'ইমেইল যোগ করা হয়নি' : 'No email added');
+  const isAuthenticated = authStatus === 'authenticated' && Boolean(authUser);
+  const displayName = isAuthenticated && authUser
+    ? authUser.displayName
+    : prefs.name.trim() || (isBn ? 'আপনার প্রোফাইল' : 'Your profile');
+  const displaySub = isAuthenticated && authUser
+    ? authUser.email
+    : prefs.email?.trim() || (isBn ? 'সাইন ইন করা নেই' : 'Not signed in');
   const totalSavedCount = threadCount + history.length;
 
   const formatIso = (raw?: string) => {
@@ -290,13 +305,49 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
                   <small>{displaySub}</small>
                 </div>
               </div>
-              <button
-                type="button"
-                className="veriq-manage"
-                onClick={() => setPanel('info')}
-              >
-                {isBn ? 'VERIQ অ্যাকাউন্ট ম্যানেজ করুন' : 'Manage your VERIQ account'}
-              </button>
+              {isAuthenticated && onOpenAccount ? (
+                <button
+                  type="button"
+                  className="veriq-manage"
+                  onClick={() => {
+                    onClose();
+                    onOpenAccount();
+                  }}
+                >
+                  {isBn ? 'অ্যাকাউন্ট ড্যাশবোর্ড খুলুন' : 'Open account dashboard'}
+                </button>
+              ) : onOpenAuth ? (
+                <div className="mt-4 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    className="min-h-[42px] rounded-full bg-white px-3 text-[13.5px] font-bold text-black hover:opacity-90 whitespace-nowrap"
+                    onClick={() => {
+                      onClose();
+                      onOpenAuth('login');
+                    }}
+                  >
+                    {isBn ? 'সাইন ইন' : 'Sign in'}
+                  </button>
+                  <button
+                    type="button"
+                    className="min-h-[42px] rounded-full bg-[#262626] px-3 text-[13.5px] font-semibold text-white hover:bg-[#333] whitespace-nowrap"
+                    onClick={() => {
+                      onClose();
+                      onOpenAuth('register');
+                    }}
+                  >
+                    {isBn ? 'রেজিস্টার' : 'Register'}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="veriq-manage"
+                  onClick={() => setPanel('info')}
+                >
+                  {isBn ? 'VERIQ অ্যাকাউন্ট ম্যানেজ করুন' : 'Manage your VERIQ account'}
+                </button>
+              )}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -307,6 +358,18 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
             </div>
 
             <div className="veriq-gcard">
+              <button
+                type="button"
+                className="veriq-set item"
+                onClick={() => setPanel('info')}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="8" r="4" />
+                  <path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6" />
+                </svg>
+                <span>{isBn ? 'ব্রাউজার প্রোফাইল তথ্য' : 'Local profile info'}</span>
+              </button>
+
               <label className="veriq-set item">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <circle cx="12" cy="12" r="9" />
@@ -444,8 +507,8 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
             </div>
             <p className="veriq-note">
               {isBn
-                ? 'এখনো কোনো লগ-ইন নেই। নাম, ইমেইল, পেশা ও ছবি শুধু এই ডিভাইসের ব্রাউজারে থাকে এবং AI-কে পাঠানো হয় না।'
-                : 'There is no account sign-in yet. Your name, email, profession and photo stay in this browser only and are never sent to the AI.'}
+                ? 'এই নাম, ইমেইল, পেশা ও ছবি শুধু এই ডিভাইসের ব্রাউজারে থাকে এবং AI-কে পাঠানো হয় না। সার্ভার-সংরক্ষিত VERIQ অ্যাকাউন্ট আলাদাভাবে “অ্যাকাউন্ট ড্যাশবোর্ড” থেকে পরিচালিত হয়।'
+                : 'These local name, email, profession, and photo fields stay in this browser only and are never sent to the AI. Server-backed VERIQ accounts are managed separately via Sign in / Account Dashboard.'}
             </p>
           </div>
         )}
@@ -628,8 +691,8 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({
 
             <p className="veriq-note">
               {isBn
-                ? 'এই অ্যাপে পাসওয়ার্ড বা অ্যাকাউন্ট লগইন নেই। নিরাপদ HttpOnly কুকি ভিত্তিক বেনামি সেশন দিয়ে শুধু এই ব্রাউজারের কথোপকথন ও ইতিহাস আলাদাভাবে সংরক্ষিত থাকে।'
-                : 'No password account login is configured on the backend. History and threads are isolated per browser via a secure HttpOnly anonymous session cookie.'}
+                ? 'এটি বেনামি অনুসন্ধান ও ইতিহাস সেশন (HttpOnly কুকি)। আপনার নিবন্ধিত VERIQ অ্যাকাউন্ট সেশন ও অর্গানাইজেশন অনুমতি “অ্যাকাউন্ট ড্যাশবোর্ড”-এ আলাদাভাবে পরিচালিত হয়।'
+                : 'This manages your anonymous search and history session cookie. Registered VERIQ account sessions and organization permissions are managed separately in Account Dashboard.'}
             </p>
           </div>
         )}
