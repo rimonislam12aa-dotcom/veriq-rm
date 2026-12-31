@@ -206,6 +206,21 @@ export function classifyError(err: unknown, uiLanguage: Language = 'en'): ApiErr
     });
   }
 
+  // Control-plane PostgreSQL role identity mismatch (avoid circular import from userIdentityStore)
+  if (
+    err instanceof Error &&
+    err.name === 'ControlPlaneRoleError' &&
+    (err as { code?: unknown }).code === 'CONTROL_PLANE_ROLE_INVALID'
+  ) {
+    const message =
+      uiLanguage === 'bn'
+        ? 'কন্ট্রোল-প্লেন ডেটাবেজ রোল যাচাইকরণ ব্যর্থ হয়েছে।'
+        : 'Control-plane database role verification failed.';
+    return new ServiceUnavailableError(message, {
+      code: 'CONTROL_PLANE_ROLE_INVALID',
+    });
+  }
+
   // Job lifecycle & conflict errors
   if (err instanceof JobConflictError) {
     return new ConflictError(err.message, { code: err.code || 'JOB_CONFLICT' });

@@ -1,14 +1,24 @@
 import express, { type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
+import { logStructured } from '../../logger.js';
+import { DatabaseNotConfiguredError } from '../../phase2Db.js';
 import { API_SCOPES, type ApiEnvironment } from './apiAuth.js';
-import { AuthenticationError, NotFoundError, ValidationError } from './apiError.js';
+import {
+  AuthenticationError,
+  classifyError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from './apiError.js';
 import { sendError, sendSuccess } from './apiResponse.js';
 import { MAX_ROTATION_GRACE_SEC } from './apiTenantStore.js';
+import { getRequestContext } from './requestContext.js';
 import {
   assertNoUntrustedOwnershipClaims,
   type OrganizationMembershipService,
 } from '../organizationMembershipService.js';
 import {
+  getAuthFailureStage,
   resolveClientIp,
   type UserAuthService,
 } from '../userAuthService.js';
@@ -118,6 +128,62 @@ export interface CreateUserAuthRouterOptions {
   authService: UserAuthService;
 }
 
+const SAFE_PG_OR_NET_CODE_RE =
+  /^(?:[0-9A-Z]{5}|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED)$/;
+
+function extractSafeDiagnosticCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const rawCode = (err as { code?: unknown }).code;
+  if (typeof rawCode !== 'string') return undefined;
+  const trimmed = rawCode.trim();
+  return SAFE_PG_OR_NET_CODE_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function resolveSafeAuthFailureStage(err: unknown, fallbackStage: string): string {
+  if (err instanceof DatabaseNotConfiguredError) {
+    return 'db_connect';
+  }
+  if (
+    err instanceof Error &&
+    err.name === 'ControlPlaneRoleError' &&
+    (err as { code?: unknown }).code === 'CONTROL_PLANE_ROLE_INVALID'
+  ) {
+    return 'role_check';
+  }
+  return getAuthFailureStage(err) ?? fallbackStage;
+}
+
+function logAuthFailure(
+  event: 'auth.register.failed' | 'auth.login.failed',
+  req: Request,
+  err: unknown,
+  authService: UserAuthService,
+  fallbackStage: string
+): void {
+  const apiError = classifyError(err);
+  const stage = resolveSafeAuthFailureStage(err, fallbackStage);
+  const pgCode = extractSafeDiagnosticCode(err);
+  const reqCtx = getRequestContext(req);
+  const correlationId = reqCtx?.correlationId;
+  const storageBackend = authService.store?.backend ?? 'unknown';
+  const level = apiError.statusCode >= 500 ? 'error' : 'warn';
+  const message =
+    event === 'auth.register.failed'
+      ? 'User registration failed.'
+      : 'User login failed.';
+
+  logStructured(level, event, message, {
+    context: {
+      stage,
+      errorCode: apiError.code,
+      statusCode: apiError.statusCode,
+      ...(pgCode ? { pgCode } : {}),
+      storageBackend,
+      ...(correlationId ? { correlationId } : {}),
+    },
+  });
+}
+
 /**
  * End-user authentication router (`/api/auth/*`).
  * Strictly separate from `/api/admin/auth/*` (crawler_admin JWT) and anonymous `/api/sessions/*`.
@@ -131,52 +197,82 @@ export function createUserAuthRouter(options: CreateUserAuthRouterOptions): Rout
     next();
   });
 
-  router.post('/register', authService.requireCsrf, async (req: Request, res: Response) => {
-    try {
-      assertNoUntrustedOwnershipClaims(req.body);
-      const parsed = RegisterUserSchema.parse(req.body ?? {});
-      const result = await authService.registerUser({
-        email: parsed.email,
-        password: parsed.password,
-        displayName: parsed.displayName,
-        clientIp: resolveClientIp(req),
-      });
-      authService.setSessionCookie(req, res, result.rawToken, result.maxAgeSec);
-      sendSuccess(
-        res,
-        {
-          user: result.user,
-          session: result.session,
-        },
-        { req, statusCode: 201 }
-      );
-    } catch (err) {
-      sendError(res, err, { req });
-    }
-  });
+  const requireAuthCsrfWithLogging =
+    (event: 'auth.register.failed' | 'auth.login.failed') =>
+    (req: Request, res: Response, next: express.NextFunction): void => {
+      if (!authService.verifyCsrfRequest(req)) {
+        const csrfError = new ForbiddenError('Request failed CSRF origin validation.', {
+          code: 'CSRF_VALIDATION_FAILED',
+        });
+        logAuthFailure(event, req, csrfError, authService, 'csrf');
+        sendError(res, csrfError, { req });
+        return;
+      }
+      next();
+    };
 
-  router.post('/login', authService.requireCsrf, async (req: Request, res: Response) => {
-    try {
-      assertNoUntrustedOwnershipClaims(req.body);
-      const parsed = LoginUserSchema.parse(req.body ?? {});
-      const result = await authService.loginUser({
-        email: parsed.email,
-        password: parsed.password,
-        clientIp: resolveClientIp(req),
-      });
-      authService.setSessionCookie(req, res, result.rawToken, result.maxAgeSec);
-      sendSuccess(
-        res,
-        {
-          user: result.user,
-          session: result.session,
-        },
-        { req, statusCode: 200 }
-      );
-    } catch (err) {
-      sendError(res, err, { req });
+  router.post(
+    '/register',
+    requireAuthCsrfWithLogging('auth.register.failed'),
+    async (req: Request, res: Response) => {
+      let currentStage = 'validation';
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = RegisterUserSchema.parse(req.body ?? {});
+        currentStage = 'unknown';
+        const result = await authService.registerUser({
+          email: parsed.email,
+          password: parsed.password,
+          displayName: parsed.displayName,
+          clientIp: resolveClientIp(req),
+        });
+        currentStage = 'cookie';
+        authService.setSessionCookie(req, res, result.rawToken, result.maxAgeSec);
+        sendSuccess(
+          res,
+          {
+            user: result.user,
+            session: result.session,
+          },
+          { req, statusCode: 201 }
+        );
+      } catch (err) {
+        logAuthFailure('auth.register.failed', req, err, authService, currentStage);
+        sendError(res, err, { req });
+      }
     }
-  });
+  );
+
+  router.post(
+    '/login',
+    requireAuthCsrfWithLogging('auth.login.failed'),
+    async (req: Request, res: Response) => {
+      let currentStage = 'validation';
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = LoginUserSchema.parse(req.body ?? {});
+        currentStage = 'unknown';
+        const result = await authService.loginUser({
+          email: parsed.email,
+          password: parsed.password,
+          clientIp: resolveClientIp(req),
+        });
+        currentStage = 'cookie';
+        authService.setSessionCookie(req, res, result.rawToken, result.maxAgeSec);
+        sendSuccess(
+          res,
+          {
+            user: result.user,
+            session: result.session,
+          },
+          { req, statusCode: 200 }
+        );
+      } catch (err) {
+        logAuthFailure('auth.login.failed', req, err, authService, currentStage);
+        sendError(res, err, { req });
+      }
+    }
+  );
 
   router.post('/logout', authService.requireCsrf, async (req: Request, res: Response) => {
     try {
