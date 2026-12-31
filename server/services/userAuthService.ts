@@ -9,13 +9,17 @@ import {
   validateHostHeaderValue,
   createRateLimiter,
 } from '../security.js';
+import { logStructured } from '../logger.js';
+import { getSanitizedPgDiagnostics } from '../postgresAdapter.js';
 import {
   AuthenticationError,
+  classifyError,
   ForbiddenError,
   RateLimitError,
   ValidationError,
 } from './api/apiError.js';
 import { sendError } from './api/apiResponse.js';
+import { getRequestContext } from './api/requestContext.js';
 import {
   generateSecureSessionToken,
   hashSessionToken,
@@ -1330,6 +1334,29 @@ export class UserAuthService {
       };
       next();
     } catch (err) {
+      const apiError = classifyError(err);
+      const pgDiag = getSanitizedPgDiagnostics(err);
+      const rawEndpoint = `${req.baseUrl || ''}${req.path || ''}`.split('?')[0] || '/api';
+      const safeEndpoint = rawEndpoint.replace(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
+        ':id'
+      );
+      const correlationId = getRequestContext(req)?.correlationId;
+      logStructured(apiError.statusCode >= 500 ? 'error' : 'warn', 'account.auth.middleware_failed', 'User authentication middleware failed.', {
+        context: {
+          endpoint: safeEndpoint,
+          method: req.method,
+          stage: 'session_validate',
+          errorCode: apiError.code,
+          statusCode: apiError.statusCode,
+          ...(pgDiag.code ? { pgCode: pgDiag.code } : {}),
+          ...(pgDiag.constraint ? { constraint: pgDiag.constraint } : {}),
+          ...(pgDiag.table ? { table: pgDiag.table } : {}),
+          ...(pgDiag.detail ? { pgDetail: pgDiag.detail } : {}),
+          storageBackend: this.store.backend,
+          ...(correlationId ? { correlationId } : {}),
+        },
+      });
       sendError(res, err, { req });
     }
   };

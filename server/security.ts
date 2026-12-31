@@ -390,6 +390,7 @@ export function createCorsAndSecurityMiddleware(
       'Origin',
       'Cache-Control',
       'X-VERIQ-Client',
+      'X-VERIQ-Correlation-Id',
     ],
     exposedHeaders: [
       'X-VERIQ-Cache',
@@ -405,6 +406,7 @@ export function createCorsAndSecurityMiddleware(
       'X-VERIQ-RateLimit-Limit',
       'X-VERIQ-RateLimit-Remaining',
       'X-VERIQ-RateLimit-Reset',
+      'X-VERIQ-Correlation-Id',
       'Retry-After',
     ],
     maxAge: 86400,

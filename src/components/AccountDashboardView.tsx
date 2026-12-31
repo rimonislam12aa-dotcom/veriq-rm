@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Building2,
   ChevronDown,
@@ -17,6 +17,7 @@ import {
   listMyOrgConsumers,
   listMyOrganizations,
   listMySessions,
+  logDashboardDiagnosticFailure,
   logoutEndUser,
   revokeMySession,
   revokeOtherMySessions,
@@ -37,6 +38,7 @@ import {
   getRoleLabel,
   isUnauthenticatedError,
   mapAuthErrorMessage,
+  mapDashboardSectionErrorMessage,
   validateDisplayNameInput,
 } from '../utils/userAuthState';
 
@@ -50,6 +52,137 @@ export interface AccountDashboardViewProps {
   onSessionExpired: (message: string) => void;
   onBack: () => void;
   onToast: (message: string) => void;
+  /** Optional initial section state override (primarily for deterministic snapshot/UI rendering tests). */
+  initialDashboardState?: Partial<DashboardLoadState>;
+}
+
+export interface DashboardLoadState {
+  user: PublicUserSummary | null;
+  session: PublicUserSessionSummary | null;
+  organizations: UserOrganizationMembershipItem[];
+  sessions: PublicUserSessionListItem[];
+  organizationsLoaded: boolean;
+  sessionsLoaded: boolean;
+  accountError: string | null;
+  organizationsError: string | null;
+  sessionsError: string | null;
+  sessionExpiredMessage: string | null;
+}
+
+export interface DashboardSectionLoaders {
+  getMyAccount: typeof getMyAccount;
+  listMyOrganizations: typeof listMyOrganizations;
+  listMySessions: typeof listMySessions;
+}
+
+export async function loadDashboardSections(
+  previousState: Pick<
+    DashboardLoadState,
+    'user' | 'session' | 'organizations' | 'sessions' | 'organizationsLoaded' | 'sessionsLoaded'
+  >,
+  uiLanguage: Language,
+  loaders: DashboardSectionLoaders = {
+    getMyAccount,
+    listMyOrganizations,
+    listMySessions,
+  },
+  logFailure: typeof logDashboardDiagnosticFailure = logDashboardDiagnosticFailure
+): Promise<DashboardLoadState> {
+  const [accountResult, organizationsResult, sessionsResult] = await Promise.allSettled([
+    loaders.getMyAccount(),
+    loaders.listMyOrganizations(),
+    loaders.listMySessions(),
+  ]);
+
+  let sessionExpiredMessage: string | null = null;
+  if (accountResult.status === 'rejected') {
+    logFailure('/api/me', accountResult.reason);
+    if (isUnauthenticatedError(accountResult.reason)) {
+      sessionExpiredMessage = mapAuthErrorMessage(accountResult.reason, uiLanguage);
+    }
+  }
+  if (organizationsResult.status === 'rejected') {
+    logFailure('/api/me/organizations', organizationsResult.reason);
+    if (!sessionExpiredMessage && isUnauthenticatedError(organizationsResult.reason)) {
+      sessionExpiredMessage = mapAuthErrorMessage(organizationsResult.reason, uiLanguage);
+    }
+  }
+  if (sessionsResult.status === 'rejected') {
+    logFailure('/api/me/sessions', sessionsResult.reason);
+    if (!sessionExpiredMessage && isUnauthenticatedError(sessionsResult.reason)) {
+      sessionExpiredMessage = mapAuthErrorMessage(sessionsResult.reason, uiLanguage);
+    }
+  }
+
+  if (sessionExpiredMessage) {
+    return {
+      user: previousState.user,
+      session: previousState.session,
+      organizations: previousState.organizations,
+      sessions: previousState.sessions,
+      organizationsLoaded: previousState.organizationsLoaded,
+      sessionsLoaded: previousState.sessionsLoaded,
+      accountError: null,
+      organizationsError: null,
+      sessionsError: null,
+      sessionExpiredMessage,
+    };
+  }
+
+  let nextUser = previousState.user;
+  let nextSession = previousState.session;
+  let accountError: string | null = null;
+  if (accountResult.status === 'fulfilled') {
+    nextUser = accountResult.value.user;
+    nextSession = accountResult.value.session ?? previousState.session;
+  } else {
+    accountError = mapDashboardSectionErrorMessage('account', accountResult.reason, uiLanguage);
+  }
+
+  let nextOrganizations = previousState.organizations;
+  let nextOrganizationsLoaded = previousState.organizationsLoaded;
+  let organizationsError: string | null = null;
+  if (organizationsResult.status === 'fulfilled') {
+    nextOrganizations = Array.isArray(organizationsResult.value?.organizations)
+      ? organizationsResult.value.organizations
+      : [];
+    nextOrganizationsLoaded = true;
+  } else {
+    organizationsError = mapDashboardSectionErrorMessage(
+      'organizations',
+      organizationsResult.reason,
+      uiLanguage
+    );
+  }
+
+  let nextSessions = previousState.sessions;
+  let nextSessionsLoaded = previousState.sessionsLoaded;
+  let sessionsError: string | null = null;
+  if (sessionsResult.status === 'fulfilled') {
+    nextSessions = Array.isArray(sessionsResult.value?.sessions)
+      ? sessionsResult.value.sessions
+      : [];
+    nextSessionsLoaded = true;
+  } else {
+    sessionsError = mapDashboardSectionErrorMessage(
+      'sessions',
+      sessionsResult.reason,
+      uiLanguage
+    );
+  }
+
+  return {
+    user: nextUser,
+    session: nextSession,
+    organizations: nextOrganizations,
+    sessions: nextSessions,
+    organizationsLoaded: nextOrganizationsLoaded,
+    sessionsLoaded: nextSessionsLoaded,
+    accountError,
+    organizationsError,
+    sessionsError,
+    sessionExpiredMessage: null,
+  };
 }
 
 interface OrgReadPreviewState {
@@ -63,7 +196,11 @@ interface OrgReadPreviewState {
 function formatDateTime(iso: string | null | undefined, isBn: boolean): string {
   if (!iso) return isBn ? 'নেই' : 'None';
   try {
-    return new Date(iso).toLocaleString(isBn ? 'bn-BD' : 'en-GB', {
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) {
+      return iso;
+    }
+    return parsed.toLocaleString(isBn ? 'bn-BD' : 'en-GB', {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
@@ -85,14 +222,52 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
   onSessionExpired,
   onBack,
   onToast,
+  initialDashboardState,
 }) => {
   const isBn = uiLanguage === 'bn';
+  const hasInitialSnapshot = Boolean(initialDashboardState);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!hasInitialSnapshot);
   const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [organizations, setOrganizations] = useState<UserOrganizationMembershipItem[]>([]);
-  const [sessions, setSessions] = useState<PublicUserSessionListItem[]>([]);
+  const [accountError, setAccountError] = useState<string | null>(
+    initialDashboardState?.accountError ?? null
+  );
+  const [organizationsError, setOrganizationsError] = useState<string | null>(
+    initialDashboardState?.organizationsError ?? null
+  );
+  const [sessionsError, setSessionsError] = useState<string | null>(
+    initialDashboardState?.sessionsError ?? null
+  );
+  const [organizations, setOrganizations] = useState<UserOrganizationMembershipItem[]>(
+    initialDashboardState?.organizations ?? []
+  );
+  const [sessions, setSessions] = useState<PublicUserSessionListItem[]>(
+    initialDashboardState?.sessions ?? []
+  );
+  const [organizationsLoaded, setOrganizationsLoaded] = useState(
+    initialDashboardState?.organizationsLoaded ?? false
+  );
+  const [sessionsLoaded, setSessionsLoaded] = useState(
+    initialDashboardState?.sessionsLoaded ?? false
+  );
+
+  const snapshotRef = useRef({
+    user,
+    session,
+    organizations: initialDashboardState?.organizations ?? ([] as UserOrganizationMembershipItem[]),
+    sessions: initialDashboardState?.sessions ?? ([] as PublicUserSessionListItem[]),
+    organizationsLoaded: initialDashboardState?.organizationsLoaded ?? false,
+    sessionsLoaded: initialDashboardState?.sessionsLoaded ?? false,
+  });
+  snapshotRef.current = {
+    user,
+    session,
+    organizations,
+    sessions,
+    organizationsLoaded,
+    sessionsLoaded,
+  };
+  const requestSeqRef = useRef(0);
 
   // Profile edit state
   const [displayNameDraft, setDisplayNameDraft] = useState(user.displayName);
@@ -119,7 +294,10 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
   }, [user.displayName]);
 
   const handleApiError = useCallback(
-    (err: unknown, fallbackSetter: (msg: string | null) => void) => {
+    (err: unknown, fallbackSetter: (msg: string | null) => void, endpoint?: string) => {
+      if (endpoint) {
+        logDashboardDiagnosticFailure(endpoint, err);
+      }
       if (isUnauthenticatedError(err)) {
         onSessionExpired(mapAuthErrorMessage(err, uiLanguage));
         return;
@@ -131,35 +309,50 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
 
   const loadDashboardData = useCallback(
     async (isManualRefresh = false) => {
+      const requestSeq = ++requestSeqRef.current;
       if (isManualRefresh) {
         setRefreshing(true);
       } else {
         setLoading(true);
       }
-      setLoadError(null);
+
       try {
-        const [accountRes, orgRes, sessionsRes] = await Promise.all([
-          getMyAccount(),
-          listMyOrganizations(),
-          listMySessions(),
-        ]);
-        onUserUpdated(accountRes.user);
-        onSessionUpdated(accountRes.session);
-        setOrganizations(orgRes.organizations);
-        setSessions(sessionsRes.sessions);
-      } catch (err: unknown) {
-        handleApiError(err, setLoadError);
+        const nextState = await loadDashboardSections(snapshotRef.current, uiLanguage);
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
+        if (nextState.sessionExpiredMessage) {
+          onSessionExpired(nextState.sessionExpiredMessage);
+          return;
+        }
+        if (nextState.user && !nextState.accountError) {
+          onUserUpdated(nextState.user);
+        }
+        if (nextState.session && !nextState.accountError) {
+          onSessionUpdated(nextState.session);
+        }
+        setAccountError(nextState.accountError);
+        setOrganizationsError(nextState.organizationsError);
+        setSessionsError(nextState.sessionsError);
+        setOrganizations(nextState.organizations);
+        setSessions(nextState.sessions);
+        setOrganizationsLoaded(nextState.organizationsLoaded);
+        setSessionsLoaded(nextState.sessionsLoaded);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (requestSeq === requestSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [handleApiError, onSessionUpdated, onUserUpdated]
+    [onSessionExpired, onSessionUpdated, onUserUpdated, uiLanguage]
   );
 
   useEffect(() => {
-    void loadDashboardData(false);
-  }, [loadDashboardData]);
+    if (!hasInitialSnapshot) {
+      void loadDashboardData(false);
+    }
+  }, [hasInitialSnapshot, loadDashboardData]);
 
   const handleCopyUserId = async () => {
     try {
@@ -194,7 +387,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       onUserUpdated(updated.user);
       setProfileSuccess(isBn ? 'প্রোফাইল আপডেট হয়েছে।' : 'Display name updated.');
     } catch (err: unknown) {
-      handleApiError(err, setProfileError);
+      handleApiError(err, setProfileError, '/api/me/profile');
     } finally {
       setProfileSaving(false);
     }
@@ -212,13 +405,15 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       onSessionUpdated(rotated.session);
       const refreshed = await listMySessions();
       setSessions(refreshed.sessions);
+      setSessionsLoaded(true);
+      setSessionsError(null);
       setSessionMessage(
         isBn
           ? 'বর্তমান সেশন টোকেন সফলভাবে রোটেট করা হয়েছে।'
           : 'Current session token rotated.'
       );
     } catch (err: unknown) {
-      handleApiError(err, setSessionError);
+      handleApiError(err, setSessionError, '/api/me/sessions/rotate');
     } finally {
       setSessionBusy(false);
     }
@@ -238,13 +433,15 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       const outcome = await revokeOtherMySessions();
       const refreshed = await listMySessions();
       setSessions(refreshed.sessions);
+      setSessionsLoaded(true);
+      setSessionsError(null);
       setSessionMessage(
         isBn
           ? `অন্যান্য ${outcome.revokedCount.toLocaleString('bn-BD')}টি সেশন বাতিল হয়েছে।`
           : `Revoked ${outcome.revokedCount} other session${outcome.revokedCount === 1 ? '' : 's'}.`
       );
     } catch (err: unknown) {
-      handleApiError(err, setSessionError);
+      handleApiError(err, setSessionError, '/api/me/sessions/revoke-others');
     } finally {
       setSessionBusy(false);
     }
@@ -268,9 +465,11 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       }
       const refreshed = await listMySessions();
       setSessions(refreshed.sessions);
+      setSessionsLoaded(true);
+      setSessionsError(null);
       setSessionMessage(isBn ? 'নির্বাচিত সেশন বাতিল হয়েছে।' : 'Selected session revoked.');
     } catch (err: unknown) {
-      handleApiError(err, setSessionError);
+      handleApiError(err, setSessionError, '/api/me/sessions/:sessionId/revoke');
     } finally {
       setSessionBusy(false);
     }
@@ -302,37 +501,44 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       },
     }));
 
-    try {
-      const [consumersRes, keysRes] = await Promise.all([
-        canReadConsumers ? listMyOrgConsumers(orgId) : Promise.resolve({ consumers: [] }),
-        canListKeys ? listMyOrgApiKeys(orgId) : Promise.resolve({ apiKeys: [] }),
-      ]);
-      setOrgPreviews((prev) => ({
-        ...prev,
-        [orgId]: {
-          loading: false,
-          error: null,
-          loaded: true,
-          consumers: consumersRes.consumers,
-          apiKeys: keysRes.apiKeys,
-        },
-      }));
-    } catch (err: unknown) {
-      if (isUnauthenticatedError(err)) {
-        onSessionExpired(mapAuthErrorMessage(err, uiLanguage));
-        return;
-      }
-      setOrgPreviews((prev) => ({
-        ...prev,
-        [orgId]: {
-          loading: false,
-          error: mapAuthErrorMessage(err, uiLanguage),
-          loaded: false,
-          consumers: [],
-          apiKeys: [],
-        },
-      }));
+    const [consumersRes, keysRes] = await Promise.allSettled([
+      canReadConsumers ? listMyOrgConsumers(orgId) : Promise.resolve({ consumers: [] }),
+      canListKeys ? listMyOrgApiKeys(orgId) : Promise.resolve({ apiKeys: [] }),
+    ]);
+
+    if (
+      (consumersRes.status === 'rejected' && isUnauthenticatedError(consumersRes.reason)) ||
+      (keysRes.status === 'rejected' && isUnauthenticatedError(keysRes.reason))
+    ) {
+      const unauthErr =
+        consumersRes.status === 'rejected' && isUnauthenticatedError(consumersRes.reason)
+          ? consumersRes.reason
+          : (keysRes as PromiseRejectedResult).reason;
+      logDashboardDiagnosticFailure('/api/me/organizations', unauthErr);
+      onSessionExpired(mapAuthErrorMessage(unauthErr, uiLanguage));
+      return;
     }
+
+    const previewErrors: string[] = [];
+    if (consumersRes.status === 'rejected') {
+      logDashboardDiagnosticFailure('/api/me/organizations/:organizationId/consumers', consumersRes.reason);
+      previewErrors.push(mapAuthErrorMessage(consumersRes.reason, uiLanguage));
+    }
+    if (keysRes.status === 'rejected') {
+      logDashboardDiagnosticFailure('/api/me/organizations/:organizationId/api-keys', keysRes.reason);
+      previewErrors.push(mapAuthErrorMessage(keysRes.reason, uiLanguage));
+    }
+
+    setOrgPreviews((prev) => ({
+      ...prev,
+      [orgId]: {
+        loading: false,
+        error: previewErrors.length > 0 ? previewErrors.join(' ') : null,
+        loaded: consumersRes.status === 'fulfilled' || keysRes.status === 'fulfilled',
+        consumers: consumersRes.status === 'fulfilled' ? consumersRes.value.consumers : [],
+        apiKeys: keysRes.status === 'fulfilled' ? keysRes.value.apiKeys : [],
+      },
+    }));
   };
 
   const handleLogout = async () => {
@@ -383,12 +589,13 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
         </button>
       </div>
 
-      {loadError && (
+      {accountError && (
         <div
           role="alert"
+          data-section-error="account"
           className="rounded-xl border border-red-400/50 bg-red-950/35 px-3.5 py-2.5 text-[13px] text-red-100"
         >
-          {loadError}
+          {accountError}
         </div>
       )}
 
@@ -431,7 +638,9 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           <div className="veriq-session-kv items-center">
             <span>{isBn ? 'সদস্যপদ' : 'Organizations'}</span>
             <strong className="tabular-nums">
-              {loading ? '—' : organizations.length.toLocaleString(isBn ? 'bn-BD' : 'en')}
+              {loading || (organizationsError && !organizationsLoaded)
+                ? '—'
+                : organizations.length.toLocaleString(isBn ? 'bn-BD' : 'en')}
             </strong>
           </div>
           <div className="veriq-session-kv items-center">
@@ -538,12 +747,22 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
               {isBn ? 'অর্গানাইজেশন ও রোল' : 'Organization Memberships'}
             </h2>
           </div>
-          {!loading && (
+          {!loading && !(organizationsError && !organizationsLoaded) && (
             <span className="tabular-nums text-[12px] text-[#9a9a9a]">
               {organizations.length.toLocaleString(isBn ? 'bn-BD' : 'en')}
             </span>
           )}
         </div>
+
+        {organizationsError && (
+          <div
+            role="alert"
+            data-section-error="organizations"
+            className="rounded-lg border border-red-400/50 bg-red-950/35 px-3 py-2 text-[12.5px] text-red-100"
+          >
+            {organizationsError}
+          </div>
+        )}
 
         {loading ? (
           <div className="space-y-2 py-2" aria-busy="true">
@@ -551,11 +770,13 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
             <div className="h-4 w-1/2 rounded bg-white/10" />
           </div>
         ) : organizations.length === 0 ? (
-          <div className="border-t border-[#2a2a2a] pt-3 text-[13px] leading-relaxed text-[#bdbdbd]">
-            {isBn
-              ? 'আপনি এখনো কোনো অর্গানাইজেশনের সদস্য নন। অর্গানাইজেশন অ্যাডমিন সদস্যপদ দিলে এখানে আপনার রোল এবং অনুমতি দেখা যাবে।'
-              : 'You do not belong to any organization yet. When an administrator assigns a membership, your organization role and backend permissions will appear here.'}
-          </div>
+          organizationsError ? null : (
+            <div className="border-t border-[#2a2a2a] pt-3 text-[13px] leading-relaxed text-[#bdbdbd]">
+              {isBn
+                ? 'আপনি এখনো কোনো অর্গানাইজেশনের সদস্য নন। অর্গানাইজেশন অ্যাডমিন সদস্যপদ দিলে এখানে আপনার রোল এবং অনুমতি দেখা যাবে।'
+                : 'You do not belong to any organization yet. When an administrator assigns a membership, your organization role and backend permissions will appear here.'}
+            </div>
+          )
         ) : (
           <div className="divide-y divide-[#2a2a2a] border-t border-[#2a2a2a]">
             {organizations.map((item) => {
@@ -722,7 +943,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           <h2 id="veriq-sessions-title" className="text-[14px] font-bold text-white">
             {isBn ? 'সক্রিয় সেশনসমূহ' : 'Active Sessions'}
           </h2>
-          {!loading && (
+          {!loading && !(sessionsError && !sessionsLoaded) && (
             <span className="tabular-nums text-[12px] text-[#9a9a9a]">
               {sessions.length.toLocaleString(isBn ? 'bn-BD' : 'en')}
             </span>
@@ -740,6 +961,15 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           </div>
         )}
 
+        {sessionsError && (
+          <div
+            role="alert"
+            data-section-error="sessions"
+            className="rounded-lg border border-red-400/50 bg-red-950/35 px-3 py-2 text-[12.5px] text-red-100"
+          >
+            {sessionsError}
+          </div>
+        )}
         {sessionError && (
           <p role="alert" className="text-[12.5px] text-red-200">
             {sessionError}
@@ -756,6 +986,12 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
             <div className="h-4 w-3/4 rounded bg-white/10" />
             <div className="h-4 w-1/2 rounded bg-white/10" />
           </div>
+        ) : sessions.length === 0 ? (
+          sessionsError ? null : (
+            <div className="border-t border-[#2a2a2a] pt-3 text-[12.5px] text-[#bdbdbd]">
+              {isBn ? 'অন্য কোনো সক্রিয় সেশন তালিকাভুক্ত নেই।' : 'No active sessions returned.'}
+            </div>
+          )
         ) : (
           <div className="divide-y divide-[#2a2a2a] border-t border-[#2a2a2a]">
             {sessions.map((item) => (
