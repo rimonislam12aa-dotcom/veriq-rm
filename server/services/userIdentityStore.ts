@@ -6,7 +6,9 @@ import {
   resolvePhase2SqlitePath,
 } from '../phase2Db.js';
 import {
+  getSanitizedPgDiagnostics,
   ManagedPostgresStoreLifecycle,
+  PG_DIAGNOSTICS_SYMBOL,
   PostgresAdapterClosedError,
   PostgresNodeAdapter,
 } from '../postgresAdapter.js';
@@ -656,12 +658,17 @@ function sanitizeStoreError(err: unknown, fallback: string): Error {
   ) {
     return err;
   }
-  const safe = new Error(fallback);
-  if (err && typeof err === 'object') {
-    const rawCode = (err as { code?: unknown }).code;
-    if (typeof rawCode === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(rawCode)) {
-      (safe as { code?: string }).code = rawCode;
-    }
+  const safe = new Error(fallback) as Error & { code?: string };
+  const diag = getSanitizedPgDiagnostics(err);
+  if (diag.code) {
+    safe.code = diag.code;
+  }
+  if (diag.code || diag.constraint || diag.table || diag.schema || diag.detail) {
+    Object.defineProperty(safe, PG_DIAGNOSTICS_SYMBOL, {
+      value: diag,
+      enumerable: false,
+      configurable: true,
+    });
   }
   return safe;
 }
@@ -2409,11 +2416,15 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
 
   public async findUserByEmail(emailNormalized: string): Promise<UserRecord | null> {
     const adapter = await this.ensureAdapterReady();
-    const res = await adapter.query(
-      'SELECT * FROM public.users WHERE email_normalized = $1 LIMIT 1;',
-      [emailNormalized.trim().toLowerCase()]
-    );
-    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    try {
+      const res = await adapter.query(
+        'SELECT * FROM public.users WHERE email_normalized = $1 LIMIT 1;',
+        [emailNormalized.trim().toLowerCase()]
+      );
+      return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to look up user account.');
+    }
   }
 
   public async findUserById(userId: string): Promise<UserRecord | null> {

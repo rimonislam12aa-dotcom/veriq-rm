@@ -2,6 +2,7 @@ import express, { type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
 import { logStructured } from '../../logger.js';
 import { DatabaseNotConfiguredError } from '../../phase2Db.js';
+import { getSanitizedPgDiagnostics } from '../../postgresAdapter.js';
 import { API_SCOPES, type ApiEnvironment } from './apiAuth.js';
 import {
   AuthenticationError,
@@ -139,6 +140,26 @@ function extractSafeDiagnosticCode(err: unknown): string | undefined {
   return SAFE_PG_OR_NET_CODE_RE.test(trimmed) ? trimmed : undefined;
 }
 
+function classifySqlStateCategory(pgCode: string | undefined): string | undefined {
+  if (!pgCode) return undefined;
+  switch (pgCode) {
+    case '2201B':
+      return 'invalid_regular_expression';
+    case '23514':
+      return 'check_violation';
+    case '23505':
+      return 'unique_violation';
+    case '23503':
+      return 'foreign_key_violation';
+    case '23502':
+      return 'not_null_violation';
+    case '42501':
+      return 'insufficient_privilege';
+    default:
+      return undefined;
+  }
+}
+
 function resolveSafeAuthFailureStage(err: unknown, fallbackStage: string): string {
   if (err instanceof DatabaseNotConfiguredError) {
     return 'db_connect';
@@ -162,7 +183,12 @@ function logAuthFailure(
 ): void {
   const apiError = classifyError(err);
   const stage = resolveSafeAuthFailureStage(err, fallbackStage);
-  const pgCode = extractSafeDiagnosticCode(err);
+  const pgDiag = getSanitizedPgDiagnostics(err);
+  const pgCode = extractSafeDiagnosticCode({ code: pgDiag.code ?? (err as { code?: unknown })?.code });
+  const sqlStateCategory = classifySqlStateCategory(pgCode);
+  const constraint = pgDiag.constraint;
+  const table = pgDiag.table;
+  const pgDetail = pgDiag.detail;
   const reqCtx = getRequestContext(req);
   const correlationId = reqCtx?.correlationId;
   const storageBackend = authService.store?.backend ?? 'unknown';
@@ -178,6 +204,10 @@ function logAuthFailure(
       errorCode: apiError.code,
       statusCode: apiError.statusCode,
       ...(pgCode ? { pgCode } : {}),
+      ...(sqlStateCategory ? { sqlStateCategory } : {}),
+      ...(constraint ? { constraint } : {}),
+      ...(table ? { table } : {}),
+      ...(pgDetail ? { pgDetail } : {}),
       storageBackend,
       ...(correlationId ? { correlationId } : {}),
     },

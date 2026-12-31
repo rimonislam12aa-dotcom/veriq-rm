@@ -232,18 +232,18 @@ describe('Phase2Store factory & Phase2PostgresStore unit tests', () => {
   });
 });
 
-describe('PostgreSQL migration runner (001..013, 015..016; 014 reserved)', () => {
-  it('discovers 001..013 and 015..016 in order, supports dry-run, and fails closed without DB env vars', async () => {
+describe('PostgreSQL migration runner (001..013, 015..017; 014 reserved)', () => {
+  it('discovers 001..013 and 015..017 in order, supports dry-run, and fails closed without DB env vars', async () => {
     const { discoverMigrations, runMigrations } = await import('../scripts/run-migrations.js');
     const migrations = discoverMigrations();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016']
+      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017']
     );
 
     const dry = await runMigrations({ dryRun: true, env: {} as NodeJS.ProcessEnv });
     assert.equal(dry.dryRun, true);
-    assert.equal(dry.total, 15);
+    assert.equal(dry.total, 16);
     assert.deepEqual(dry.applied, []);
 
     await assert.rejects(
@@ -252,7 +252,7 @@ describe('PostgreSQL migration runner (001..013, 015..016; 014 reserved)', () =>
     );
   });
 
-  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..013, 015..016', async () => {
+  it('skips already-applied migrations, applies pending SQL verbatim, and verifies 001..013, 015..017', async () => {
     const { runMigrations } = await import('../scripts/run-migrations.js');
     const adapter = new PostgresNodeAdapter({
       connectionString: 'postgresql://veriq_admin:secret@127.0.0.1:5432/veriq_hybrid',
@@ -315,6 +315,7 @@ describe('PostgreSQL migration runner (001..013, 015..016; 014 reserved)', () =>
         if (sql.includes("'013'")) appliedVersions.add('013');
         if (sql.includes("'015'")) appliedVersions.add('015');
         if (sql.includes("'016'")) appliedVersions.add('016');
+        if (sql.includes("'017'")) appliedVersions.add('017');
         return { rows: [], rowCount: 0 };
       },
       release: () => {},
@@ -336,15 +337,15 @@ describe('PostgreSQL migration runner (001..013, 015..016; 014 reserved)', () =>
       });
       assert.equal(res.dryRun, false);
       assert.equal(res.skipped.length, 2);
-      assert.equal(res.applied.length, 13);
-      assert.equal(sqlExecutedCount, 13);
+      assert.equal(res.applied.length, 14);
+      assert.equal(sqlExecutedCount, 14);
       assert.deepEqual(
         res.skipped.map((f) => f.slice(0, 3)),
         ['001', '002']
       );
       assert.deepEqual(
         res.applied.map((f) => f.slice(0, 3)),
-        ['003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016']
+        ['003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017']
       );
     } finally {
       pool.connect = origConnect;

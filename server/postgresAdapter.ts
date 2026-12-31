@@ -43,6 +43,102 @@ function extractSafeErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
+export const PG_DIAGNOSTICS_SYMBOL = Symbol.for('veriq.pgDiagnostics');
+
+export interface SanitizedPgDiagnostics {
+  code?: string;
+  constraint?: string;
+  table?: string;
+  schema?: string;
+  detail?: string;
+}
+
+export function sanitizePostgresDiagnosticDetail(
+  rawDetail: unknown,
+  maxLength = 240
+): string | undefined {
+  if (typeof rawDetail !== 'string') return undefined;
+  const trimmed = rawDetail.trim();
+  if (!trimmed) return undefined;
+
+  const strippedTuples = trimmed
+    .replace(/Failing row contains\s*\([^)]*(?:\)|$)/gi, 'Failing row contains ([REDACTED_ROW_VALUES])')
+    .replace(
+      /\bKey\s*\(([^)]{1,128})\)\s*=\s*\([^)]*(?:\)|$)/gi,
+      (_match, cols: string) => `Key (${cols})=([REDACTED_VALUE])`
+    );
+
+  const safe = redactSensitiveText(strippedTuples, {
+    stripStacks: true,
+    maxLength,
+  }).trim();
+  return safe || undefined;
+}
+
+function extractSafePgIdentifier(err: unknown, field: 'constraint' | 'table' | 'schema'): string | undefined {
+  if (typeof err !== 'object' || err === null) {
+    return undefined;
+  }
+  try {
+    const raw = (err as Record<string, unknown>)[field];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (/^[A-Za-z_][A-Za-z0-9_$.-]{0,127}$/.test(trimmed)) {
+        return trimmed;
+      }
+    }
+  } catch {
+    // Ignore throwing property getters
+  }
+  return undefined;
+}
+
+function extractSafePgDetail(err: unknown, safeCode: string | undefined): string | undefined {
+  if (typeof err !== 'object' || err === null) {
+    return undefined;
+  }
+  try {
+    const rawDetail = (err as { detail?: unknown }).detail;
+    const sanitizedDetail = sanitizePostgresDiagnosticDetail(rawDetail);
+    if (sanitizedDetail) return sanitizedDetail;
+    if (safeCode === '2201B') {
+      return sanitizePostgresDiagnosticDetail((err as { message?: unknown }).message);
+    }
+  } catch {
+    // Ignore throwing property getters
+  }
+  return undefined;
+}
+
+export function getSanitizedPgDiagnostics(err: unknown): SanitizedPgDiagnostics {
+  if (typeof err !== 'object' || err === null) {
+    return {};
+  }
+  const existing = (err as Record<symbol, unknown>)[PG_DIAGNOSTICS_SYMBOL];
+  if (existing && typeof existing === 'object') {
+    const diag = existing as SanitizedPgDiagnostics;
+    return {
+      code: diag.code ?? extractSafeErrorCode(err),
+      constraint: diag.constraint,
+      table: diag.table,
+      schema: diag.schema,
+      detail: diag.detail,
+    };
+  }
+  const code = extractSafeErrorCode(err);
+  const constraint = extractSafePgIdentifier(err, 'constraint');
+  const table = extractSafePgIdentifier(err, 'table');
+  const schema = extractSafePgIdentifier(err, 'schema');
+  const detail = extractSafePgDetail(err, code);
+  return {
+    ...(code ? { code } : {}),
+    ...(constraint ? { constraint } : {}),
+    ...(table ? { table } : {}),
+    ...(schema ? { schema } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
 export class PostgresConfigurationError extends Error {
   constructor(message: string) {
     super(message);
@@ -334,10 +430,23 @@ function resolvePostgresTlsConfig(
 
 function createSanitizedPostgresError(err: unknown, prefix = ''): Error {
   const sanitizedDetail = sanitizePostgresError(err);
-  const safeErr = new Error(prefix ? `${prefix}${sanitizedDetail}` : sanitizedDetail);
+  const safeErr = new Error(prefix ? `${prefix}${sanitizedDetail}` : sanitizedDetail) as Error & {
+    code?: string;
+  };
   const safeCode = extractSafeErrorCode(err);
   if (safeCode !== undefined) {
-    (safeErr as { code?: string }).code = safeCode;
+    safeErr.code = safeCode;
+  }
+  const diagnostics = getSanitizedPgDiagnostics(err);
+  if (safeCode !== undefined) {
+    diagnostics.code = safeCode;
+  }
+  if (diagnostics.code || diagnostics.constraint || diagnostics.table || diagnostics.schema || diagnostics.detail) {
+    Object.defineProperty(safeErr, PG_DIAGNOSTICS_SYMBOL, {
+      value: diagnostics,
+      enumerable: false,
+      configurable: true,
+    });
   }
   if (typeof safeErr.stack === 'string') {
     safeErr.stack = redactPostgresErrorText(safeErr.stack);
