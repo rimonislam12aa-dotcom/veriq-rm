@@ -8,7 +8,10 @@ import {
 } from '../server/postgresAdapter.js';
 import { redactSensitiveText } from '../server/redaction.js';
 
-const REQUIRED_VERSIONS = ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013'] as const;
+export const REQUIRED_VERSIONS = [
+  '001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013',
+  '015', '016', '017', '018',
+] as const;
 
 /**
  * Atomic, idempotent, fail-closed prerequisite guard executed immediately before
@@ -1117,7 +1120,7 @@ async function main() {
   } else {
     console.log('Database schema is already up to date (0 new migrations applied).');
   }
-  console.log('Verified public.schema_migrations contains versions 001..013.');
+  console.log('Verified public.schema_migrations contains versions 001..013 and 015..018 (014 reserved).');
 }
 
 const isDirectEntry =

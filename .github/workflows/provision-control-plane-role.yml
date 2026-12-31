@@ -1,0 +1,194 @@
+name: VERIQ Control-Plane Role Provisioning
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Target Neon branch environment (migration-test or production)'
+        required: true
+        default: 'migration-test'
+        type: choice
+        options:
+          - migration-test
+          - production
+      confirm_action:
+        description: 'Type PROVISION_CONTROL_PLANE_ROLE to authorize control-plane role provisioning'
+        required: true
+        type: string
+      production_approval:
+        description: 'For production ONLY: type APPROVE_PRODUCTION_CONTROL_PLANE_ROLE'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Validate config and SQL without connecting to PostgreSQL'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veriq-control-plane-role-provision-${{ inputs.target_environment }}
+  cancel-in-progress: false
+
+jobs:
+  provision_migration_test:
+    name: Provision veriq_api_control_plane (migration-test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      inputs.target_environment == 'migration-test' &&
+      inputs.confirm_action == 'PROVISION_CONTROL_PLANE_ROLE'
+
+    env:
+      NODE_ENV: production
+      VERIQ_TARGET_ENVIRONMENT: migration-test
+      VERIQ_CONTROL_PLANE_ROLE_PROVISION_CONFIRM: ${{ inputs.confirm_action }}
+      ADMIN_DIRECT_DATABASE_URL: ${{ secrets.ADMIN_DIRECT_DATABASE_URL }}
+      VERIQ_API_CONTROL_PLANE_PG_VERIFIER: ${{ secrets.VERIQ_API_CONTROL_PLANE_PG_VERIFIER }}
+      VERIQ_MIGRATION_ALLOWED_HOST: ${{ secrets.VERIQ_MIGRATION_ALLOWED_HOST }}
+      VERIQ_MIGRATION_BLOCKED_HOSTS: ${{ secrets.VERIQ_MIGRATION_BLOCKED_HOSTS }}
+      VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID }}
+      VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID: ${{ secrets.VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Mask sensitive secrets and validate required inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${ADMIN_DIRECT_DATABASE_URL:-}" ]; then
+            echo "::add-mask::${ADMIN_DIRECT_DATABASE_URL}"
+          fi
+          if [ -n "${VERIQ_API_CONTROL_PLANE_PG_VERIFIER:-}" ]; then
+            echo "::add-mask::${VERIQ_API_CONTROL_PLANE_PG_VERIFIER}"
+          fi
+
+          REQUIRED_VARS=(
+            ADMIN_DIRECT_DATABASE_URL
+            VERIQ_API_CONTROL_PLANE_PG_VERIFIER
+            VERIQ_MIGRATION_ALLOWED_HOST
+            VERIQ_MIGRATION_BLOCKED_HOSTS
+            VERIQ_MIGRATION_EXPECTED_NEON_PROJECT_ID
+            VERIQ_MIGRATION_EXPECTED_NEON_BRANCH_ID
+          )
+          for VAR_NAME in "${REQUIRED_VARS[@]}"; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              echo "::error::Required configuration is missing: $VAR_NAME"
+              exit 1
+            fi
+          done
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run pre-flight dry-run validation
+        run: npm run db:provision:control-plane -- --dry-run
+
+      - name: Ensure psql client is installed
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          psql --version
+
+      - name: Execute guarded control-plane role provisioning (migration-test)
+        if: ${{ inputs.dry_run != true }}
+        run: npm run db:provision:control-plane
+
+  provision_production:
+    name: Provision veriq_api_control_plane (production)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      inputs.target_environment == 'production' &&
+      inputs.confirm_action == 'PROVISION_CONTROL_PLANE_ROLE' &&
+      inputs.production_approval == 'APPROVE_PRODUCTION_CONTROL_PLANE_ROLE'
+
+    env:
+      NODE_ENV: production
+      VERIQ_TARGET_ENVIRONMENT: production
+      VERIQ_CONTROL_PLANE_ROLE_PROVISION_CONFIRM: ${{ inputs.confirm_action }}
+      VERIQ_PRODUCTION_ROLE_PROVISION_CONFIRM: ${{ inputs.production_approval }}
+      ADMIN_DIRECT_DATABASE_URL: ${{ secrets.ADMIN_DIRECT_DATABASE_URL }}
+      VERIQ_API_CONTROL_PLANE_PG_VERIFIER: ${{ secrets.VERIQ_API_CONTROL_PLANE_PG_VERIFIER }}
+      VERIQ_PRODUCTION_ALLOWED_HOST: ${{ secrets.VERIQ_PRODUCTION_ALLOWED_HOST }}
+      VERIQ_PRODUCTION_EXPECTED_NEON_PROJECT_ID: ${{ secrets.VERIQ_PRODUCTION_EXPECTED_NEON_PROJECT_ID }}
+      VERIQ_PRODUCTION_EXPECTED_NEON_BRANCH_ID: ${{ secrets.VERIQ_PRODUCTION_EXPECTED_NEON_BRANCH_ID }}
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Mask sensitive secrets and validate required production inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${ADMIN_DIRECT_DATABASE_URL:-}" ]; then
+            echo "::add-mask::${ADMIN_DIRECT_DATABASE_URL}"
+          fi
+          if [ -n "${VERIQ_API_CONTROL_PLANE_PG_VERIFIER:-}" ]; then
+            echo "::add-mask::${VERIQ_API_CONTROL_PLANE_PG_VERIFIER}"
+          fi
+
+          REQUIRED_VARS=(
+            ADMIN_DIRECT_DATABASE_URL
+            VERIQ_API_CONTROL_PLANE_PG_VERIFIER
+            VERIQ_PRODUCTION_ALLOWED_HOST
+            VERIQ_PRODUCTION_EXPECTED_NEON_PROJECT_ID
+            VERIQ_PRODUCTION_EXPECTED_NEON_BRANCH_ID
+          )
+          for VAR_NAME in "${REQUIRED_VARS[@]}"; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              echo "::error::Required production configuration is missing: $VAR_NAME"
+              exit 1
+            fi
+          done
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run pre-flight dry-run validation
+        run: npm run db:provision:control-plane -- --dry-run
+
+      - name: Ensure psql client is installed
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          psql --version
+
+      - name: Execute guarded control-plane role provisioning (production)
+        if: ${{ inputs.dry_run != true }}
+        run: npm run db:provision:control-plane

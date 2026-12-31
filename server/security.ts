@@ -1,6 +1,9 @@
+import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import { logStructured } from './logger.js';
+import { redactSensitiveText } from './redaction.js';
 
 const PLACEHOLDER_RE = /^(?:MY_|CHANGE_ME|REPLACE_|EXAMPLE_|dev-secret|secret123|password|admin123)/i;
 const SCRYPT_HASH_RE = /^scrypt\$[0-9a-f]{32,64}\$[0-9a-f]{64,128}$/i;
@@ -498,10 +501,119 @@ export function createCorsAndSecurityMiddleware(
 export interface RateLimiterOptions {
   windowMs: number;
   maxRequests: number;
+  name?: string;
+  limiterScope?: string;
+  skip?: (req: Request) => boolean;
+  keyGenerator?: (req: Request) => string;
+  logOnRateLimit?: boolean;
+  onRateLimited?: (info: {
+    req: Request;
+    res: Response;
+    retryAfterSec: number;
+    limit: number;
+    limiterName: string;
+    limiterScope: string;
+  }) => void;
+}
+
+const UUID_SEGMENT_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const LONG_HEX_TOKEN_RE = /\b[0-9a-f]{24,}\b/gi;
+const EMAIL_IN_PATH_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+export function sanitizeRateLimitEndpoint(req: Request): string {
+  const combined =
+    req.originalUrl ||
+    `${typeof req.baseUrl === 'string' ? req.baseUrl : ''}${typeof req.path === 'string' ? req.path : ''}` ||
+    '/';
+  const withoutQuery = combined.split(/[?#]/, 1)[0] || '/';
+  const masked = withoutQuery
+    .replace(UUID_SEGMENT_RE, ':id')
+    .replace(LONG_HEX_TOKEN_RE, ':token')
+    .replace(EMAIL_IN_PATH_RE, ':email');
+  return redactSensitiveText(masked, { maxLength: 180 }) || '/';
+}
+
+export function buildAuthenticatedUserRateLimitKey(
+  req: Request,
+  cookieName = 'veriq_user_sid'
+): string {
+  const rawCookieHeader = req.headers?.cookie;
+  const cookieHeader = Array.isArray(rawCookieHeader)
+    ? rawCookieHeader.join('; ')
+    : typeof rawCookieHeader === 'string'
+      ? rawCookieHeader
+      : '';
+
+  if (cookieHeader) {
+    const parts = cookieHeader.split(';');
+    for (const part of parts) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx === -1) continue;
+      const name = part.slice(0, eqIdx).trim();
+      if (name !== cookieName) continue;
+      const rawVal = part.slice(eqIdx + 1).trim();
+      if (rawVal.length >= 16) {
+        const digest = crypto.createHash('sha256').update(rawVal).digest('hex').slice(0, 16);
+        return `user_sid:${digest}`;
+      }
+    }
+  }
+
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  return `ip:${clientIp}`;
+}
+
+export function isGlobalApiLimiterExcludedPath(reqPath: string): boolean {
+  const normalized = (reqPath || '/').split(/[?#]/, 1)[0].replace(/\/+$/, '') || '/';
+  return (
+    normalized === '/me' ||
+    normalized.startsWith('/me/') ||
+    normalized === '/api/me' ||
+    normalized.startsWith('/api/me/') ||
+    normalized === '/health' ||
+    normalized.startsWith('/health/') ||
+    normalized === '/api/health' ||
+    normalized.startsWith('/api/health/')
+  );
+}
+
+export function logHttpRateLimit(params: {
+  req: Request;
+  res: Response;
+  limiterName: string;
+  limiterScope: string;
+  retryAfterSec: number;
+  limit: number;
+}): void {
+  const reqWithCtx = params.req as unknown as {
+    requestContext?: { correlationId?: string };
+  };
+  const localsCorrelationId =
+    typeof params.res.locals?.veriqCorrelationId === 'string'
+      ? params.res.locals.veriqCorrelationId
+      : undefined;
+  const correlationId = reqWithCtx.requestContext?.correlationId ?? localsCorrelationId;
+
+  logStructured('warn', 'http.rate_limit', 'HTTP rate limit exceeded.', {
+    context: {
+      code: 'HTTP_RATE_LIMIT',
+      limiterName: params.limiterName,
+      limiterScope: params.limiterScope,
+      endpoint: sanitizeRateLimitEndpoint(params.req),
+      method: String(params.req.method || 'GET').toUpperCase(),
+      statusCode: 429,
+      retryAfterSec: params.retryAfterSec,
+      limit: params.limit,
+      ...(correlationId ? { correlationId } : {}),
+    },
+  });
 }
 
 export function createRateLimiter(options: RateLimiterOptions) {
   const hits = new Map<string, number[]>();
+  const limiterName = options.name ?? 'rate_limiter';
+  const limiterScope = options.limiterScope ?? 'ip';
 
   return {
     check(clientKey: string, now = Date.now()): { allowed: boolean; retryAfterSec: number; remaining: number } {
@@ -531,10 +643,43 @@ export function createRateLimiter(options: RateLimiterOptions) {
       };
     },
     middleware(req: Request, res: Response, next: NextFunction): void {
-      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      const result = this.check(clientIp);
+      if (options.skip?.(req)) {
+        next();
+        return;
+      }
+
+      const clientKey = options.keyGenerator
+        ? options.keyGenerator(req)
+        : req.ip || req.socket?.remoteAddress || 'unknown';
+      const result = this.check(clientKey);
+      res.setHeader('X-VERIQ-RateLimit-Limit', String(options.maxRequests));
+      res.setHeader('X-VERIQ-RateLimit-Remaining', String(result.remaining));
+
       if (!result.allowed) {
         res.setHeader('Retry-After', String(result.retryAfterSec));
+        try {
+          if (options.onRateLimited) {
+            options.onRateLimited({
+              req,
+              res,
+              retryAfterSec: result.retryAfterSec,
+              limit: options.maxRequests,
+              limiterName,
+              limiterScope,
+            });
+          } else if (options.logOnRateLimit !== false) {
+            logHttpRateLimit({
+              req,
+              res,
+              limiterName,
+              limiterScope,
+              retryAfterSec: result.retryAfterSec,
+              limit: options.maxRequests,
+            });
+          }
+        } catch {
+          // Never fail a 429 response due to logging hook errors
+        }
         res.status(429).json({
           code: 'HTTP_RATE_LIMIT',
           message: 'Too many requests from this client. Please wait briefly and try again.',

@@ -54,6 +54,8 @@ export interface AccountDashboardViewProps {
   onToast: (message: string) => void;
   /** Optional initial section state override (primarily for deterministic snapshot/UI rendering tests). */
   initialDashboardState?: Partial<DashboardLoadState>;
+  /** Optional custom section loaders (primarily for deterministic mount/loop regression tests). */
+  sectionLoaders?: DashboardSectionLoaders;
 }
 
 export interface DashboardLoadState {
@@ -223,6 +225,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
   onBack,
   onToast,
   initialDashboardState,
+  sectionLoaders,
 }) => {
   const isBn = uiLanguage === 'bn';
   const hasInitialSnapshot = Boolean(initialDashboardState);
@@ -268,6 +271,25 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
     sessionsLoaded,
   };
   const requestSeqRef = useRef(0);
+  const initialLoadStartedRef = useRef(hasInitialSnapshot);
+  const inFlightLoadRef = useRef(false);
+  const mountedRef = useRef(true);
+  const uiLanguageRef = useRef(uiLanguage);
+  uiLanguageRef.current = uiLanguage;
+  const callbacksRef = useRef({
+    onUserUpdated,
+    onSessionUpdated,
+    onSessionExpired,
+    onLoggedOut,
+  });
+  callbacksRef.current = {
+    onUserUpdated,
+    onSessionUpdated,
+    onSessionExpired,
+    onLoggedOut,
+  };
+  const sectionLoadersRef = useRef(sectionLoaders);
+  sectionLoadersRef.current = sectionLoaders;
 
   // Profile edit state
   const [displayNameDraft, setDisplayNameDraft] = useState(user.displayName);
@@ -299,59 +321,72 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
         logDashboardDiagnosticFailure(endpoint, err);
       }
       if (isUnauthenticatedError(err)) {
-        onSessionExpired(mapAuthErrorMessage(err, uiLanguage));
+        callbacksRef.current.onSessionExpired(mapAuthErrorMessage(err, uiLanguageRef.current));
         return;
       }
-      fallbackSetter(mapAuthErrorMessage(err, uiLanguage));
+      fallbackSetter(mapAuthErrorMessage(err, uiLanguageRef.current));
     },
-    [onSessionExpired, uiLanguage]
+    []
   );
 
-  const loadDashboardData = useCallback(
-    async (isManualRefresh = false) => {
-      const requestSeq = ++requestSeqRef.current;
-      if (isManualRefresh) {
-        setRefreshing(true);
-      } else {
-        setLoading(true);
-      }
+  const loadDashboardData = useCallback(async (isManualRefresh = false) => {
+    if (inFlightLoadRef.current) {
+      return;
+    }
+    inFlightLoadRef.current = true;
+    const requestSeq = ++requestSeqRef.current;
+    if (isManualRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
 
-      try {
-        const nextState = await loadDashboardSections(snapshotRef.current, uiLanguage);
-        if (requestSeq !== requestSeqRef.current) {
-          return;
-        }
-        if (nextState.sessionExpiredMessage) {
-          onSessionExpired(nextState.sessionExpiredMessage);
-          return;
-        }
-        if (nextState.user && !nextState.accountError) {
-          onUserUpdated(nextState.user);
-        }
-        if (nextState.session && !nextState.accountError) {
-          onSessionUpdated(nextState.session);
-        }
-        setAccountError(nextState.accountError);
-        setOrganizationsError(nextState.organizationsError);
-        setSessionsError(nextState.sessionsError);
-        setOrganizations(nextState.organizations);
-        setSessions(nextState.sessions);
-        setOrganizationsLoaded(nextState.organizationsLoaded);
-        setSessionsLoaded(nextState.sessionsLoaded);
-      } finally {
-        if (requestSeq === requestSeqRef.current) {
+    try {
+      const nextState = await loadDashboardSections(
+        snapshotRef.current,
+        uiLanguageRef.current,
+        sectionLoadersRef.current
+      );
+      if (!mountedRef.current || requestSeq !== requestSeqRef.current) {
+        return;
+      }
+      if (nextState.sessionExpiredMessage) {
+        callbacksRef.current.onSessionExpired(nextState.sessionExpiredMessage);
+        return;
+      }
+      if (nextState.user && !nextState.accountError) {
+        callbacksRef.current.onUserUpdated(nextState.user);
+      }
+      if (nextState.session && !nextState.accountError) {
+        callbacksRef.current.onSessionUpdated(nextState.session);
+      }
+      setAccountError(nextState.accountError);
+      setOrganizationsError(nextState.organizationsError);
+      setSessionsError(nextState.sessionsError);
+      setOrganizations(nextState.organizations);
+      setSessions(nextState.sessions);
+      setOrganizationsLoaded(nextState.organizationsLoaded);
+      setSessionsLoaded(nextState.sessionsLoaded);
+    } finally {
+      if (requestSeq === requestSeqRef.current) {
+        inFlightLoadRef.current = false;
+        if (mountedRef.current) {
           setLoading(false);
           setRefreshing(false);
         }
       }
-    },
-    [onSessionExpired, onSessionUpdated, onUserUpdated, uiLanguage]
-  );
+    }
+  }, []);
 
   useEffect(() => {
-    if (!hasInitialSnapshot) {
+    mountedRef.current = true;
+    if (!hasInitialSnapshot && !initialLoadStartedRef.current) {
+      initialLoadStartedRef.current = true;
       void loadDashboardData(false);
     }
+    return () => {
+      mountedRef.current = false;
+    };
   }, [hasInitialSnapshot, loadDashboardData]);
 
   const handleCopyUserId = async () => {
@@ -559,15 +594,15 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
 
   return (
     <section
-      className="mx-auto w-full max-w-[448px] space-y-5 pb-8"
+      className="veriq-dashboard mx-auto w-full min-w-0 max-w-[448px] max-w-full space-y-5 pb-8"
       aria-labelledby="veriq-dashboard-heading"
     >
       {/* Top heading row */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <h1
             id="veriq-dashboard-heading"
-            className="text-[22px] font-bold tracking-tight text-white leading-tight"
+            className="veriq-wrap-anywhere text-[22px] font-bold tracking-tight text-white leading-tight"
           >
             {isBn ? 'অ্যাকাউন্ট ড্যাশবোর্ড' : 'Account Dashboard'}
           </h1>
@@ -593,14 +628,14 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
         <div
           role="alert"
           data-section-error="account"
-          className="rounded-xl border border-red-400/50 bg-red-950/35 px-3.5 py-2.5 text-[13px] text-red-100"
+          className="veriq-wrap-anywhere rounded-xl border border-red-400/50 bg-red-950/35 px-3.5 py-2.5 text-[13px] text-red-100"
         >
           {accountError}
         </div>
       )}
 
       {/* 1. Account Overview */}
-      <div className="veriq-gcard p-4 space-y-3" aria-labelledby="veriq-overview-title">
+      <div className="veriq-gcard w-full min-w-0 max-w-full p-4 space-y-3" aria-labelledby="veriq-overview-title">
         <div className="flex items-center gap-3">
           <div
             className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-[#0b4f45] text-[20px] font-semibold text-white"
@@ -655,13 +690,13 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
               {formatDateTime(user.createdAt, isBn)}
             </strong>
           </div>
-          <div className="flex items-center justify-between gap-2 py-2 text-[13px] text-[#cfcfcf]">
+          <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px] text-[#cfcfcf]">
             <span className="shrink-0">{isBn ? 'ইউজার আইডি' : 'Account ID'}</span>
             <button
               type="button"
               onClick={() => void handleCopyUserId()}
               title={user.id}
-              className="inline-flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] text-white hover:underline"
+              className="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-[11.5px] text-white hover:underline"
             >
               <span className="truncate">{user.id}</span>
               <Copy size={13} className="shrink-0 text-[#9a9a9a]" aria-hidden="true" />
@@ -679,7 +714,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       </div>
 
       {/* 2. User Profile Edit */}
-      <div className="veriq-gcard p-4 space-y-3" aria-labelledby="veriq-profile-edit-title">
+      <div className="veriq-gcard w-full min-w-0 max-w-full p-4 space-y-3" aria-labelledby="veriq-profile-edit-title">
         <div className="flex items-center gap-2">
           <UserCheck size={16} className="text-[#bdbdbd]" aria-hidden="true" />
           <h2 id="veriq-profile-edit-title" className="text-[14px] font-bold text-white">
@@ -725,7 +760,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           <button
             type="submit"
             disabled={profileSaving}
-            className="min-h-[40px] w-full rounded-lg border border-white bg-white px-3 text-[13px] font-bold text-black hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[40px] w-full rounded-lg border border-white bg-white px-3 py-2 text-center text-[13px] font-bold leading-snug text-black hover:opacity-90 disabled:opacity-50"
           >
             {profileSaving
               ? isBn
@@ -739,16 +774,21 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       </div>
 
       {/* 3. Organization Memberships & Role-Aware Permissions */}
-      <div className="veriq-gcard p-4 space-y-3" aria-labelledby="veriq-orgs-title">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Building2 size={16} className="text-[#bdbdbd]" aria-hidden="true" />
-            <h2 id="veriq-orgs-title" className="text-[14px] font-bold text-white">
+      <div
+        id="veriq-orgs-section"
+        data-dashboard-section="organizations"
+        className="veriq-gcard veriq-orgs-card w-full min-w-0 max-w-full p-4 space-y-3"
+        aria-labelledby="veriq-orgs-title"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Building2 size={16} className="shrink-0 text-[#bdbdbd]" aria-hidden="true" />
+            <h2 id="veriq-orgs-title" className="veriq-wrap-anywhere text-[14px] font-bold text-white">
               {isBn ? 'অর্গানাইজেশন ও রোল' : 'Organization Memberships'}
             </h2>
           </div>
           {!loading && !(organizationsError && !organizationsLoaded) && (
-            <span className="tabular-nums text-[12px] text-[#9a9a9a]">
+            <span className="shrink-0 tabular-nums text-[12px] text-[#9a9a9a]">
               {organizations.length.toLocaleString(isBn ? 'bn-BD' : 'en')}
             </span>
           )}
@@ -758,7 +798,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           <div
             role="alert"
             data-section-error="organizations"
-            className="rounded-lg border border-red-400/50 bg-red-950/35 px-3 py-2 text-[12.5px] text-red-100"
+            className="veriq-wrap-anywhere rounded-lg border border-red-400/50 bg-red-950/35 px-3 py-2 text-[12.5px] text-red-100"
           >
             {organizationsError}
           </div>
@@ -771,14 +811,14 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           </div>
         ) : organizations.length === 0 ? (
           organizationsError ? null : (
-            <div className="border-t border-[#2a2a2a] pt-3 text-[13px] leading-relaxed text-[#bdbdbd]">
+            <div className="veriq-wrap-anywhere border-t border-[#2a2a2a] pt-3 text-[13px] leading-relaxed text-[#bdbdbd]">
               {isBn
                 ? 'আপনি এখনো কোনো অর্গানাইজেশনের সদস্য নন। অর্গানাইজেশন অ্যাডমিন সদস্যপদ দিলে এখানে আপনার রোল এবং অনুমতি দেখা যাবে।'
                 : 'You do not belong to any organization yet. When an administrator assigns a membership, your organization role and backend permissions will appear here.'}
             </div>
           )
         ) : (
-          <div className="divide-y divide-[#2a2a2a] border-t border-[#2a2a2a]">
+          <div className="min-w-0 divide-y divide-[#2a2a2a] border-t border-[#2a2a2a]">
             {organizations.map((item) => {
               const orgId = item.organization.id;
               const permissionRows = formatPermissionRows(item.permissions, uiLanguage);
@@ -788,13 +828,13 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
               const preview = orgPreviews[orgId];
 
               return (
-                <article key={item.membership.id} className="py-3.5 first:pt-3 last:pb-0 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="truncate text-[15px] font-bold text-white">
+                <article key={item.membership.id} className="min-w-0 py-3.5 first:pt-3 last:pb-0 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+                    <div className="min-w-0 flex-1">
+                      <h3 className="veriq-wrap-anywhere text-[15px] font-bold text-white">
                         {item.organization.name}
                       </h3>
-                      <p className="truncate font-mono text-[11.5px] text-[#9a9a9a]">
+                      <p className="veriq-wrap-anywhere font-mono text-[11.5px] text-[#9a9a9a]">
                         {item.organization.slug} · {item.organization.planTier}
                       </p>
                     </div>
@@ -803,7 +843,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="divide-y divide-[#2a2a2a]/80 rounded-lg border border-[#2a2a2a] bg-black/50 px-3 py-1">
+                  <div className="min-w-0 max-w-full divide-y divide-[#2a2a2a]/80 rounded-lg border border-[#2a2a2a] bg-black/50 px-3 py-1">
                     <div className="veriq-session-kv text-[12.5px]">
                       <span>{isBn ? 'অর্গানাইজেশন অবস্থা' : 'Org status'}</span>
                       <strong className="capitalize">{item.organization.status}</strong>
@@ -825,39 +865,39 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
                   </div>
 
                   {canInspectReadOnly && (
-                    <div className="space-y-2">
+                    <div className="min-w-0 space-y-2">
                       <button
                         type="button"
                         aria-expanded={isExpanded}
                         onClick={() => void toggleOrgPreview(item)}
-                        className="flex min-h-[38px] w-full items-center justify-between rounded-lg border border-[#2a2a2a] bg-black px-3 text-[12.5px] font-semibold text-white hover:border-white/40"
+                        className="flex min-h-[38px] w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-[#2a2a2a] bg-black px-3 py-2 text-left text-[12.5px] font-semibold text-white hover:border-white/40"
                       >
-                        <span>
+                        <span className="min-w-0 flex-1 veriq-wrap-anywhere leading-snug">
                           {isBn
                             ? 'অনুমোদিত কনজিউমার ও API কী তালিকা দেখুন'
                             : 'View authorized consumers & API key metadata'}
                         </span>
                         {isExpanded ? (
-                          <ChevronUp size={15} aria-hidden="true" />
+                          <ChevronUp size={15} className="shrink-0" aria-hidden="true" />
                         ) : (
-                          <ChevronDown size={15} aria-hidden="true" />
+                          <ChevronDown size={15} className="shrink-0" aria-hidden="true" />
                         )}
                       </button>
 
                       {isExpanded && (
-                        <div className="rounded-lg border border-[#2a2a2a] bg-black/70 p-3 space-y-2.5 text-[12px]">
+                        <div className="min-w-0 rounded-lg border border-[#2a2a2a] bg-black/70 p-3 space-y-2.5 text-[12px]">
                           {preview?.loading && (
                             <p className="text-[#bdbdbd]">
                               {isBn ? 'লোড হচ্ছে...' : 'Loading organization data...'}
                             </p>
                           )}
                           {preview?.error && (
-                            <p role="alert" className="text-red-200">
+                            <p role="alert" className="veriq-wrap-anywhere text-red-200">
                               {preview.error}
                             </p>
                           )}
                           {preview?.loaded && item.permissions.canReadConsumers && (
-                            <div className="space-y-1">
+                            <div className="min-w-0 space-y-1">
                               <div className="font-semibold text-white">
                                 {isBn ? 'কনজিউমারসমূহ' : 'Consumers'} ({preview.consumers.length})
                               </div>
@@ -870,9 +910,9 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
                                   {preview.consumers.map((consumer) => (
                                     <li
                                       key={consumer.id}
-                                      className="flex items-center justify-between gap-2 py-1.5"
+                                      className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 py-1.5"
                                     >
-                                      <span className="truncate text-[#e5e5e5]">
+                                      <span className="min-w-0 flex-1 veriq-wrap-anywhere text-[#e5e5e5]">
                                         {consumer.name}
                                       </span>
                                       <span className="shrink-0 font-mono text-[11px] text-[#9a9a9a]">
@@ -885,10 +925,10 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
                             </div>
                           )}
                           {preview?.loaded && item.permissions.listKeysScope !== 'none' && (
-                            <div className="space-y-1 border-t border-[#2a2a2a] pt-2">
+                            <div className="min-w-0 space-y-1 border-t border-[#2a2a2a] pt-2">
                               <div className="flex items-center gap-1.5 font-semibold text-white">
-                                <KeyRound size={13} aria-hidden="true" />
-                                <span>
+                                <KeyRound size={13} className="shrink-0" aria-hidden="true" />
+                                <span className="min-w-0 veriq-wrap-anywhere">
                                   {isBn ? 'API কী মেটাডেটা' : 'API key metadata'} (
                                   {preview.apiKeys.length})
                                 </span>
@@ -903,15 +943,15 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
                                 <ul className="divide-y divide-[#2a2a2a]">
                                   {preview.apiKeys.map((key) => (
                                     <li key={key.id} className="space-y-0.5 py-1.5">
-                                      <div className="flex items-center justify-between gap-2">
-                                        <span className="truncate font-mono text-[11.5px] text-white">
+                                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                                        <span className="min-w-0 flex-1 veriq-wrap-anywhere font-mono text-[11.5px] text-white">
                                           {key.label || key.keyPrefix}
                                         </span>
                                         <span className="shrink-0 text-[11px] text-[#bdbdbd]">
                                           {key.status}
                                         </span>
                                       </div>
-                                      <div className="font-mono text-[11px] text-[#9a9a9a]">
+                                      <div className="veriq-wrap-anywhere font-mono text-[11px] text-[#9a9a9a]">
                                         {key.keyPrefix}... · {key.environment}
                                       </div>
                                     </li>
@@ -930,7 +970,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
           </div>
         )}
 
-        <p className="border-t border-[#2a2a2a] pt-2.5 text-[12px] leading-relaxed text-[#9a9a9a]">
+        <p className="veriq-wrap-anywhere border-t border-[#2a2a2a] pt-2.5 text-[12px] leading-relaxed text-[#9a9a9a]">
           {isBn
             ? 'সকল রোল ও অনুমতি সরাসরি সার্ভার থেকে নির্ধারিত হয়। ফ্রন্টএন্ড কোনো অতিরিক্ত অনুমতি প্রদান বা সদস্যপদ পরিবর্তন করে না।'
             : 'All roles and permissions are enforced server-side. Organization creation, invitations, and role changes are managed by an administrator.'}
@@ -938,7 +978,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       </div>
 
       {/* 4. Session Management */}
-      <div className="veriq-gcard p-4 space-y-3" aria-labelledby="veriq-sessions-title">
+      <div className="veriq-gcard w-full min-w-0 max-w-full p-4 space-y-3" aria-labelledby="veriq-sessions-title">
         <div className="flex items-center justify-between gap-2">
           <h2 id="veriq-sessions-title" className="text-[14px] font-bold text-white">
             {isBn ? 'সক্রিয় সেশনসমূহ' : 'Active Sessions'}
@@ -1051,7 +1091,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
             type="button"
             disabled={sessionBusy || loading}
             onClick={() => void handleRotateSession()}
-            className="min-h-[40px] rounded-lg border border-white/30 bg-black px-3 text-[12.5px] font-semibold text-white hover:border-white disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[40px] rounded-lg border border-white/30 bg-black px-3 py-2 text-center text-[12.5px] font-semibold leading-snug text-white hover:border-white disabled:opacity-50"
           >
             {isBn ? 'টোকেন রোটেট করুন' : 'Rotate session'}
           </button>
@@ -1059,7 +1099,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
             type="button"
             disabled={sessionBusy || loading || otherSessionCount === 0}
             onClick={() => void handleRevokeOtherSessions()}
-            className="min-h-[40px] rounded-lg border border-red-400/40 bg-black px-3 text-[12.5px] font-semibold text-red-200 hover:border-red-300 disabled:opacity-40 whitespace-nowrap"
+            className="min-h-[40px] rounded-lg border border-red-400/40 bg-black px-3 py-2 text-center text-[12.5px] font-semibold leading-snug text-red-200 hover:border-red-300 disabled:opacity-40"
           >
             {confirmRevokeOthers
               ? isBn
@@ -1073,7 +1113,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
       </div>
 
       {/* 5. Account Security */}
-      <div className="veriq-gcard p-4 space-y-2.5" aria-labelledby="veriq-security-title">
+      <div className="veriq-gcard w-full min-w-0 max-w-full p-4 space-y-2.5" aria-labelledby="veriq-security-title">
         <div className="flex items-center gap-2">
           <ShieldCheck size={16} className="text-[#bdbdbd]" aria-hidden="true" />
           <h2 id="veriq-security-title" className="text-[14px] font-bold text-white">
