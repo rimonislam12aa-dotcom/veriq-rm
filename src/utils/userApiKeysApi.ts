@@ -1,3 +1,5 @@
+import { apiUrl } from './api';
+
 /**
  * Typed frontend API client contract for end-user authentication (`/api/auth/*`)
  * and self-service API key management (`/api/me/*`).
@@ -141,6 +143,10 @@ export class UserApiKeysClientError extends Error {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 async function requestJson<T>(
   path: string,
   init: { method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown }
@@ -152,25 +158,58 @@ async function requestJson<T>(
     headers['X-Requested-With'] = 'veriq-client';
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     method: init.method,
     credentials: 'include',
     headers,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
-  let payload: Record<string, unknown> | null = null;
-  try {
-    payload = (await res.json()) as Record<string, unknown>;
-  } catch {
-    payload = null;
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const looksLikeJson =
+    contentType.includes('application/json') ||
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[');
+
+  let payload: unknown = null;
+  if (looksLikeJson && trimmed.length > 0) {
+    try {
+      payload = JSON.parse(trimmed) as unknown;
+    } catch {
+      payload = null;
+    }
   }
+
   if (!res.ok) {
-    const code = typeof payload?.code === 'string' ? payload.code : 'REQUEST_FAILED';
-    const message =
-      typeof payload?.message === 'string'
-        ? payload.message
-        : `Request failed with status ${res.status}.`;
-    throw new UserApiKeysClientError(res.status, code, message);
+    if (isRecord(payload)) {
+      const code = typeof payload.code === 'string' ? payload.code : 'REQUEST_FAILED';
+      const message =
+        typeof payload.message === 'string'
+          ? payload.message
+          : `Request failed with status ${res.status}.`;
+      throw new UserApiKeysClientError(res.status, code, message);
+    }
+    const isMissingRoute =
+      res.status === 404 ||
+      /the page could not be found|not_found|cannot (get|post|patch|delete)\s+\/api/i.test(
+        trimmed
+      );
+    throw new UserApiKeysClientError(
+      res.status || 502,
+      isMissingRoute ? 'BACKEND_UNREACHABLE' : 'INVALID_API_RESPONSE',
+      isMissingRoute
+        ? 'Authentication endpoint was not found on the server.'
+        : `Received an unexpected non-JSON response (HTTP ${res.status || 502}).`
+    );
+  }
+
+  if (payload === null) {
+    throw new UserApiKeysClientError(
+      res.status || 502,
+      'INVALID_API_RESPONSE',
+      'Received an empty or invalid JSON response from the server.'
+    );
   }
   return payload as T;
 }
@@ -200,6 +239,21 @@ export async function getEndUserSession(): Promise<{
   session: PublicUserSessionSummary;
 }> {
   return requestJson('/api/auth/session', { method: 'GET' });
+}
+
+export async function getEndUserMe(): Promise<{
+  authenticated: boolean;
+  user: PublicUserSummary;
+  session: PublicUserSessionSummary;
+}> {
+  return requestJson('/api/auth/me', { method: 'GET' });
+}
+
+export async function getMyAccount(): Promise<{
+  user: PublicUserSummary;
+  session: PublicUserSessionSummary;
+}> {
+  return requestJson('/api/me', { method: 'GET' });
 }
 
 export async function getMyProfile(): Promise<{

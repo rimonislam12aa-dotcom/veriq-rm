@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { AccountDashboardView } from './components/AccountDashboardView';
+import { AuthView } from './components/AuthView';
 import { ChatFooter, type ChatAttachment } from './components/ChatFooter';
 import { Header, type AppView } from './components/Header';
 import { HistoryDrawer } from './components/HistoryDrawer';
@@ -12,6 +14,16 @@ import { SearchWorkspace } from './components/SearchWorkspace';
 import { SourcesBottomSheet } from './components/SourcesBottomSheet';
 import { TRANSLATIONS } from './i18n/translations';
 import { apiUrl, parseJsonResponse } from './utils/api';
+import {
+  getEndUserMe,
+  type PublicUserSessionSummary,
+  type PublicUserSummary,
+} from './utils/userApiKeysApi';
+import {
+  resolveAccountRouteAccess,
+  type AuthFormMode,
+  type AuthStatus,
+} from './utils/userAuthState';
 import { detectQueryLanguage } from './utils/language';
 import {
   buildInvestigationHistoryEntry,
@@ -251,6 +263,12 @@ export default function App() {
     cited: SourceSheetItem[];
     more: SourceSheetItem[];
   }>({ open: false, cited: [], more: [] });
+  // Registered end-user account state (strictly separate from anonymous sessionInfo & history)
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
+  const [authUser, setAuthUser] = useState<PublicUserSummary | null>(null);
+  const [authSession, setAuthSession] = useState<PublicUserSessionSummary | null>(null);
+  const [authMode, setAuthMode] = useState<AuthFormMode>('login');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [sessionInfo, setSessionInfo] = useState<CurrentSessionInfoResponse | null>(null);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [activeReport, setActiveReport] = useState<InvestigationReport | null>(null);
@@ -501,6 +519,127 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Restore registered end-user session via HttpOnly cookie independently of anonymous history.
+  useEffect(() => {
+    let cancelled = false;
+    getEndUserMe()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.authenticated && res.user) {
+          setAuthUser(res.user);
+          setAuthSession(res.session);
+          setAuthStatus('authenticated');
+        } else {
+          setAuthUser(null);
+          setAuthSession(null);
+          setAuthStatus('unauthenticated');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthUser(null);
+        setAuthSession(null);
+        setAuthStatus('unauthenticated');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Enforce protected dashboard access and authenticated redirect away from login/register.
+  useEffect(() => {
+    const decision = resolveAccountRouteAccess(authStatus, activeView);
+    if (decision === 'redirect_login') {
+      setAuthMode('login');
+      setAuthNotice(
+        uiLanguage === 'bn'
+          ? 'অ্যাকাউন্ট ড্যাশবোর্ড দেখতে সাইন ইন করুন।'
+          : 'Please sign in to access your account dashboard.'
+      );
+      setActiveView('auth');
+    } else if (decision === 'redirect_account') {
+      setAuthNotice(null);
+      setActiveView('account');
+    }
+  }, [authStatus, activeView, uiLanguage]);
+
+  const handleOpenAuthView = (targetMode: AuthFormMode) => {
+    setErrorState(null);
+    setAuthNotice(null);
+    setAuthMode(targetMode);
+    if (authStatus === 'authenticated' && authUser) {
+      setActiveView('account');
+    } else {
+      setActiveView('auth');
+    }
+    scrollChatTop();
+  };
+
+  const handleOpenAccountView = () => {
+    setErrorState(null);
+    setAuthNotice(null);
+    if (authStatus === 'authenticated' && authUser) {
+      setActiveView('account');
+    } else if (authStatus === 'checking') {
+      setActiveView('account');
+    } else {
+      setAuthMode('login');
+      setAuthNotice(
+        uiLanguage === 'bn'
+          ? 'অ্যাকাউন্ট ড্যাশবোর্ড দেখতে সাইন ইন করুন।'
+          : 'Please sign in to access your account dashboard.'
+      );
+      setActiveView('auth');
+    }
+    scrollChatTop();
+  };
+
+  const handleAuthSuccess = (payload: {
+    user: PublicUserSummary;
+    session: PublicUserSessionSummary;
+    isNewAccount: boolean;
+  }) => {
+    setAuthUser(payload.user);
+    setAuthSession(payload.session);
+    setAuthStatus('authenticated');
+    setAuthNotice(null);
+    setActiveView('account');
+    scrollChatTop();
+    showToast(
+      payload.isNewAccount
+        ? uiLanguage === 'bn'
+          ? 'অ্যাকাউন্ট সফলভাবে তৈরি হয়েছে।'
+          : 'Account created.'
+        : uiLanguage === 'bn'
+          ? 'সফলভাবে সাইন ইন হয়েছে।'
+          : 'Signed in.'
+    );
+  };
+
+  const handleAccountLoggedOut = () => {
+    setAuthUser(null);
+    setAuthSession(null);
+    setAuthStatus('unauthenticated');
+    setAuthMode('login');
+    setAuthNotice(
+      uiLanguage === 'bn'
+        ? 'আপনি সফলভাবে সাইন আউট করেছেন। আপনার বেনামি অনুসন্ধান ইতিহাস অপরিবর্তিত রয়েছে।'
+        : 'You have signed out. Your anonymous search history remains intact.'
+    );
+    setActiveView('auth');
+    scrollChatTop();
+  };
+
+  const handleAccountSessionExpired = (message: string) => {
+    setAuthUser(null);
+    setAuthSession(null);
+    setAuthStatus('unauthenticated');
+    setAuthMode('login');
+    setAuthNotice(message);
+    setActiveView('auth');
+    scrollChatTop();
+  };
 
   const applyDetectedLanguage = (lang: Language) => {
     setUiLanguage(lang);
@@ -1777,6 +1916,43 @@ export default function App() {
             uiLanguage={uiLanguage}
             onBack={() => setActiveView('home')}
           />
+        ) : activeView === 'auth' ? (
+          <AuthView
+            uiLanguage={uiLanguage}
+            initialMode={authMode}
+            notice={authNotice}
+            onModeChange={(nextMode) => {
+              setAuthMode(nextMode);
+              setAuthNotice(null);
+            }}
+            onAuthenticated={handleAuthSuccess}
+            onBack={() => {
+              setAuthNotice(null);
+              setActiveView('home');
+              scrollChatTop();
+            }}
+          />
+        ) : activeView === 'account' ? (
+          authStatus === 'checking' ? (
+            <div className="mx-auto w-full max-w-[448px] py-12 text-center text-[14px] text-[#bdbdbd]" role="status">
+              {uiLanguage === 'bn' ? 'অ্যাকাউন্ট সেশন যাচাই হচ্ছে...' : 'Checking account session...'}
+            </div>
+          ) : authStatus === 'authenticated' && authUser ? (
+            <AccountDashboardView
+              uiLanguage={uiLanguage}
+              user={authUser}
+              session={authSession}
+              onUserUpdated={setAuthUser}
+              onSessionUpdated={setAuthSession}
+              onLoggedOut={handleAccountLoggedOut}
+              onSessionExpired={handleAccountSessionExpired}
+              onBack={() => {
+                setActiveView('home');
+                scrollChatTop();
+              }}
+              onToast={showToast}
+            />
+          ) : null
         ) : (
           <SearchWorkspace
             uiLanguage={uiLanguage}
@@ -1801,18 +1977,20 @@ export default function App() {
         )}
       </main>
 
-      <ChatFooter
-        uiLanguage={uiLanguage}
-        value={query}
-        mode={mode}
-        busy={Boolean(effectiveIsLoading)}
-        onChangeValue={setQuery}
-        onChangeMode={setMode}
-        onSend={handleFooterSend}
-        onStop={handleStopRequest}
-        onToast={showToast}
-        focusCounter={focusCounter}
-      />
+      {activeView !== 'auth' && activeView !== 'account' && (
+        <ChatFooter
+          uiLanguage={uiLanguage}
+          value={query}
+          mode={mode}
+          busy={Boolean(effectiveIsLoading)}
+          onChangeValue={setQuery}
+          onChangeMode={setMode}
+          onSend={handleFooterSend}
+          onStop={handleStopRequest}
+          onToast={showToast}
+          focusCounter={focusCounter}
+        />
+      )}
 
       <HistoryDrawer
         open={drawerOpen}
@@ -1863,10 +2041,14 @@ export default function App() {
         threadCount={threads.length}
         sessionInfo={sessionInfo}
         sessionBusy={sessionBusy}
+        authStatus={authStatus}
+        authUser={authUser}
         onRefreshSession={handleRefreshSession}
         onRenewSession={handleRenewSession}
         onRotateSession={handleRotateSession}
         onRevokeSession={handleRevokeSession}
+        onOpenAuth={handleOpenAuthView}
+        onOpenAccount={handleOpenAccountView}
         onClose={() => setProfileOpen(false)}
         onChangeLanguage={applyDetectedLanguage}
         onUpdatePrefs={handleUpdatePrefs}

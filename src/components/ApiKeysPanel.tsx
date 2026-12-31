@@ -362,8 +362,8 @@ export const ApiKeysPanel: React.FC<ApiKeysPanelProps> = ({ uiLanguage, onToast 
         <div className="rounded-xl border border-white/15 bg-white/[0.03] p-4 space-y-2">
           <p className="text-xs leading-relaxed text-white/75">
             {isBn
-              ? 'ব্যক্তিগত ইউজার অ্যাকাউন্ট লগইন এখনো চালু নেই। বর্তমানে API কী ব্যবস্থাপনা শুধু সার্ভার-অনুমোদিত অ্যাডমিন সেশন (crawler_admin) দিয়ে সুরক্ষিত।'
-              : 'End-user account sign-in is not yet implemented. API key management is currently secured behind the server-authorized admin control plane (crawler_admin).'}
+              ? 'এই প্যানেলের অ্যাডমিন API কী ব্যবস্থাপনা সার্ভার-অনুমোদিত অ্যাডমিন সেশন (crawler_admin) দিয়ে সুরক্ষিত। ব্যক্তিগত ইউজার অ্যাকাউন্ট ও অর্গানাইজেশন অনুমতি “অ্যাকাউন্ট ড্যাশবোর্ড”-এ আলাদাভাবে পরিচালিত হয়।'
+              : 'This panel manages server-authorized admin API keys (crawler_admin). First-party user accounts and organization permissions are managed separately in the Account Dashboard.'}
           </p>
         </div>
 
