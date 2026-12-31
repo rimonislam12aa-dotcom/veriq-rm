@@ -2429,10 +2429,14 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
   public async updateUserLastLoginAt(userId: string, loggedInAtIso: string): Promise<void> {
     if (!isValidUuid(userId)) return;
     const adapter = await this.ensureAdapterReady();
-    await adapter.query(
-      'UPDATE public.users SET last_login_at = $2::timestamptz WHERE id = $1::uuid;',
-      [userId.trim().toLowerCase(), loggedInAtIso]
-    );
+    try {
+      await adapter.query(
+        'UPDATE public.users SET last_login_at = GREATEST(created_at, $2::timestamptz) WHERE id = $1::uuid;',
+        [userId.trim().toLowerCase(), loggedInAtIso]
+      );
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to update last login timestamp.');
+    }
   }
 
   public async updateUserDisplayName(

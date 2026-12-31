@@ -35,6 +35,13 @@ import {
 export const USER_AUTH_COOKIE_NAME = 'veriq_user_sid';
 export const USER_AUTH_COOKIE_PATH = '/api';
 export const EXPECTED_USER_AUTH_CSRF_HEADER = 'veriq-client';
+export const AUTH_FAILURE_STAGE = Symbol.for('veriq.authFailureStage');
+
+export function getAuthFailureStage(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const stage = (err as Record<symbol, unknown>)[AUTH_FAILURE_STAGE];
+  return typeof stage === 'string' && /^[a-z0-9_]{1,40}$/.test(stage) ? stage : undefined;
+}
 
 export const USER_PASSWORD_MIN_LENGTH = 10;
 export const USER_PASSWORD_MAX_LENGTH = 256;
@@ -663,6 +670,21 @@ export class UserAuthService {
     res.append('Set-Cookie', buildClearUserAuthCookieHeader(req, this.getEnv()));
   }
 
+  private tagFailureStage<T>(stage: string, err: T): T {
+    if (err && typeof err === 'object' && !(AUTH_FAILURE_STAGE in err)) {
+      try {
+        Object.defineProperty(err, AUTH_FAILURE_STAGE, {
+          value: stage,
+          enumerable: false,
+          configurable: true,
+        });
+      } catch {
+        // Ignore frozen/non-extensible error objects
+      }
+    }
+    return err;
+  }
+
   public async registerUser(input: {
     email: string;
     password: string;
@@ -672,24 +694,44 @@ export class UserAuthService {
     const clientIp = input.clientIp ?? 'unknown';
     const rateCheck = this.registerLimiter.check(`reg:${clientIp}`, this.now());
     if (!rateCheck.allowed) {
-      throw new RateLimitError('Too many registration attempts. Please try again later.', {
-        code: 'AUTH_RATE_LIMITED',
-        retryAfterSec: rateCheck.retryAfterSec,
-      });
+      throw this.tagFailureStage(
+        'rate_limit',
+        new RateLimitError('Too many registration attempts. Please try again later.', {
+          code: 'AUTH_RATE_LIMITED',
+          retryAfterSec: rateCheck.retryAfterSec,
+        })
+      );
     }
 
-    const emailNormalized = normalizeUserEmail(input.email);
-    const displayName = normalizeDisplayName(input.displayName);
-    validateUserPassword(input.password);
-    const passwordHash = this.hashWithArgon2id(input.password);
+    let emailNormalized: string;
+    let displayName: string;
+    try {
+      emailNormalized = normalizeUserEmail(input.email);
+      displayName = normalizeDisplayName(input.displayName);
+      validateUserPassword(input.password);
+    } catch (err) {
+      throw this.tagFailureStage('validation', err);
+    }
+
+    let passwordHash: string;
+    try {
+      passwordHash = this.hashWithArgon2id(input.password);
+    } catch (err) {
+      throw this.tagFailureStage('password_hash', err);
+    }
 
     // Registration creates ONLY the user + session; no organization is auto-created.
-    const user = await this.store.createUser({
-      emailNormalized,
-      passwordHash,
-      displayName,
-      status: 'active',
-    });
+    let user: UserRecord;
+    try {
+      user = await this.store.createUser({
+        emailNormalized,
+        passwordHash,
+        displayName,
+        status: 'active',
+      });
+    } catch (err) {
+      throw this.tagFailureStage('user_insert', err);
+    }
 
     const nowMs = this.now();
     const ttlMs = this.getSessionTtlMs();
@@ -697,12 +739,17 @@ export class UserAuthService {
     const expiresAtIso = new Date(nowMs + ttlMs).toISOString();
     const rawToken = generateSecureSessionToken();
     const tokenSha256 = hashSessionToken(rawToken);
-    const session = await this.store.createUserSession({
-      userId: user.id,
-      tokenSha256,
-      nowIso,
-      expiresAtIso,
-    });
+    let session: UserSessionRecord;
+    try {
+      session = await this.store.createUserSession({
+        userId: user.id,
+        tokenSha256,
+        nowIso,
+        expiresAtIso,
+      });
+    } catch (err) {
+      throw this.tagFailureStage('session_insert', err);
+    }
 
     return {
       user: toPublicUserSummary(user),
@@ -722,47 +769,79 @@ export class UserAuthService {
 
     const rateCheck = this.loginLimiter.check(`login:${clientIp}`, nowMs);
     if (!rateCheck.allowed) {
-      throw new RateLimitError('Too many login attempts. Please try again later.', {
-        code: 'AUTH_RATE_LIMITED',
-        retryAfterSec: rateCheck.retryAfterSec,
-      });
+      throw this.tagFailureStage(
+        'rate_limit',
+        new RateLimitError('Too many login attempts. Please try again later.', {
+          code: 'AUTH_RATE_LIMITED',
+          retryAfterSec: rateCheck.retryAfterSec,
+        })
+      );
     }
 
     const ipLock = this.ipLockout.isLocked(clientIp, nowMs);
     if (ipLock.locked) {
-      throw new RateLimitError('Too many failed login attempts. Please wait and try again.', {
-        code: 'AUTH_LOCKED_OUT',
-        retryAfterSec: ipLock.retryAfterSec,
-      });
+      throw this.tagFailureStage(
+        'lockout',
+        new RateLimitError('Too many failed login attempts. Please wait and try again.', {
+          code: 'AUTH_LOCKED_OUT',
+          retryAfterSec: ipLock.retryAfterSec,
+        })
+      );
     }
 
-    const emailNormalized = normalizeUserEmail(input.email);
+    let emailNormalized: string;
+    try {
+      emailNormalized = normalizeUserEmail(input.email);
+    } catch (err) {
+      throw this.tagFailureStage('validation', err);
+    }
+
     const accountKey = `acct:${emailNormalized}`;
     const accountLock = this.accountLockout.isLocked(accountKey, nowMs);
     if (accountLock.locked) {
-      throw new RateLimitError('Account login temporarily locked due to repeated failures.', {
-        code: 'AUTH_LOCKED_OUT',
-        retryAfterSec: accountLock.retryAfterSec,
-      });
+      throw this.tagFailureStage(
+        'lockout',
+        new RateLimitError('Account login temporarily locked due to repeated failures.', {
+          code: 'AUTH_LOCKED_OUT',
+          retryAfterSec: accountLock.retryAfterSec,
+        })
+      );
     }
 
     const rawPassword = typeof input.password === 'string' ? input.password : '';
-    const user = await this.store.findUserByEmail(emailNormalized);
-    const passwordMatches = verifyUserPassword(rawPassword, user?.passwordHash ?? null);
+    let user: UserRecord | null;
+    try {
+      user = await this.store.findUserByEmail(emailNormalized);
+    } catch (err) {
+      throw this.tagFailureStage('user_lookup', err);
+    }
+
+    let passwordMatches: boolean;
+    try {
+      passwordMatches = verifyUserPassword(rawPassword, user?.passwordHash ?? null);
+    } catch (err) {
+      throw this.tagFailureStage('password_verify', err);
+    }
 
     if (!user || !passwordMatches) {
       this.accountLockout.recordFailure(accountKey, nowMs);
       this.ipLockout.recordFailure(clientIp, nowMs);
-      throw new AuthenticationError('Invalid email or password.', {
-        code: 'INVALID_CREDENTIALS',
-      });
+      throw this.tagFailureStage(
+        'password_verify',
+        new AuthenticationError('Invalid email or password.', {
+          code: 'INVALID_CREDENTIALS',
+        })
+      );
     }
 
     // Only reveal inactive account status AFTER the password has been verified
     if (user.status !== 'active') {
-      throw new ForbiddenError('This user account is not active.', {
-        code: 'ACCOUNT_INACTIVE',
-      });
+      throw this.tagFailureStage(
+        'account_status',
+        new ForbiddenError('This user account is not active.', {
+          code: 'ACCOUNT_INACTIVE',
+        })
+      );
     }
 
     this.accountLockout.clear(accountKey);
@@ -774,13 +853,23 @@ export class UserAuthService {
     // Always mint a fresh session token on login (prevents session fixation)
     const rawToken = generateSecureSessionToken();
     const tokenSha256 = hashSessionToken(rawToken);
-    const session = await this.store.createUserSession({
-      userId: user.id,
-      tokenSha256,
-      nowIso,
-      expiresAtIso,
-    });
-    await this.store.updateUserLastLoginAt(user.id, nowIso);
+    let session: UserSessionRecord;
+    try {
+      session = await this.store.createUserSession({
+        userId: user.id,
+        tokenSha256,
+        nowIso,
+        expiresAtIso,
+      });
+    } catch (err) {
+      throw this.tagFailureStage('session_insert', err);
+    }
+
+    try {
+      await this.store.updateUserLastLoginAt(user.id, nowIso);
+    } catch (err) {
+      throw this.tagFailureStage('last_login_update', err);
+    }
 
     return {
       user: toPublicUserSummary({ ...user, lastLoginAt: nowIso, updatedAt: nowIso }),
