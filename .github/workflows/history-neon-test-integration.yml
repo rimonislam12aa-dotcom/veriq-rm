@@ -118,7 +118,7 @@ jobs:
       - name: Run live Phase 3F History integration tests on Neon migration-test
         if: inputs.mode == 'live-integration'
         env:
-          VERIQ_HISTORY_LIVE_DB_URL: ${{ secrets.DATABASE_URL_HISTORY }}
+          VERIQ_HISTORY_LIVE_DB_URL: ${{ secrets.DATABASE_URL_HISTORY }}?sslmode=verify-full
           VERIQ_HISTORY_LIVE_ADMIN_URL: ${{ secrets.VERIQ_HISTORY_LIVE_ADMIN_URL }}
           VERIQ_HISTORY_LIVE_TESTS: '1'
           HISTORY_REQUIRED_DB_ROLE: 'veriq_api_history'
