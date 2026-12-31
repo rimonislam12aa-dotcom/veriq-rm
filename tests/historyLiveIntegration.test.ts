@@ -30,7 +30,6 @@ import {
   connectVerifiedLiveNeonAdapter,
   extractPostgresDsnCredentials,
   isProductionHostnameToken,
-  normalizePostgresDsnInput,
   validateHistoryLiveTestEnv,
   validateLiveNeonTarget,
 } from '../server/services/neonBranchGuard.js';
@@ -333,8 +332,8 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
       );
     }
 
-    // Pure whitespace or single CR/LF-only secrets are also rejected as empty without fallback
-    for (const emptyLikeVal of ['   \t  ', '\n', '\r\n', '  \t\r\n  ']) {
+    // Pure spaces/tabs-only secret is also rejected as empty without fallback
+    for (const emptyLikeVal of ['   \t  ', '   ']) {
       assert.throws(
         () =>
           validateHistoryLiveTestEnv(
@@ -343,7 +342,12 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
               DATABASE_URL: SYNTH_VALID_DSN,
             })
           ),
-        /Missing required secret configuration/i
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_EMPTY');
+          assert.match(err.message, /Missing required secret configuration/i);
+          return true;
+        }
       );
     }
   });
@@ -377,79 +381,93 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
     }
   });
 
-  it('5 & 6. trims harmless surrounding ASCII spaces/tabs and a single trailing CR/LF while rejecting internal whitespace', () => {
+  it('5 & 6. rejects accidental leading/trailing whitespace without silent trimming and rejects pre-query internal whitespace by component', () => {
     const encodedPw = 'Abc%2BDef%402026%23Pw';
     const cleanDsn = `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
 
-    for (const copyPastedDsn of [
+    for (const boundaryWsDsn of [
+      ` ${cleanDsn}`,
+      `${cleanDsn} `,
       `  \t${cleanDsn}\t  `,
-      `${cleanDsn}\n`,
-      `${cleanDsn}\r\n`,
-      `${cleanDsn}\r`,
-      `  ${cleanDsn} \r\n  `,
+      `\t${cleanDsn}`,
     ]) {
-      const env = makeSyntheticEnv({
-        VERIQ_HISTORY_LIVE_DB_URL: copyPastedDsn,
-        VERIQ_HISTORY_LIVE_ADMIN_URL: `${SYNTH_ADMIN_DSN}\r\n`,
-      });
-      const validated = validateHistoryLiveTestEnv(env);
-      assert.equal(validated.runtimeDsn, cleanDsn);
-      assert.equal(validated.runtimeUrl.password, encodedPw);
-      assert.equal(validated.adminDsn, SYNTH_ADMIN_DSN);
-
-      const safe = assertSafeHistoryLiveDsn(copyPastedDsn, 'VERIQ_HISTORY_LIVE_DB_URL', false, env);
-      assert.equal(safe.normalizedDsn, cleanDsn);
-
-      const creds = extractPostgresDsnCredentials(copyPastedDsn);
-      assert.deepEqual(creds, {
-        user: 'veriq_api_history',
-        password: decodeURIComponent(encodedPw),
-      });
-
-      const preflight = runHistoryLivePreflight(env);
-      assert.equal(preflight.ok, true);
-      assert.match(preflight.summaryLine, /^Preflight PASS:/);
-      assert.equal(preflight.summaryLine.includes(encodedPw), false);
-    }
-
-    for (const internalWsUrl of [
-      `postgresql://veriq_api_history:Pw With Space@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
-      `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST} :5432/neondb?sslmode=verify-full`,
-      `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full\textra`,
-    ]) {
+      const env = makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: boundaryWsDsn });
       assert.throws(
-        () =>
-          validateHistoryLiveTestEnv(
-            makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: internalWsUrl })
-          ),
+        () => validateHistoryLiveTestEnv(env),
         (err: unknown) => {
           assert.ok(err instanceof NeonBranchGuardError);
-          assert.match(err.message, /internal whitespace/i);
-          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          assert.equal(err.code, 'DSN_BOUNDARY_WHITESPACE');
+          assert.match(err.message, /leading or trailing whitespace/i);
+          assert.equal(err.message.includes(encodedPw), false);
           return true;
         }
       );
-      assert.equal(extractPostgresDsnCredentials(internalWsUrl), null);
+      assert.equal(extractPostgresDsnCredentials(boundaryWsDsn), null);
+      const preflight = runHistoryLivePreflight(env);
+      assert.equal(preflight.ok, false);
+      assert.equal(preflight.code, 'DSN_BOUNDARY_WHITESPACE');
+      assert.equal(preflight.summaryLine.includes(encodedPw), false);
+    }
+
+    const componentWhitespaceCases: Array<{ url: string; expectedCode: string }> = [
+      {
+        url: `postgresql://veriq api:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_USERNAME',
+      },
+      {
+        url: `postgresql://veriq_api_history:Pw With Space@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_PASSWORD',
+      },
+      {
+        url: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST} :5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_HOST',
+      },
+      {
+        url: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neon db?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_DATABASE',
+      },
+      {
+        url: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full\textra`,
+        expectedCode: 'DSN_CONTROL_CHAR',
+      },
+    ];
+
+    for (const tc of componentWhitespaceCases) {
+      assert.throws(
+        () =>
+          validateHistoryLiveTestEnv(
+            makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.url })
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, tc.expectedCode);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          assert.equal(err.message.includes(encodedPw), false);
+          return true;
+        }
+      );
+      assert.equal(extractPostgresDsnCredentials(tc.url), null);
     }
   });
 
-  it('7 & 8. rejects multiline/leading/internal CRLF, UTF-8 BOM, and invisible Unicode or ASCII control characters anywhere in the value', () => {
-    const contaminatedInputs: Array<{ label: string; value: string; expectedPattern: RegExp }> = [
-      { label: 'double trailing LF', value: `${SYNTH_VALID_DSN}\n\n`, expectedPattern: /CRLF or line break/i },
-      { label: 'double trailing CRLF', value: `${SYNTH_VALID_DSN}\r\n\r\n`, expectedPattern: /CRLF or line break/i },
-      { label: 'leading newline', value: `\n${SYNTH_VALID_DSN}`, expectedPattern: /CRLF or line break/i },
-      { label: 'internal CRLF', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\r\n@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /CRLF or line break/i },
-      { label: 'Unicode line separator U+2028', value: `${SYNTH_VALID_DSN}\u2028`, expectedPattern: /CRLF or line break/i },
-      { label: 'leading UTF-8 BOM', value: `\uFEFF${SYNTH_VALID_DSN}`, expectedPattern: /UTF-8 BOM/i },
-      { label: 'internal UTF-8 BOM', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@\uFEFF${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /UTF-8 BOM/i },
-      { label: 'zero-width space U+200B', value: `${SYNTH_VALID_DSN}\u200B`, expectedPattern: /invisible Unicode/i },
-      { label: 'RTL override U+202E', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\u202E@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /invisible Unicode/i },
-      { label: 'non-breaking space U+00A0', value: `\u00A0${SYNTH_VALID_DSN}`, expectedPattern: /invisible Unicode/i },
-      { label: 'C1 control U+0085', value: `${SYNTH_VALID_DSN}\u0085`, expectedPattern: /invisible Unicode or C1 control/i },
-      { label: 'NUL control char', value: `${SYNTH_VALID_DSN}\x00`, expectedPattern: /ASCII control/i },
+  it('7 & 8. rejects CR/LF, newlines, UTF-8 BOM, and invisible Unicode or ASCII control characters anywhere in the value', () => {
+    const contaminatedInputs: Array<{ label: string; value: string; expectedPattern: RegExp; expectedCode: string }> = [
+      { label: 'trailing LF', value: `${SYNTH_VALID_DSN}\n`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'trailing CRLF', value: `${SYNTH_VALID_DSN}\r\n`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'leading newline', value: `\n${SYNTH_VALID_DSN}`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'internal CRLF', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\r\n@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'Unicode line separator U+2028', value: `${SYNTH_VALID_DSN}\u2028`, expectedPattern: /CRLF or line break/i, expectedCode: 'DSN_LINE_BREAK' },
+      { label: 'leading UTF-8 BOM', value: `\uFEFF${SYNTH_VALID_DSN}`, expectedPattern: /UTF-8 BOM/i, expectedCode: 'DSN_BOM' },
+      { label: 'internal UTF-8 BOM', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@\uFEFF${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /UTF-8 BOM/i, expectedCode: 'DSN_BOM' },
+      { label: 'zero-width space U+200B', value: `${SYNTH_VALID_DSN}\u200B`, expectedPattern: /invisible Unicode/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'RTL override U+202E', value: `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}\u202E@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`, expectedPattern: /invisible Unicode/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'non-breaking space U+00A0', value: `\u00A0${SYNTH_VALID_DSN}`, expectedPattern: /invisible Unicode/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'C1 control U+0085', value: `${SYNTH_VALID_DSN}\u0085`, expectedPattern: /invisible Unicode or C1 control/i, expectedCode: 'DSN_INVISIBLE_UNICODE' },
+      { label: 'NUL control char', value: `${SYNTH_VALID_DSN}\x00`, expectedPattern: /ASCII control/i, expectedCode: 'DSN_CONTROL_CHAR' },
     ];
 
     for (const tc of contaminatedInputs) {
+      assert.ok(tc.expectedCode.length > 0);
       assert.throws(
         () =>
           validateHistoryLiveTestEnv(
@@ -457,6 +475,7 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
           ),
         (err: unknown) => {
           assert.ok(err instanceof NeonBranchGuardError, `${tc.label}: expected NeonBranchGuardError`);
+          assert.equal(err.code, tc.expectedCode);
           assert.match(err.message, tc.expectedPattern, `${tc.label}: unexpected message "${err.message}"`);
           assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
           return true;
@@ -467,7 +486,8 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
         makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.value })
       );
       assert.equal(preflight.ok, false);
-      assert.match(preflight.summaryLine, /^Preflight BLOCKED:/);
+      assert.equal(preflight.code, tc.expectedCode);
+      assert.match(preflight.summaryLine, /^Preflight BLOCKED \[/);
       assert.equal(preflight.summaryLine.includes(SYNTH_RUNTIME_PW), false);
     }
 
@@ -626,7 +646,7 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
     assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.allowedHostEnv, 'VERIQ_HISTORY_LIVE_ALLOWED_HOST');
     assert.equal(HISTORY_LIVE_TEST_ENV_CONTRACT.blockedHostsEnv, 'VERIQ_HISTORY_LIVE_BLOCKED_HOSTS');
 
-    // Verify GitHub Actions workflow enforces exact mappings, multiline masking, and isolation
+    // Verify GitHub Actions workflow enforces exact mappings, secret masking, isolation, and removes duplicate preflight step
     const workflowYaml = fs.readFileSync(
       path.resolve(process.cwd(), '.github/workflows/history-neon-test-integration.yml'),
       'utf8'
@@ -635,132 +655,96 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
     assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_DB_URL:\s*\$\{\{\s*secrets\.DATABASE_URL_HISTORY\s*\}\}/);
     assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_ADMIN_URL:\s*\$\{\{\s*secrets\.VERIQ_HISTORY_LIVE_ADMIN_URL\s*\}\}/);
     assert.match(workflowYaml, /HISTORY_REQUIRED_DB_ROLE:\s*'veriq_api_history'/);
-    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_TESTS:\s*'0'/);
+    assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_TESTS=0\b/);
     assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_TESTS:\s*'1'/);
     assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_ALLOWED_HOST:/);
     assert.match(workflowYaml, /VERIQ_HISTORY_LIVE_BLOCKED_HOSTS:/);
-    assert.match(workflowYaml, /scripts\/preflight-history-live\.ts/);
+    assert.doesNotMatch(workflowYaml, /validate required Neon migration-test guards & preflight/i);
+    assert.match(workflowYaml, /tests\/historyLiveIntegration\.test\.ts/);
     assert.match(workflowYaml, /-u DATABASE_URL\b/);
     assert.match(workflowYaml, /-u DATABASE_URL_HISTORY\b/);
     assert.match(workflowYaml, /::add-mask::/);
   });
 
-  it('15. encodes literal ASCII spaces inside PostgreSQL options query parameter while preserving strict rejection elsewhere', () => {
+  it('15. accepts ordinary spaces inside PostgreSQL URL query values unmodified while rejecting invalid components and pre-query whitespace', () => {
     const encodedPw = 'P%40ss%2BWord%232026';
     const baseAuthority = `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb`;
 
-    // options=-c search_path=public (with surrounding ASCII whitespace) -> normalized to options=-c%20search_path=public
-    const rawWithSpaceOptions = `  ${baseAuthority}?sslmode=verify-full&options=-c search_path=public  `;
-    const expectedNormalized = `${baseAuthority}?sslmode=verify-full&options=-c%20search_path=public`;
+    // Ordinary space inside query values (options=-c search_path=public, application_name=veriq app) + SSL params are accepted unmodified
+    const dsnWithQuerySpaces = `${baseAuthority}?sslmode=verify-full&channel_binding=require&options=-c search_path=public&application_name=veriq app`;
     const validated = validateHistoryLiveTestEnv(
       makeSyntheticEnv({
-        VERIQ_HISTORY_LIVE_DB_URL: rawWithSpaceOptions,
+        VERIQ_HISTORY_LIVE_DB_URL: dsnWithQuerySpaces,
         VERIQ_HISTORY_LIVE_ADMIN_URL: SYNTH_ADMIN_DSN,
       })
     );
-    assert.equal(validated.runtimeDsn, expectedNormalized);
-    assert.equal(validated.runtimeUrl.href, expectedNormalized);
+    assert.equal(validated.runtimeDsn, dsnWithQuerySpaces);
     assert.equal(validated.runtimeUrl.password, encodedPw);
+    assert.equal(validated.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+    assert.equal(validated.runtimeUrl.searchParams.get('channel_binding'), 'require');
     assert.equal(validated.runtimeUrl.searchParams.get('options'), '-c search_path=public');
-    assert.equal(new URL(validated.runtimeDsn).searchParams.get('options'), '-c search_path=public');
+    assert.equal(validated.runtimeUrl.searchParams.get('application_name'), 'veriq app');
+
+    // postgres:// scheme is also accepted identically
+    const postgresSchemeDsn = `postgres://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+    const postgresValidated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: postgresSchemeDsn })
+    );
+    assert.equal(postgresValidated.runtimeDsn, postgresSchemeDsn);
 
     const preflight = runHistoryLivePreflight(
-      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: rawWithSpaceOptions })
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dsnWithQuerySpaces })
     );
     assert.equal(preflight.ok, true);
     assert.match(preflight.summaryLine, /^Preflight PASS: role=veriq_api_history, ssl=verify-full/);
     assert.equal(preflight.summaryLine.includes(encodedPw), false);
 
-    // options before sslmode & multiple spaces inside options value
-    const multiSpaceDsn = `${baseAuthority}?options=-c search_path=public -c statement_timeout=5000&sslmode=verify-full`;
-    const multiValidated = validateHistoryLiveTestEnv(
-      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: multiSpaceDsn })
-    );
-    assert.equal(
-      multiValidated.runtimeDsn,
-      `${baseAuthority}?options=-c%20search_path=public%20-c%20statement_timeout=5000&sslmode=verify-full`
-    );
-    assert.equal(
-      multiValidated.runtimeUrl.searchParams.get('options'),
-      '-c search_path=public -c statement_timeout=5000'
-    );
-
-    // Already percent-encoded options remains idempotent
-    const preEncodedDsn = `${baseAuthority}?sslmode=verify-full&options=-c%20search_path=public`;
-    const preEncodedValidated = validateHistoryLiveTestEnv(
-      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: preEncodedDsn })
-    );
-    assert.equal(preEncodedValidated.runtimeDsn, preEncodedDsn);
-    assert.equal(preEncodedValidated.runtimeUrl.searchParams.get('options'), '-c search_path=public');
-
-    // Credential separation still catches password reuse when runtime DSN uses raw space in options
-    assert.throws(
-      () =>
-        validateHistoryLiveTestEnv(
-          makeSyntheticEnv({
-            VERIQ_HISTORY_LIVE_DB_URL: rawWithSpaceOptions,
-            VERIQ_HISTORY_LIVE_ADMIN_URL: `postgresql://neondb_owner:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
-          })
-        ),
-      /must not reuse the runtime history password/i
-    );
-
-    // Spaces in any other URL component or non-space whitespace in options MUST still be rejected
-    const stillRejectedUrls = [
-      `postgresql://veriq api:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full&options=-c search_path=public`,
-      `postgresql://veriq_api_history:Pw With Space@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full&options=-c search_path=public`,
-      `postgresql://veriq_api_history:my?options=-c bad@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
-      `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST} :5432/neondb?sslmode=verify-full&options=-c search_path=public`,
-      `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:54 32/neondb?sslmode=verify-full&options=-c search_path=public`,
-      `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neon db?sslmode=verify-full&options=-c search_path=public`,
-      `${baseAuthority}?sslmode=verify-full&application_name=veriq app&options=-c search_path=public`,
-      `${baseAuthority}?sslmode=verify full&options=-c search_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c\tsearch_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c search_path=public#frag ment`,
-    ];
-    for (const badUrl of stillRejectedUrls) {
-      assert.throws(
-        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: badUrl })),
-        (err: unknown) => {
-          assert.ok(err instanceof NeonBranchGuardError, `Expected rejection for ${badUrl}`);
-          assert.match(err.message, /internal whitespace/i);
-          assert.equal(err.message.includes(encodedPw), false);
-          return true;
-        }
-      );
-    }
-
-    // Centralized normalization consistency across validateHistoryLiveTestEnv, assertSafeHistoryLiveDsn, and extractPostgresDsnCredentials
-    const rawWithOptionsAndCrlf = `  ${baseAuthority}?sslmode=verify-full&options=-c search_path=public\r\n`;
-    assert.equal(normalizePostgresDsnInput(rawWithOptionsAndCrlf, 'VERIQ_HISTORY_LIVE_DB_URL'), expectedNormalized);
+    // Consistency across assertSafeHistoryLiveDsn and extractPostgresDsnCredentials without rewriting
     const directSafe = assertSafeHistoryLiveDsn(
-      rawWithOptionsAndCrlf,
+      dsnWithQuerySpaces,
       'VERIQ_HISTORY_LIVE_DB_URL',
       false,
-      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: rawWithOptionsAndCrlf })
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dsnWithQuerySpaces })
     );
-    assert.equal(directSafe.normalizedDsn, expectedNormalized);
-    assert.deepEqual(extractPostgresDsnCredentials(rawWithOptionsAndCrlf), {
+    assert.equal(directSafe.normalizedDsn, dsnWithQuerySpaces);
+    assert.deepEqual(extractPostgresDsnCredentials(dsnWithQuerySpaces), {
       user: 'veriq_api_history',
       password: decodeURIComponent(encodedPw),
     });
 
-    // Control characters, BOM, zero-width chars, embedded/multiline CRLF, and malformed percent escapes in options still fail closed
-    const badOptionsPayloads = [
-      `${baseAuthority}?sslmode=verify-full&options=-c\r\nsearch_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c search_path=public\r\n\r\n`,
-      `\uFEFF${baseAuthority}?sslmode=verify-full&options=-c search_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c\u200Bsearch_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c\x00search_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c%ZZsearch_path=public`,
-      `${baseAuthority}?sslmode=verify-full&options=-c%2`,
-      `${baseAuthority}?sslmode=verify-full&options=-c%0Asearch_path=public`,
+    // Missing hostname, missing password, invalid SSL, and spaces in query keys fail with component-specific codes
+    const invalidCases: Array<{ url: string; expectedCode: string }> = [
+      {
+        url: `postgresql://veriq_api_history:${encodedPw}@:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_URL',
+      },
+      {
+        url: `postgresql://veriq_api_history@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+        expectedCode: 'DSN_INVALID_PASSWORD',
+      },
+      {
+        url: `${baseAuthority}?sslmode=disable`,
+        expectedCode: 'DSN_INSECURE_SSL',
+      },
+      {
+        url: `${baseAuthority}?sslmode=verify-full&bad key=val`,
+        expectedCode: 'DSN_INVALID_QUERY',
+      },
+      {
+        url: `${baseAuthority}?sslmode=verify-full&options=-c%ZZsearch_path=public`,
+        expectedCode: 'DSN_INVALID_QUERY',
+      },
+      {
+        url: `${baseAuthority}?sslmode=verify-full&options=-c%0Asearch_path=public`,
+        expectedCode: 'DSN_INVALID_QUERY',
+      },
     ];
-    for (const badUrl of badOptionsPayloads) {
+    for (const tc of invalidCases) {
       assert.throws(
-        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: badUrl })),
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: tc.url })),
         (err: unknown) => {
-          assert.ok(err instanceof NeonBranchGuardError, `Expected rejection for ${badUrl}`);
+          assert.ok(err instanceof NeonBranchGuardError, `Expected rejection for ${tc.url}`);
+          assert.equal(err.code, tc.expectedCode);
           assert.equal(err.message.includes(encodedPw), false);
           return true;
         }

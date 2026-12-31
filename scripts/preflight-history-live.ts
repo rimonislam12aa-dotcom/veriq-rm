@@ -1,17 +1,18 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redactSensitiveText } from '../server/redaction.js';
-import { validateHistoryLiveTestEnv } from '../server/services/neonBranchGuard.js';
+import { NeonBranchGuardError, validateHistoryLiveTestEnv } from '../server/services/neonBranchGuard.js';
 
 export interface HistoryLivePreflightResult {
   ok: boolean;
+  code: string | null;
   summaryLine: string;
 }
 
 /**
- * Pure zero-connection preflight for GitHub Actions and local isolated runs.
+ * Pure zero-connection preflight for local isolated runs and diagnostics.
  * Validates the complete History Neon test environment contract and reports
- * strictly non-secret status metadata.
+ * strictly non-secret diagnostic codes and status metadata.
  */
 export function runHistoryLivePreflight(
   env: NodeJS.ProcessEnv = process.env
@@ -21,15 +22,18 @@ export function runHistoryLivePreflight(
     const adminStatus = validated.adminTarget ? 'configured_isolated' : 'not_configured';
     return {
       ok: true,
+      code: null,
       summaryLine:
         `Preflight PASS: role=${validated.runtimeTarget.username || validated.requiredRole}, ` +
         `ssl=verify-full, host_match=true, prod_blocked=true, admin_url=${adminStatus}.`,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const code = err instanceof NeonBranchGuardError ? err.code : 'PREFLIGHT_BLOCKED';
     return {
       ok: false,
-      summaryLine: `Preflight BLOCKED: ${redactSensitiveText(message, { maxLength: 320 })}`,
+      code,
+      summaryLine: `Preflight BLOCKED [${code}]: ${redactSensitiveText(message, { maxLength: 320 })}`,
     };
   }
 }

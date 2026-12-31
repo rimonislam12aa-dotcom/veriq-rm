@@ -167,13 +167,13 @@ function checkRuntimeDsn(env: NodeJS.ProcessEnv, key: string): EnvCheckStatus {
 
 function checkCredentialSeparation(env: NodeJS.ProcessEnv): EnvCheckStatus {
   const admins = [
-    (env[HISTORY_ROLE_ADMIN_DSN_ENV] ?? '').trim(),
-    (env.VERIQ_HISTORY_LIVE_ADMIN_URL ?? '').trim(),
-  ].filter(Boolean);
+    env[HISTORY_ROLE_ADMIN_DSN_ENV],
+    env.VERIQ_HISTORY_LIVE_ADMIN_URL,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
   const runtimes = [
-    (env.DATABASE_URL_HISTORY ?? '').trim(),
-    (env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim(),
-  ].filter(Boolean);
+    env.DATABASE_URL_HISTORY,
+    env.VERIQ_HISTORY_LIVE_DB_URL,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 
   if (admins.length === 0 && runtimes.length === 0) return 'MISSING';
   for (const admin of admins) {

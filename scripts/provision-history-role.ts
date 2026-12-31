@@ -112,9 +112,9 @@ export function validateHistoryRoleProvisionConfig(
   const adminCreds = extractPostgresDsnCredentials(target.normalizedDsn);
   const adminPassword = adminCreds?.password ?? '';
   const runtimeCandidates = [
-    (env.DATABASE_URL_HISTORY ?? '').trim(),
-    (env.VERIQ_HISTORY_LIVE_DB_URL ?? '').trim(),
-  ].filter(Boolean);
+    env.DATABASE_URL_HISTORY,
+    env.VERIQ_HISTORY_LIVE_DB_URL,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 
   for (const runtimeDsn of runtimeCandidates) {
     if (runtimeDsn === target.normalizedDsn) {

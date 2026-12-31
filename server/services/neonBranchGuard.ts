@@ -64,9 +64,12 @@ const TRUTHY_COMPAT_VALUES = new Set(['true', '1', 'yes']);
 const REQUIRED_REMOTE_SSL_MODE = 'verify-full';
 
 export class NeonBranchGuardError extends Error {
-  constructor(message: string) {
+  public readonly code: string;
+
+  constructor(message: string, code: string = 'NEON_BRANCH_GUARD_ERROR') {
     super(redactSensitiveText(message, { maxLength: 320 }));
     this.name = 'NeonBranchGuardError';
+    this.code = code;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -114,104 +117,32 @@ export interface ValidatedHistoryLiveTestEnv {
 function assertNoForbiddenRawChars(raw: string, label: string): void {
   if (BOM_RE.test(raw)) {
     throw new NeonBranchGuardError(
-      `${label} is malformed (contains UTF-8 BOM character).`
+      `${label} is malformed (contains UTF-8 BOM character).`,
+      'DSN_BOM'
     );
   }
   if (LINE_BREAK_RE.test(raw)) {
     throw new NeonBranchGuardError(
-      `${label} is malformed (contains CRLF or line break characters).`
+      `${label} is malformed (contains CRLF or line break characters).`,
+      'DSN_LINE_BREAK'
     );
   }
   if (INVISIBLE_UNICODE_OR_C1_RE.test(raw)) {
     throw new NeonBranchGuardError(
-      `${label} is malformed (contains invisible Unicode or C1 control characters).`
+      `${label} is malformed (contains invisible Unicode or C1 control characters).`,
+      'DSN_INVISIBLE_UNICODE'
     );
   }
   if (ASCII_CONTROL_RE.test(raw)) {
     throw new NeonBranchGuardError(
-      `${label} is malformed (contains ASCII control characters).`
+      `${label} is malformed (contains ASCII control characters).`,
+      'DSN_CONTROL_CHAR'
     );
   }
 }
 
 function trimSurroundingAsciiWhitespace(raw: string): string {
   return raw.replace(LEADING_TRAILING_ASCII_WS_RE, '');
-}
-
-/**
- * Strips harmless leading/trailing ASCII spaces/tabs and at most ONE trailing
- * CR/LF sequence (commonly introduced by secret copy/paste) without modifying
- * any internal characters, leading newlines, or multi-line breaks.
- */
-function trimHarmlessDsnBoundaryWhitespace(raw: string): string {
-  return raw
-    .replace(/^[ \t]+/, '')
-    .replace(/[ \t]*(?:\r\n|\r|\n)?[ \t]*$/, '');
-}
-
-/**
- * Encodes literal ASCII spaces (' ') as %20 strictly inside the value of the
- * PostgreSQL `options` query parameter (after the URL path `/`), preserving all
- * other URL components and leaving spaces elsewhere to fail strict checks.
- */
-function encodeSpacesInOptionsQueryParam(dsn: string): string {
-  const schemeMatch = URL_SCHEME_PREFIX_RE.exec(dsn);
-  if (!schemeMatch) {
-    return dsn;
-  }
-  const afterScheme = schemeMatch[0].length;
-  const pathSlash = dsn.indexOf('/', afterScheme);
-  const queryStart = dsn.indexOf('?', afterScheme);
-  if (queryStart === -1 || pathSlash === -1 || queryStart < pathSlash) {
-    return dsn;
-  }
-  const hashStart = dsn.indexOf('#', afterScheme);
-  if (hashStart !== -1 && hashStart < queryStart) {
-    return dsn;
-  }
-  const queryEnd = hashStart === -1 ? dsn.length : hashStart;
-  const rawQuery = dsn.slice(queryStart + 1, queryEnd);
-  if (!rawQuery) {
-    return dsn;
-  }
-
-  let changed = false;
-  const normalizedSegments = rawQuery.split('&').map((segment) => {
-    const eqIndex = segment.indexOf('=');
-    if (eqIndex === -1) {
-      return segment;
-    }
-    const key = segment.slice(0, eqIndex);
-    if (key !== 'options') {
-      return segment;
-    }
-    const value = segment.slice(eqIndex + 1);
-    if (!value.includes(' ')) {
-      return segment;
-    }
-    changed = true;
-    return `${key}=${value.replace(/ /g, '%20')}`;
-  });
-
-  if (!changed) {
-    return dsn;
-  }
-  return `${dsn.slice(0, queryStart + 1)}${normalizedSegments.join('&')}${dsn.slice(queryEnd)}`;
-}
-
-/**
- * Centralized DSN input normalization policy used by every live-guard path:
- * 1. Strips harmless leading/trailing ASCII spaces/tabs and a single trailing CR/LF.
- * 2. Fails closed on BOM, leading/internal/multi-line CR/LF, invisible Unicode, and ASCII control chars.
- * 3. Encodes literal ASCII spaces (' ') as %20 strictly inside the `options` query parameter.
- */
-export function normalizePostgresDsnInput(
-  rawInput: string,
-  dsnLabel: string = 'DSN'
-): string {
-  const trimmed = trimHarmlessDsnBoundaryWhitespace(rawInput);
-  assertNoForbiddenRawChars(trimmed, dsnLabel);
-  return encodeSpacesInOptionsQueryParam(trimmed);
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -370,11 +301,12 @@ function extractSafeHostnameFromUrl(parsed: URL, dsnLabel: string): string {
 }
 
 /**
- * Validates raw DSN syntax & character hygiene using standard URL parsing without
- * reconstructing or mutating credentials. Harmless leading/trailing ASCII
- * spaces/tabs and a single trailing CR/LF are normalized; BOM, leading/internal
- * or multi-line line breaks, invisible Unicode chars, ASCII control characters,
- * and internal whitespace fail closed with clear non-secret reasons.
+ * Authoritative PostgreSQL DSN syntax & component validator using Node.js native
+ * URL parsing without silently trimming or rewriting credentials or URLs.
+ * Rejects leading/trailing accidental whitespace, CR/LF, BOM, invisible Unicode,
+ * control characters, pre-query unencoded whitespace, and invalid components,
+ * while permitting valid percent-encoded credentials and ordinary spaces in
+ * query values (e.g. `options=-c search_path=public`).
  */
 export function normalizeAndValidatePostgresDsn(
   rawInput: string | undefined,
@@ -391,65 +323,169 @@ export function normalizeAndValidatePostgresDsn(
 } {
   if (rawInput === undefined) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} is missing or not configured (DATABASE_URL fallback is forbidden).`
+      `Live test connection blocked: ${dsnLabel} is missing or not configured (DATABASE_URL fallback is forbidden).`,
+      'DSN_MISSING'
     );
   }
 
-  const normalizedDsn = normalizePostgresDsnInput(rawInput, dsnLabel);
+  assertNoForbiddenRawChars(rawInput, dsnLabel);
 
-  if (!normalizedDsn || /change_me/i.test(normalizedDsn)) {
+  if (rawInput === '' || /^[ \t]+$/.test(rawInput)) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} must be explicitly configured (DATABASE_URL fallback is forbidden).`
+      `Live test connection blocked: ${dsnLabel} is empty (DATABASE_URL fallback is forbidden).`,
+      'DSN_EMPTY'
     );
   }
 
-  if (ANY_WHITESPACE_RE.test(normalizedDsn)) {
+  if (/^[ \t]|[ \t]$/.test(rawInput)) {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (contains internal whitespace; percent-encode spaces in passwords as %20).`
+      `${dsnLabel} is malformed (contains accidental leading or trailing whitespace).`,
+      'DSN_BOUNDARY_WHITESPACE'
     );
   }
 
-  if (!URL_SCHEME_PREFIX_RE.test(normalizedDsn)) {
+  if (/\t/.test(rawInput)) {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (missing URL scheme; expected postgresql:// or postgres://).`
+      `${dsnLabel} is malformed (contains horizontal tab character).`,
+      'DSN_CONTROL_CHAR'
+    );
+  }
+
+  if (/change_me/i.test(rawInput)) {
+    throw new NeonBranchGuardError(
+      `Live test connection blocked: ${dsnLabel} must be explicitly configured (DATABASE_URL fallback is forbidden).`,
+      'DSN_PLACEHOLDER'
+    );
+  }
+
+  if (!URL_SCHEME_PREFIX_RE.test(rawInput)) {
+    throw new NeonBranchGuardError(
+      `${dsnLabel} is malformed (missing URL scheme; expected postgresql:// or postgres://).`,
+      'DSN_INVALID_SCHEME'
+    );
+  }
+
+  const queryIdx = rawInput.indexOf('?');
+  const hashIdx = rawInput.indexOf('#');
+  const preQueryEnd =
+    queryIdx !== -1 && hashIdx !== -1
+      ? Math.min(queryIdx, hashIdx)
+      : queryIdx !== -1
+        ? queryIdx
+        : hashIdx !== -1
+          ? hashIdx
+          : rawInput.length;
+  const preQuery = rawInput.slice(0, preQueryEnd);
+
+  if (ANY_WHITESPACE_RE.test(preQuery)) {
+    const schemeSepIdx = preQuery.indexOf('://');
+    const afterScheme = preQuery.slice(schemeSepIdx + 3);
+    const pathSlashIdx = afterScheme.indexOf('/');
+    const rawAuthority = pathSlashIdx === -1 ? afterScheme : afterScheme.slice(0, pathSlashIdx);
+    const rawPathPart = pathSlashIdx === -1 ? '' : afterScheme.slice(pathSlashIdx);
+    const atIdx = rawAuthority.lastIndexOf('@');
+
+    if (atIdx !== -1) {
+      const rawUserInfo = rawAuthority.slice(0, atIdx);
+      const rawHostPort = rawAuthority.slice(atIdx + 1);
+      const colonIdx = rawUserInfo.indexOf(':');
+      if (colonIdx !== -1) {
+        const rawUser = rawUserInfo.slice(0, colonIdx);
+        const rawPass = rawUserInfo.slice(colonIdx + 1);
+        if (ANY_WHITESPACE_RE.test(rawUser)) {
+          throw new NeonBranchGuardError(
+            `${dsnLabel} is malformed (username contains unencoded whitespace).`,
+            'DSN_INVALID_USERNAME'
+          );
+        }
+        if (ANY_WHITESPACE_RE.test(rawPass)) {
+          throw new NeonBranchGuardError(
+            `${dsnLabel} is malformed (password contains unencoded whitespace; percent-encode spaces as %20).`,
+            'DSN_INVALID_PASSWORD'
+          );
+        }
+      } else if (ANY_WHITESPACE_RE.test(rawUserInfo)) {
+        throw new NeonBranchGuardError(
+          `${dsnLabel} is malformed (username contains unencoded whitespace).`,
+          'DSN_INVALID_USERNAME'
+        );
+      }
+      if (ANY_WHITESPACE_RE.test(rawHostPort)) {
+        throw new NeonBranchGuardError(
+          `${dsnLabel} is malformed (hostname or port contains whitespace).`,
+          'DSN_INVALID_HOST'
+        );
+      }
+    } else if (ANY_WHITESPACE_RE.test(rawAuthority)) {
+      throw new NeonBranchGuardError(
+        `${dsnLabel} is malformed (authority contains whitespace).`,
+        'DSN_INVALID_HOST'
+      );
+    }
+
+    if (ANY_WHITESPACE_RE.test(rawPathPart)) {
+      throw new NeonBranchGuardError(
+        `${dsnLabel} is malformed (database path contains unencoded whitespace).`,
+        'DSN_INVALID_DATABASE'
+      );
+    }
+
+    throw new NeonBranchGuardError(
+      `${dsnLabel} is malformed (contains unencoded whitespace before query string).`,
+      'DSN_INVALID_URL'
     );
   }
 
   let parsed: URL;
   try {
-    parsed = new URL(normalizedDsn);
+    parsed = new URL(rawInput);
   } catch {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed and could not be parsed as a PostgreSQL URL.`
+      `${dsnLabel} is malformed and could not be parsed as a PostgreSQL URL.`,
+      'DSN_INVALID_URL'
     );
   }
 
   if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
     throw new NeonBranchGuardError(
-      `${dsnLabel} scheme is invalid; expected postgresql:// or postgres://.`
+      `${dsnLabel} scheme is invalid; expected postgresql:// or postgres://.`,
+      'DSN_INVALID_SCHEME'
     );
   }
 
   if (parsed.hash) {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (contains an unencoded # fragment; percent-encode # in passwords as %23).`
+      `${dsnLabel} is malformed (contains an unencoded # fragment; percent-encode # in passwords as %23).`,
+      'DSN_UNENCODED_FRAGMENT'
     );
   }
 
   if (parsed.search && parsed.search.length > 1) {
     for (const rawPair of parsed.search.slice(1).split('&')) {
       if (!rawPair) continue;
+      const eqIdx = rawPair.indexOf('=');
+      const rawKey = eqIdx === -1 ? rawPair : rawPair.slice(0, eqIdx);
+      let decodedKey: string;
       let decodedPair: string;
       try {
+        decodedKey = decodeURIComponent(rawKey);
         decodedPair = decodeURIComponent(rawPair);
       } catch {
         throw new NeonBranchGuardError(
-          `${dsnLabel} is malformed (invalid percent-encoding in query parameters).`
+          `${dsnLabel} is malformed (invalid percent-encoding in query parameters).`,
+          'DSN_INVALID_QUERY'
         );
       }
-      if (LINE_BREAK_RE.test(decodedPair) || ASCII_CONTROL_RE.test(decodedPair)) {
+      if (ANY_WHITESPACE_RE.test(rawKey) || ANY_WHITESPACE_RE.test(decodedKey)) {
         throw new NeonBranchGuardError(
-          `${dsnLabel} is malformed (query parameters contain invalid control or line-break characters).`
+          `${dsnLabel} is malformed (query parameter name contains whitespace).`,
+          'DSN_INVALID_QUERY'
+        );
+      }
+      if (LINE_BREAK_RE.test(decodedPair) || ASCII_CONTROL_RE.test(decodedPair) || /\t/.test(decodedPair)) {
+        throw new NeonBranchGuardError(
+          `${dsnLabel} is malformed (query parameters contain invalid control or line-break characters).`,
+          'DSN_INVALID_QUERY'
         );
       }
     }
@@ -462,12 +498,14 @@ export function normalizeAndValidatePostgresDsn(
       decodedUser = decodeURIComponent(parsed.username);
     } catch {
       throw new NeonBranchGuardError(
-        `${dsnLabel} is malformed (invalid percent-encoding in username).`
+        `${dsnLabel} is malformed (invalid percent-encoding in username).`,
+        'DSN_INVALID_USERNAME'
       );
     }
     if (ANY_WHITESPACE_RE.test(decodedUser) || /[\x00-\x1f\x7f]/.test(decodedUser)) {
       throw new NeonBranchGuardError(
-        `${dsnLabel} is malformed (username contains invalid whitespace or control characters).`
+        `${dsnLabel} is malformed (username contains invalid whitespace or control characters).`,
+        'DSN_INVALID_USERNAME'
       );
     }
     username = decodedUser.trim() || null;
@@ -476,7 +514,8 @@ export function normalizeAndValidatePostgresDsn(
   const requireUsername = options?.requireUsername !== false;
   if (requireUsername && !username) {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (missing database username).`
+      `${dsnLabel} is malformed (missing database username).`,
+      'DSN_INVALID_USERNAME'
     );
   }
 
@@ -487,12 +526,14 @@ export function normalizeAndValidatePostgresDsn(
       decodedPassword = decodeURIComponent(parsed.password);
     } catch {
       throw new NeonBranchGuardError(
-        `${dsnLabel} is malformed (invalid percent-encoding in password).`
+        `${dsnLabel} is malformed (invalid percent-encoding in password).`,
+        'DSN_INVALID_PASSWORD'
       );
     }
     if (LINE_BREAK_RE.test(decodedPassword) || ASCII_CONTROL_RE.test(decodedPassword)) {
       throw new NeonBranchGuardError(
-        `${dsnLabel} is malformed (password contains encoded control or line-break characters).`
+        `${dsnLabel} is malformed (password contains encoded control or line-break characters).`,
+        'DSN_INVALID_PASSWORD'
       );
     }
     hasPassword = decodedPassword.length > 0;
@@ -501,12 +542,13 @@ export function normalizeAndValidatePostgresDsn(
   const requirePassword = options?.requirePassword !== false;
   if (requirePassword && !hasPassword) {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (missing database password).`
+      `${dsnLabel} is malformed (missing database password).`,
+      'DSN_INVALID_PASSWORD'
     );
   }
 
   return {
-    normalizedDsn,
+    normalizedDsn: rawInput,
     parsed,
     username,
     hasPassword,
@@ -514,23 +556,21 @@ export function normalizeAndValidatePostgresDsn(
 }
 
 /**
- * Safely extracts decoded username and password from a PostgreSQL DSN without
- * reconstructing or logging the connection string. Returns null on invalid URLs
- * or malformed percent encoding.
+ * Safely extracts decoded username and password from a PostgreSQL DSN via the
+ * authoritative validator without reconstructing, trimming, or logging the
+ * connection string. Returns null on invalid URLs or malformed percent encoding.
  */
 export function extractPostgresDsnCredentials(
   rawDsn: string | undefined
 ): ExtractedPostgresCredentials | null {
   if (!rawDsn) return null;
   try {
-    const normalized = normalizePostgresDsnInput(rawDsn, 'DSN');
-    if (!normalized || ANY_WHITESPACE_RE.test(normalized)) return null;
-    const parsed = new URL(normalized);
-    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-      return null;
-    }
+    const { parsed, username } = normalizeAndValidatePostgresDsn(rawDsn, 'DSN', {
+      requireUsername: false,
+      requirePassword: false,
+    });
     return {
-      user: parsed.username ? decodeURIComponent(parsed.username).trim() : '',
+      user: username ?? '',
       password: parsed.password ? decodeURIComponent(parsed.password) : '',
     };
   } catch {
@@ -596,12 +636,14 @@ export function validateLiveNeonTarget(options: {
 
   if (username && forbiddenSet?.has(username)) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} must not authenticate as privileged or forbidden role "${username}".`
+      `Live test connection blocked: ${dsnLabel} must not authenticate as privileged or forbidden role "${username}".`,
+      'DSN_FORBIDDEN_ROLE'
     );
   }
   if (expectedUsername && username !== expectedUsername) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} must authenticate as "${expectedUsername}".`
+      `Live test connection blocked: ${dsnLabel} must authenticate as "${expectedUsername}".`,
+      'DSN_ROLE_MISMATCH'
     );
   }
 
@@ -612,7 +654,8 @@ export function validateLiveNeonTarget(options: {
   ).toLowerCase();
   if (rejectEnv === 'false' || rejectEnv === '0' || rejectEnv === 'no') {
     throw new NeonBranchGuardError(
-      'Live test connection blocked: disabling TLS verification via DATABASE_SSL_REJECT_UNAUTHORIZED is not permitted.'
+      'Live test connection blocked: disabling TLS verification via DATABASE_SSL_REJECT_UNAUTHORIZED is not permitted.',
+      'DSN_INSECURE_SSL'
     );
   }
 
@@ -622,30 +665,35 @@ export function validateLiveNeonTarget(options: {
     const trimmedLowerValue = value.trim().toLowerCase();
     if (FORBIDDEN_DSN_QUERY_PARAMS.has(lowerKey)) {
       throw new NeonBranchGuardError(
-        `${dsnLabel} must not contain the "${lowerKey}" query parameter (target/credential override is forbidden).`
+        `${dsnLabel} must not contain the "${lowerKey}" query parameter (target/credential override is forbidden).`,
+        'DSN_INVALID_QUERY'
       );
     }
     if (lowerKey === 'sslmode') {
       urlSslModes.push(trimmedLowerValue);
       if (INSECURE_SSL_MODES.has(trimmedLowerValue)) {
         throw new NeonBranchGuardError(
-          `Live test connection blocked: insecure sslmode "${trimmedLowerValue}" is not permitted.`
+          `Live test connection blocked: insecure sslmode "${trimmedLowerValue}" is not permitted.`,
+          'DSN_INSECURE_SSL'
         );
       }
       if (!isLoopbackHostname(hostname) && trimmedLowerValue !== REQUIRED_REMOTE_SSL_MODE) {
         throw new NeonBranchGuardError(
-          `Live test connection blocked: remote ${dsnLabel} requires explicit sslmode=${REQUIRED_REMOTE_SSL_MODE}.`
+          `Live test connection blocked: remote ${dsnLabel} requires explicit sslmode=${REQUIRED_REMOTE_SSL_MODE}.`,
+          'DSN_INSECURE_SSL'
         );
       }
     }
     if (lowerKey === 'ssl' && INSECURE_SSL_VALUES.has(trimmedLowerValue)) {
       throw new NeonBranchGuardError(
-        `Live test connection blocked: insecure ssl parameter "${trimmedLowerValue}" is not permitted.`
+        `Live test connection blocked: insecure ssl parameter "${trimmedLowerValue}" is not permitted.`,
+        'DSN_INSECURE_SSL'
       );
     }
     if (lowerKey === 'uselibpqcompat' && TRUTHY_COMPAT_VALUES.has(trimmedLowerValue)) {
       throw new NeonBranchGuardError(
-        `Live test connection blocked: uselibpqcompat=true is not permitted; explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} is required.`
+        `Live test connection blocked: uselibpqcompat=true is not permitted; explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} is required.`,
+        'DSN_INSECURE_SSL'
       );
     }
   }
@@ -657,7 +705,8 @@ export function validateLiveNeonTarget(options: {
       (!envSslMode || envSslMode === REQUIRED_REMOTE_SSL_MODE);
     if (!effectiveHasVerifyFull) {
       throw new NeonBranchGuardError(
-        `Live test connection blocked: remote ${dsnLabel} must enforce sslmode=${REQUIRED_REMOTE_SSL_MODE}.`
+        `Live test connection blocked: remote ${dsnLabel} must enforce sslmode=${REQUIRED_REMOTE_SSL_MODE}.`,
+        'DSN_INSECURE_SSL'
       );
     }
   }
@@ -665,7 +714,8 @@ export function validateLiveNeonTarget(options: {
   const rawPath = (parsed.pathname ?? '').replace(/^\/+/, '');
   if (!rawPath) {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (missing database name).`
+      `${dsnLabel} is malformed (missing database name).`,
+      'DSN_INVALID_DATABASE'
     );
   }
   let databaseName: string;
@@ -673,7 +723,8 @@ export function validateLiveNeonTarget(options: {
     databaseName = decodeURIComponent(rawPath);
   } catch {
     throw new NeonBranchGuardError(
-      `${dsnLabel} is malformed (invalid percent-encoding in database name).`
+      `${dsnLabel} is malformed (invalid percent-encoding in database name).`,
+      'DSN_INVALID_DATABASE'
     );
   }
   if (
@@ -683,22 +734,28 @@ export function validateLiveNeonTarget(options: {
     databaseName.includes('\\') ||
     /[\x00-\x1f\x7f]/.test(databaseName)
   ) {
-    throw new NeonBranchGuardError(`${dsnLabel} contains an invalid database name.`);
+    throw new NeonBranchGuardError(
+      `${dsnLabel} contains an invalid database name.`,
+      'DSN_INVALID_DATABASE'
+    );
   }
 
   if (isProductionDesignatedHost(hostname, blockedHosts)) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} hostname "${hostname}" is designated as a Production/blocked database target.`
+      `Live test connection blocked: ${dsnLabel} hostname "${hostname}" is designated as a Production/blocked database target.`,
+      'DSN_FORBIDDEN_HOST'
     );
   }
   if (requireDirect && isNeonPoolerHostname(hostname)) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} hostname "${hostname}" is a pooler endpoint; direct (non-pooler) endpoint is required.`
+      `Live test connection blocked: ${dsnLabel} hostname "${hostname}" is a pooler endpoint; direct (non-pooler) endpoint is required.`,
+      'DSN_FORBIDDEN_HOST'
     );
   }
   if (hostname !== allowedHostname) {
     throw new NeonBranchGuardError(
-      `Live test connection blocked: ${dsnLabel} hostname "${hostname}" does not match ${HISTORY_LIVE_ALLOWED_HOST_ENV} ("${allowedHostname}").`
+      `Live test connection blocked: ${dsnLabel} hostname "${hostname}" does not match ${HISTORY_LIVE_ALLOWED_HOST_ENV} ("${allowedHostname}").`,
+      'DSN_HOST_MISMATCH'
     );
   }
 
@@ -786,34 +843,28 @@ export function assertSafeHistoryLiveDsn(
     }
   } else if (label === HISTORY_LIVE_ADMIN_URL_ENV) {
     for (const candidateRaw of [env[HISTORY_LIVE_DB_URL_ENV], env.DATABASE_URL_HISTORY]) {
-      if (candidateRaw === undefined) {
-        continue;
-      }
-      let normalizedCandidate: string;
-      try {
-        normalizedCandidate = normalizePostgresDsnInput(candidateRaw, HISTORY_LIVE_DB_URL_ENV);
-      } catch {
-        normalizedCandidate = trimSurroundingAsciiWhitespace(candidateRaw);
-      }
-      if (normalizedCandidate === '') {
+      if (candidateRaw === undefined || candidateRaw === '' || /^[ \t]+$/.test(candidateRaw)) {
         continue;
       }
       const rtCreds = extractPostgresDsnCredentials(candidateRaw);
       const adminCreds = extractPostgresDsnCredentials(target.normalizedDsn);
-      if (target.normalizedDsn === normalizedCandidate) {
+      if (target.normalizedDsn === candidateRaw) {
         throw new NeonBranchGuardError(
-          'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from runtime history credentials.'
+          'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from runtime history credentials.',
+          'CREDENTIAL_SEPARATION_VIOLATION'
         );
       }
       if (adminCreds && rtCreds) {
         if (adminCreds.user && rtCreds.user && adminCreds.user === rtCreds.user) {
           throw new NeonBranchGuardError(
-            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history database role.'
+            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history database role.',
+            'CREDENTIAL_SEPARATION_VIOLATION'
           );
         }
         if (adminCreds.password && rtCreds.password && adminCreds.password === rtCreds.password) {
           throw new NeonBranchGuardError(
-            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history password.'
+            'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must not reuse the runtime history password.',
+            'CREDENTIAL_SEPARATION_VIOLATION'
           );
         }
       }
@@ -829,9 +880,10 @@ export function assertSafeHistoryLiveDsn(
 
 /**
  * Validates the complete History live integration environment contract at once
- * (used identically by GitHub Actions preflight and tests/historyLiveIntegration.test.ts).
+ * (used identically by tests/historyLiveIntegration.test.ts and diagnostics).
  * Clearly separates missing secrets, malformed DSNs, forbidden hosts/roles, and
- * optional admin URL validation without ever opening connections or leaking secrets.
+ * optional admin URL validation without opening connections, trimming/rewriting
+ * credentials, or leaking secrets.
  */
 export function validateHistoryLiveTestEnv(
   env: NodeJS.ProcessEnv = process.env
@@ -839,18 +891,20 @@ export function validateHistoryLiveTestEnv(
   const runtimeRaw = env[HISTORY_LIVE_DB_URL_ENV];
   if (runtimeRaw === undefined) {
     throw new NeonBranchGuardError(
-      `Missing required secret configuration: ${HISTORY_LIVE_DB_URL_ENV} (mapped from GitHub Secret ${HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName}) is not set (DATABASE_URL fallback is forbidden).`
+      `Missing required secret configuration: ${HISTORY_LIVE_DB_URL_ENV} (mapped from GitHub Secret ${HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName}) is not set (DATABASE_URL fallback is forbidden).`,
+      'DSN_MISSING'
     );
   }
-  const normalizedRuntimeInput = normalizePostgresDsnInput(runtimeRaw, HISTORY_LIVE_DB_URL_ENV);
-  if (!normalizedRuntimeInput) {
+  assertNoForbiddenRawChars(runtimeRaw, HISTORY_LIVE_DB_URL_ENV);
+  if (runtimeRaw === '' || /^[ \t]+$/.test(runtimeRaw)) {
     throw new NeonBranchGuardError(
-      `Missing required secret configuration: ${HISTORY_LIVE_DB_URL_ENV} (mapped from GitHub Secret ${HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName}) is empty (DATABASE_URL fallback is forbidden).`
+      `Missing required secret configuration: ${HISTORY_LIVE_DB_URL_ENV} (mapped from GitHub Secret ${HISTORY_LIVE_TEST_ENV_CONTRACT.githubRuntimeSecretName}) is empty (DATABASE_URL fallback is forbidden).`,
+      'DSN_EMPTY'
     );
   }
 
   const runtimeValidated = assertSafeHistoryLiveDsn(
-    normalizedRuntimeInput,
+    runtimeRaw,
     HISTORY_LIVE_DB_URL_ENV,
     false,
     env
@@ -862,14 +916,15 @@ export function validateHistoryLiveTestEnv(
 
   const adminRaw = env[HISTORY_LIVE_ADMIN_URL_ENV];
   if (adminRaw !== undefined && adminRaw !== '') {
-    const normalizedAdminInput = normalizePostgresDsnInput(adminRaw, HISTORY_LIVE_ADMIN_URL_ENV);
-    if (normalizedAdminInput === '') {
+    assertNoForbiddenRawChars(adminRaw, HISTORY_LIVE_ADMIN_URL_ENV);
+    if (/^[ \t]+$/.test(adminRaw)) {
       throw new NeonBranchGuardError(
-        `${HISTORY_LIVE_ADMIN_URL_ENV} is malformed (contains whitespace without a connection URL).`
+        `${HISTORY_LIVE_ADMIN_URL_ENV} is malformed (contains whitespace without a connection URL).`,
+        'DSN_EMPTY'
       );
     }
     const adminValidated = assertSafeHistoryLiveDsn(
-      normalizedAdminInput,
+      adminRaw,
       HISTORY_LIVE_ADMIN_URL_ENV,
       true,
       env
