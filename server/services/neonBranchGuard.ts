@@ -579,6 +579,117 @@ export function extractPostgresDsnCredentials(
 }
 
 /**
+ * Authoritative PostgreSQL TLS / SSL validation function using Node.js native URL.
+ * Recognizes exactly one explicit sslmode=verify-full on remote PostgreSQL connections.
+ * Strictly rejects missing sslmode, duplicate sslmode, conflicting sslmode, insecure
+ * sslmode values (disable, allow, prefer, no-verify, require, verify-ca), insecure
+ * boolean ssl parameters (ssl=false/0/no/off), and insecure uselibpqcompat overrides.
+ * Preserves other valid PostgreSQL query parameters (e.g. options=-c search_path=public).
+ * Never exposes credentials or full DSN in error messages.
+ */
+export function assertAuthoritativePostgresSslMode(options: {
+  parsedUrl: URL;
+  dsnLabel: string;
+  hostname: string;
+  env?: NodeJS.ProcessEnv;
+}): void {
+  const env = options.env ?? process.env;
+  const dsnLabel = options.dsnLabel;
+  const hostname = options.hostname;
+  const isLoopback = isLoopbackHostname(hostname);
+
+  const rejectEnv = trimSurroundingAsciiWhitespace(
+    env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? ''
+  ).toLowerCase();
+  if (rejectEnv === 'false' || rejectEnv === '0' || rejectEnv === 'no') {
+    throw new NeonBranchGuardError(
+      'Live test connection blocked: disabling TLS verification via DATABASE_SSL_REJECT_UNAUTHORIZED is not permitted.',
+      'DSN_INSECURE_SSL'
+    );
+  }
+
+  const sslModes: string[] = [];
+  let hasInsecureSslParam = false;
+  let insecureSslParamVal = '';
+  let hasInsecureLibpqCompat = false;
+
+  for (const [rawKey, rawValue] of options.parsedUrl.searchParams.entries()) {
+    const lowerKey = rawKey.toLowerCase().trim();
+    const lowerVal = rawValue.toLowerCase().trim();
+
+    if (lowerKey === 'sslmode') {
+      sslModes.push(lowerVal);
+    } else if (lowerKey === 'ssl' && INSECURE_SSL_VALUES.has(lowerVal)) {
+      hasInsecureSslParam = true;
+      insecureSslParamVal = lowerVal;
+    } else if (lowerKey === 'uselibpqcompat' && TRUTHY_COMPAT_VALUES.has(lowerVal)) {
+      hasInsecureLibpqCompat = true;
+    }
+  }
+
+  if (hasInsecureSslParam) {
+    throw new NeonBranchGuardError(
+      `Live test connection blocked: insecure ssl parameter "${insecureSslParamVal}" is not permitted.`,
+      'DSN_INSECURE_SSL'
+    );
+  }
+
+  if (hasInsecureLibpqCompat) {
+    throw new NeonBranchGuardError(
+      `Live test connection blocked: uselibpqcompat=true is not permitted; explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} is required.`,
+      'DSN_INSECURE_SSL'
+    );
+  }
+
+  if (!isLoopback && sslModes.length === 0) {
+    throw new NeonBranchGuardError(
+      `Live test connection blocked: remote ${dsnLabel} requires explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} (missing sslmode parameter).`,
+      'DSN_INSECURE_SSL'
+    );
+  }
+
+  if (sslModes.length > 1) {
+    const uniqueModes = Array.from(new Set(sslModes));
+    if (uniqueModes.length > 1) {
+      throw new NeonBranchGuardError(
+        `Live test connection blocked: conflicting sslmode parameters detected in ${dsnLabel} (${uniqueModes.join(', ')}); exactly one explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} is required.`,
+        'DSN_INSECURE_SSL'
+      );
+    }
+    throw new NeonBranchGuardError(
+      `Live test connection blocked: duplicate sslmode parameter detected in ${dsnLabel} (${sslModes.length} instances); exactly one explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} is required.`,
+      'DSN_INSECURE_SSL'
+    );
+  }
+
+  if (sslModes.length === 1) {
+    const singleMode = sslModes[0];
+    if (INSECURE_SSL_MODES.has(singleMode)) {
+      throw new NeonBranchGuardError(
+        `Live test connection blocked: insecure sslmode "${singleMode}" is not permitted.`,
+        'DSN_INSECURE_SSL'
+      );
+    }
+    if (!isLoopback && singleMode !== REQUIRED_REMOTE_SSL_MODE) {
+      throw new NeonBranchGuardError(
+        `Live test connection blocked: remote ${dsnLabel} requires explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} (received "${singleMode}").`,
+        'DSN_INSECURE_SSL'
+      );
+    }
+  }
+
+  if (!isLoopback) {
+    const envSslMode = trimSurroundingAsciiWhitespace(env.PGSSLMODE ?? '').toLowerCase();
+    if (envSslMode && envSslMode !== REQUIRED_REMOTE_SSL_MODE) {
+      throw new NeonBranchGuardError(
+        `Live test connection blocked: remote ${dsnLabel} must enforce sslmode=${REQUIRED_REMOTE_SSL_MODE} (PGSSLMODE was set to "${envSslMode}").`,
+        'DSN_INSECURE_SSL'
+      );
+    }
+  }
+}
+
+/**
  * Validates all required Neon test-branch environment guards and the target DSN
  * strictly BEFORE opening any database connection. Never falls back to DATABASE_URL.
  */
@@ -649,67 +760,24 @@ export function validateLiveNeonTarget(options: {
 
   const hostname = extractSafeHostnameFromUrl(parsed, dsnLabel);
 
-  const rejectEnv = trimSurroundingAsciiWhitespace(
-    env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? ''
-  ).toLowerCase();
-  if (rejectEnv === 'false' || rejectEnv === '0' || rejectEnv === 'no') {
-    throw new NeonBranchGuardError(
-      'Live test connection blocked: disabling TLS verification via DATABASE_SSL_REJECT_UNAUTHORIZED is not permitted.',
-      'DSN_INSECURE_SSL'
-    );
-  }
-
-  const urlSslModes: string[] = [];
-  for (const [key, value] of parsed.searchParams.entries()) {
+  // Check for forbidden query parameters overriding connection credentials
+  for (const [key] of parsed.searchParams.entries()) {
     const lowerKey = key.toLowerCase();
-    const trimmedLowerValue = value.trim().toLowerCase();
     if (FORBIDDEN_DSN_QUERY_PARAMS.has(lowerKey)) {
       throw new NeonBranchGuardError(
         `${dsnLabel} must not contain the "${lowerKey}" query parameter (target/credential override is forbidden).`,
         'DSN_INVALID_QUERY'
       );
     }
-    if (lowerKey === 'sslmode') {
-      urlSslModes.push(trimmedLowerValue);
-      if (INSECURE_SSL_MODES.has(trimmedLowerValue)) {
-        throw new NeonBranchGuardError(
-          `Live test connection blocked: insecure sslmode "${trimmedLowerValue}" is not permitted.`,
-          'DSN_INSECURE_SSL'
-        );
-      }
-      if (!isLoopbackHostname(hostname) && trimmedLowerValue !== REQUIRED_REMOTE_SSL_MODE) {
-        throw new NeonBranchGuardError(
-          `Live test connection blocked: remote ${dsnLabel} requires explicit sslmode=${REQUIRED_REMOTE_SSL_MODE}.`,
-          'DSN_INSECURE_SSL'
-        );
-      }
-    }
-    if (lowerKey === 'ssl' && INSECURE_SSL_VALUES.has(trimmedLowerValue)) {
-      throw new NeonBranchGuardError(
-        `Live test connection blocked: insecure ssl parameter "${trimmedLowerValue}" is not permitted.`,
-        'DSN_INSECURE_SSL'
-      );
-    }
-    if (lowerKey === 'uselibpqcompat' && TRUTHY_COMPAT_VALUES.has(trimmedLowerValue)) {
-      throw new NeonBranchGuardError(
-        `Live test connection blocked: uselibpqcompat=true is not permitted; explicit sslmode=${REQUIRED_REMOTE_SSL_MODE} is required.`,
-        'DSN_INSECURE_SSL'
-      );
-    }
   }
 
-  if (!isLoopbackHostname(hostname)) {
-    const envSslMode = trimSurroundingAsciiWhitespace(env.PGSSLMODE ?? '').toLowerCase();
-    const effectiveHasVerifyFull =
-      urlSslModes.some((m) => m === REQUIRED_REMOTE_SSL_MODE) &&
-      (!envSslMode || envSslMode === REQUIRED_REMOTE_SSL_MODE);
-    if (!effectiveHasVerifyFull) {
-      throw new NeonBranchGuardError(
-        `Live test connection blocked: remote ${dsnLabel} must enforce sslmode=${REQUIRED_REMOTE_SSL_MODE}.`,
-        'DSN_INSECURE_SSL'
-      );
-    }
-  }
+  // Authoritative single-function SSL/TLS mode validation
+  assertAuthoritativePostgresSslMode({
+    parsedUrl: parsed,
+    dsnLabel,
+    hostname,
+    env,
+  });
 
   const rawPath = (parsed.pathname ?? '').replace(/^\/+/, '');
   if (!rawPath) {

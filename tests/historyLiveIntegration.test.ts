@@ -26,6 +26,7 @@ import {
   HISTORY_LIVE_BLOCKED_HOSTS_ENV,
   HISTORY_LIVE_TEST_ENV_CONTRACT,
   NeonBranchGuardError,
+  assertAuthoritativePostgresSslMode,
   assertSafeHistoryLiveDsn,
   connectVerifiedLiveNeonAdapter,
   extractPostgresDsnCredentials,
@@ -750,6 +751,144 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
         }
       );
     }
+  });
+
+  it('16. authoritative SSL mode validation: enforces single sslmode=verify-full and rejects insecure, missing, duplicate, or conflicting SSL settings', () => {
+    const baseAuthority = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb`;
+
+    // 1. ?sslmode=verify-full -> PASS
+    const validVerifyFull = `${baseAuthority}?sslmode=verify-full`;
+    const res1 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: validVerifyFull })
+    );
+    assert.equal(res1.runtimeDsn, validVerifyFull);
+    assert.equal(res1.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+
+    // 2. ?sslmode=require -> REJECT
+    const requireDsn = `${baseAuthority}?sslmode=require`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: requireDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_INSECURE_SSL');
+        assert.match(err.message, /requires explicit sslmode=verify-full/i);
+        assert.match(err.message, /received "require"/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 3. ?sslmode=prefer -> REJECT
+    const preferDsn = `${baseAuthority}?sslmode=prefer`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: preferDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_INSECURE_SSL');
+        assert.match(err.message, /insecure sslmode "prefer" is not permitted/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 4. Missing sslmode -> REJECT
+    const missingSslDsn = `${baseAuthority}?options=-c search_path=public`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: missingSslDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_INSECURE_SSL');
+        assert.match(err.message, /requires explicit sslmode=verify-full/i);
+        assert.match(err.message, /missing sslmode parameter/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 5. Duplicate sslmode (identical) -> REJECT
+    for (const dupDsn of [
+      `${baseAuthority}?sslmode=verify-full&sslmode=verify-full`,
+      `${baseAuthority}?sslmode=verify-full&SSLMODE=verify-full`,
+    ]) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: dupDsn })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_INSECURE_SSL');
+          assert.match(err.message, /duplicate sslmode parameter/i);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+
+    // 6. Conflicting sslmode -> REJECT
+    for (const conflictDsn of [
+      `${baseAuthority}?sslmode=verify-full&sslmode=require`,
+      `${baseAuthority}?sslmode=require&sslmode=verify-full`,
+      `${baseAuthority}?sslmode=verify-full&SSLMODE=disable`,
+    ]) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: conflictDsn })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError);
+          assert.equal(err.code, 'DSN_INSECURE_SSL');
+          assert.match(err.message, /conflicting sslmode parameters/i);
+          assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+          return true;
+        }
+      );
+    }
+
+    // 7. URL-encoded query parameter values -> correct parsing
+    const encodedSslDsn = `${baseAuthority}?sslmode=verify%2Dfull&options=-c%20search_path%3Dpublic`;
+    const res7 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: encodedSslDsn })
+    );
+    assert.equal(res7.runtimeDsn, encodedSslDsn);
+    assert.equal(res7.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+    assert.equal(res7.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+
+    // Direct invocation of assertAuthoritativePostgresSslMode
+    assert.doesNotThrow(() =>
+      assertAuthoritativePostgresSslMode({
+        parsedUrl: res7.runtimeUrl,
+        dsnLabel: 'TEST_DSN',
+        hostname: SYNTH_ALLOWED_HOST,
+        env: makeSyntheticEnv(),
+      })
+    );
+
+    // 8. SSL parameter alongside options=-c search_path=public -> PASS
+    const sslWithOptions = `${baseAuthority}?options=-c search_path=public&sslmode=verify-full`;
+    const res8 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: sslWithOptions })
+    );
+    assert.equal(res8.runtimeDsn, sslWithOptions);
+    assert.equal(res8.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
+    assert.equal(res8.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+
+    // 9. Production hostname -> REJECT
+    const prodDsn = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_PROD_DIRECT}:5432/neondb?sslmode=verify-full`;
+    assert.throws(
+      () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: prodDsn })),
+      (err: unknown) => {
+        assert.ok(err instanceof NeonBranchGuardError);
+        assert.equal(err.code, 'DSN_FORBIDDEN_HOST');
+        assert.match(err.message, /Production\/blocked/i);
+        assert.equal(err.message.includes(SYNTH_RUNTIME_PW), false);
+        return true;
+      }
+    );
+
+    // 10. Authorized migration-test hostname -> PASS
+    const migTestDsn = `postgresql://veriq_api_history:${SYNTH_RUNTIME_PW}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`;
+    const res10 = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: migTestDsn })
+    );
+    assert.equal(res10.runtimeTarget.hostname, SYNTH_ALLOWED_HOST);
+    assert.equal(res10.runtimeTarget.allowedHostname, SYNTH_ALLOWED_HOST);
+    assert.equal(res10.runtimeUrl.searchParams.get('sslmode'), 'verify-full');
   });
 });
 
