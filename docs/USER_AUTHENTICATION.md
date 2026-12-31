@@ -75,6 +75,7 @@ See commented entries in `.env.example`:
 - `VERIQ_AUTH_ARGON2_ITERATIONS` (default `3`, range `1..10`)
 - `ALLOW_CROSS_SITE_USER_COOKIE` (`false` by default; `true` for split-domain deployments)
 - `VERIQ_API_CONTROL_PLANE_REQUIRED_DB_ROLE` (default `veriq_api_control_plane`)
+- `VERIQ_HISTORY_ACCOUNT_OWNERSHIP_ENABLED` (`false` by default on PostgreSQL; set `true` after applying Migration `016` and `db/roles/009`; enabled automatically on SQLite)
 
 ## History Ownership & Migration Plan
 
