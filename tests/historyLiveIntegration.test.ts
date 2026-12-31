@@ -615,6 +615,113 @@ describe('Batch 4C.3.13 History Live DB Env Contract & URL Validation Regression
     assert.match(workflowYaml, /-u DATABASE_URL_HISTORY\b/);
     assert.match(workflowYaml, /::add-mask::/);
   });
+
+  it('15. encodes literal ASCII spaces inside PostgreSQL options query parameter while preserving strict rejection elsewhere', () => {
+    const encodedPw = 'P%40ss%2BWord%232026';
+    const baseAuthority = `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb`;
+
+    // options=-c search_path=public (with surrounding ASCII whitespace) -> normalized to options=-c%20search_path=public
+    const rawWithSpaceOptions = `  ${baseAuthority}?sslmode=verify-full&options=-c search_path=public  `;
+    const expectedNormalized = `${baseAuthority}?sslmode=verify-full&options=-c%20search_path=public`;
+    const validated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({
+        VERIQ_HISTORY_LIVE_DB_URL: rawWithSpaceOptions,
+        VERIQ_HISTORY_LIVE_ADMIN_URL: SYNTH_ADMIN_DSN,
+      })
+    );
+    assert.equal(validated.runtimeDsn, expectedNormalized);
+    assert.equal(validated.runtimeUrl.href, expectedNormalized);
+    assert.equal(validated.runtimeUrl.password, encodedPw);
+    assert.equal(validated.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+    assert.equal(new URL(validated.runtimeDsn).searchParams.get('options'), '-c search_path=public');
+
+    const preflight = runHistoryLivePreflight(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: rawWithSpaceOptions })
+    );
+    assert.equal(preflight.ok, true);
+    assert.match(preflight.summaryLine, /^Preflight PASS: role=veriq_api_history, ssl=verify-full/);
+    assert.equal(preflight.summaryLine.includes(encodedPw), false);
+
+    // options before sslmode & multiple spaces inside options value
+    const multiSpaceDsn = `${baseAuthority}?options=-c search_path=public -c statement_timeout=5000&sslmode=verify-full`;
+    const multiValidated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: multiSpaceDsn })
+    );
+    assert.equal(
+      multiValidated.runtimeDsn,
+      `${baseAuthority}?options=-c%20search_path=public%20-c%20statement_timeout=5000&sslmode=verify-full`
+    );
+    assert.equal(
+      multiValidated.runtimeUrl.searchParams.get('options'),
+      '-c search_path=public -c statement_timeout=5000'
+    );
+
+    // Already percent-encoded options remains idempotent
+    const preEncodedDsn = `${baseAuthority}?sslmode=verify-full&options=-c%20search_path=public`;
+    const preEncodedValidated = validateHistoryLiveTestEnv(
+      makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: preEncodedDsn })
+    );
+    assert.equal(preEncodedValidated.runtimeDsn, preEncodedDsn);
+    assert.equal(preEncodedValidated.runtimeUrl.searchParams.get('options'), '-c search_path=public');
+
+    // Credential separation still catches password reuse when runtime DSN uses raw space in options
+    assert.throws(
+      () =>
+        validateHistoryLiveTestEnv(
+          makeSyntheticEnv({
+            VERIQ_HISTORY_LIVE_DB_URL: rawWithSpaceOptions,
+            VERIQ_HISTORY_LIVE_ADMIN_URL: `postgresql://neondb_owner:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+          })
+        ),
+      /must not reuse the runtime history password/i
+    );
+
+    // Spaces in any other URL component or non-space whitespace in options MUST still be rejected
+    const stillRejectedUrls = [
+      `postgresql://veriq api:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full&options=-c search_path=public`,
+      `postgresql://veriq_api_history:Pw With Space@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full&options=-c search_path=public`,
+      `postgresql://veriq_api_history:my?options=-c bad@${SYNTH_ALLOWED_HOST}:5432/neondb?sslmode=verify-full`,
+      `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST} :5432/neondb?sslmode=verify-full&options=-c search_path=public`,
+      `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:54 32/neondb?sslmode=verify-full&options=-c search_path=public`,
+      `postgresql://veriq_api_history:${encodedPw}@${SYNTH_ALLOWED_HOST}:5432/neon db?sslmode=verify-full&options=-c search_path=public`,
+      `${baseAuthority}?sslmode=verify-full&application_name=veriq app&options=-c search_path=public`,
+      `${baseAuthority}?sslmode=verify full&options=-c search_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c\tsearch_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c search_path=public#frag ment`,
+    ];
+    for (const badUrl of stillRejectedUrls) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: badUrl })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `Expected rejection for ${badUrl}`);
+          assert.match(err.message, /internal whitespace/i);
+          assert.equal(err.message.includes(encodedPw), false);
+          return true;
+        }
+      );
+    }
+
+    // Control characters, BOM, zero-width chars, CRLF, and malformed percent escapes in options still fail closed
+    const badOptionsPayloads = [
+      `${baseAuthority}?sslmode=verify-full&options=-c search_path=public\r\n`,
+      `\uFEFF${baseAuthority}?sslmode=verify-full&options=-c search_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c\u200Bsearch_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c\x00search_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c%ZZsearch_path=public`,
+      `${baseAuthority}?sslmode=verify-full&options=-c%2`,
+      `${baseAuthority}?sslmode=verify-full&options=-c%0Asearch_path=public`,
+    ];
+    for (const badUrl of badOptionsPayloads) {
+      assert.throws(
+        () => validateHistoryLiveTestEnv(makeSyntheticEnv({ VERIQ_HISTORY_LIVE_DB_URL: badUrl })),
+        (err: unknown) => {
+          assert.ok(err instanceof NeonBranchGuardError, `Expected rejection for ${badUrl}`);
+          assert.equal(err.message.includes(encodedPw), false);
+          return true;
+        }
+      );
+    }
+  });
 });
 
 describe('Phase 3F Live PostgreSQL History Integration (Migration_test / Isolated Test DB)', () => {

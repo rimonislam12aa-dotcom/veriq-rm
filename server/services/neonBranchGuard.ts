@@ -138,6 +138,56 @@ function trimSurroundingAsciiWhitespace(raw: string): string {
   return raw.replace(LEADING_TRAILING_ASCII_WS_RE, '');
 }
 
+/**
+ * Encodes literal ASCII spaces (' ') as %20 strictly inside the value of the
+ * PostgreSQL `options` query parameter (after the URL path `/`), preserving all
+ * other URL components and leaving spaces elsewhere to fail strict checks.
+ */
+function encodeSpacesInOptionsQueryParam(dsn: string): string {
+  const schemeMatch = URL_SCHEME_PREFIX_RE.exec(dsn);
+  if (!schemeMatch) {
+    return dsn;
+  }
+  const afterScheme = schemeMatch[0].length;
+  const pathSlash = dsn.indexOf('/', afterScheme);
+  const queryStart = dsn.indexOf('?', afterScheme);
+  if (queryStart === -1 || pathSlash === -1 || queryStart < pathSlash) {
+    return dsn;
+  }
+  const hashStart = dsn.indexOf('#', afterScheme);
+  if (hashStart !== -1 && hashStart < queryStart) {
+    return dsn;
+  }
+  const queryEnd = hashStart === -1 ? dsn.length : hashStart;
+  const rawQuery = dsn.slice(queryStart + 1, queryEnd);
+  if (!rawQuery) {
+    return dsn;
+  }
+
+  let changed = false;
+  const normalizedSegments = rawQuery.split('&').map((segment) => {
+    const eqIndex = segment.indexOf('=');
+    if (eqIndex === -1) {
+      return segment;
+    }
+    const key = segment.slice(0, eqIndex);
+    if (key !== 'options') {
+      return segment;
+    }
+    const value = segment.slice(eqIndex + 1);
+    if (!value.includes(' ')) {
+      return segment;
+    }
+    changed = true;
+    return `${key}=${value.replace(/ /g, '%20')}`;
+  });
+
+  if (!changed) {
+    return dsn;
+  }
+  return `${dsn.slice(0, queryStart + 1)}${normalizedSegments.join('&')}${dsn.slice(queryEnd)}`;
+}
+
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = trimSurroundingAsciiWhitespace(hostname).toLowerCase();
   return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
@@ -319,13 +369,15 @@ export function normalizeAndValidatePostgresDsn(
   }
 
   assertNoForbiddenRawChars(rawInput, dsnLabel);
-  const normalizedDsn = trimSurroundingAsciiWhitespace(rawInput);
+  const trimmedDsn = trimSurroundingAsciiWhitespace(rawInput);
 
-  if (!normalizedDsn || /change_me/i.test(normalizedDsn)) {
+  if (!trimmedDsn || /change_me/i.test(trimmedDsn)) {
     throw new NeonBranchGuardError(
       `Live test connection blocked: ${dsnLabel} must be explicitly configured (DATABASE_URL fallback is forbidden).`
     );
   }
+
+  const normalizedDsn = encodeSpacesInOptionsQueryParam(trimmedDsn);
 
   if (ANY_WHITESPACE_RE.test(normalizedDsn)) {
     throw new NeonBranchGuardError(
@@ -358,6 +410,25 @@ export function normalizeAndValidatePostgresDsn(
     throw new NeonBranchGuardError(
       `${dsnLabel} is malformed (contains an unencoded # fragment; percent-encode # in passwords as %23).`
     );
+  }
+
+  if (parsed.search && parsed.search.length > 1) {
+    for (const rawPair of parsed.search.slice(1).split('&')) {
+      if (!rawPair) continue;
+      let decodedPair: string;
+      try {
+        decodedPair = decodeURIComponent(rawPair);
+      } catch {
+        throw new NeonBranchGuardError(
+          `${dsnLabel} is malformed (invalid percent-encoding in query parameters).`
+        );
+      }
+      if (LINE_BREAK_RE.test(decodedPair) || ASCII_CONTROL_RE.test(decodedPair)) {
+        throw new NeonBranchGuardError(
+          `${dsnLabel} is malformed (query parameters contain invalid control or line-break characters).`
+        );
+      }
+    }
   }
 
   let username: string | null = null;
@@ -430,8 +501,9 @@ export function extractPostgresDsnCredentials(
   try {
     assertNoForbiddenRawChars(rawDsn, 'DSN');
     const trimmed = trimSurroundingAsciiWhitespace(rawDsn);
-    if (!trimmed || ANY_WHITESPACE_RE.test(trimmed)) return null;
-    const parsed = new URL(trimmed);
+    const normalized = encodeSpacesInOptionsQueryParam(trimmed);
+    if (!normalized || ANY_WHITESPACE_RE.test(normalized)) return null;
+    const parsed = new URL(normalized);
     if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
       return null;
     }
@@ -697,7 +769,7 @@ export function assertSafeHistoryLiveDsn(
       }
       const rtCreds = extractPostgresDsnCredentials(candidateRaw);
       const adminCreds = extractPostgresDsnCredentials(target.normalizedDsn);
-      if (target.normalizedDsn === trimSurroundingAsciiWhitespace(candidateRaw)) {
+      if (target.normalizedDsn === encodeSpacesInOptionsQueryParam(trimSurroundingAsciiWhitespace(candidateRaw))) {
         throw new NeonBranchGuardError(
           'Live test connection blocked: VERIQ_HISTORY_LIVE_ADMIN_URL must remain separate from runtime history credentials.'
         );
