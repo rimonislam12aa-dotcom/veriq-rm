@@ -49,13 +49,13 @@ function assertBalancedSqlTokens(sql: string, label: string): void {
 }
 
 describe('VERIQ Batch 4C.3.9 — Migration Ordering & Preservation', () => {
-  it('preserves migrations 001..013, keeps 014 reserved (no fake 014 SQL), and orders 015..017 safely', () => {
+  it('preserves migrations 001..013, keeps 014 reserved (no fake 014 SQL), and orders 015..018 safely', () => {
     const migrations = discoverMigrations();
     const versions = migrations.map((m) => m.version);
 
     assert.deepEqual(versions, [
       '001', '002', '003', '004', '005', '006', '007',
-      '008', '009', '010', '011', '012', '013', '015', '016', '017',
+      '008', '009', '010', '011', '012', '013', '015', '016', '017', '018',
     ]);
     assert.equal(versions.includes('014'), false, 'No fake/empty 014 SQL file may exist');
 
@@ -65,7 +65,7 @@ describe('VERIQ Batch 4C.3.9 — Migration Ordering & Preservation', () => {
     assert.match(spec, /014_api_idempotency_environment_isolation\.sql/);
 
     const checks = runStaticMigrationChecks(migrations);
-    assert.equal(checks.length, 16);
+    assert.equal(checks.length, 17);
     for (const check of checks) {
       assert.equal(check.passed, true, `${check.filename} failed static checks: ${check.issues.join('; ')}`);
     }
