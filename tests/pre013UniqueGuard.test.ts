@@ -67,7 +67,7 @@ function createMockedAdapter(opts: {
       if (sql === PRE_013_API_CREDENTIALS_UNIQUE_GUARD_SQL && opts.failGuardWith) {
         throw opts.failGuardWith;
       }
-      for (const v of ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015']) {
+      for (const v of ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016']) {
         if (sql.includes(`'${v}'`) && sql.includes('INSERT INTO public.schema_migrations')) {
           appliedVersions.add(v);
         }
@@ -129,6 +129,7 @@ describe('VERIQ Pre-013 api_credentials(organization_id, id) Unique Guard', () =
       assert.deepEqual(res.applied, [
         '013_distributed_api_runtime_storage.sql',
         '015_end_user_identity_and_api_key_ownership.sql',
+        '016_user_auth_tokens_and_history_ownership.sql',
       ]);
       const guardIdx = mock.executedSql.indexOf(PRE_013_API_CREDENTIALS_UNIQUE_GUARD_SQL);
       const mig013Idx = mock.executedSql.findIndex((s) => s.includes('CREATE TABLE IF NOT EXISTS public.api_concurrency_leases'));
@@ -136,6 +137,7 @@ describe('VERIQ Pre-013 api_credentials(organization_id, id) Unique Guard', () =
       assert.ok(mig013Idx > guardIdx, 'Pre-013 guard must execute strictly before Migration 013');
       assert.equal(mock.appliedVersions.has('013'), true);
       assert.equal(mock.appliedVersions.has('015'), true);
+      assert.equal(mock.appliedVersions.has('016'), true);
       assert.equal(mock.appliedVersions.has('014'), false);
     } finally {
       await mock.restore();

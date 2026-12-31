@@ -43,6 +43,26 @@ export type OrganizationMemberRole =
   | 'viewer';
 export type OrganizationMemberStatus = 'invited' | 'active' | 'suspended' | 'removed';
 export type CredentialActorKind = 'crawler_admin' | 'registered_user';
+export type UserAuthTokenPurpose = 'email_verification' | 'password_reset';
+export type HistoryAccountLinkSource = 'session_claim' | 'new_authenticated_session';
+
+export interface UserAuthTokenRecord {
+  id: string;
+  userId: string;
+  purpose: UserAuthTokenPurpose;
+  tokenSha256: string;
+  createdAt: string;
+  expiresAt: string;
+  consumedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface HistoryAccountLinkRecord {
+  sessionId: string;
+  userId: string;
+  source: HistoryAccountLinkSource;
+  linkedAt: string;
+}
 
 export const CONTROL_PLANE_DEFAULT_REQUIRED_DB_ROLE = 'veriq_api_control_plane';
 const SAFE_PG_ROLE_RE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -233,6 +253,37 @@ export interface UserIdentityStore {
     reason: string,
     nowIso?: string
   ): Promise<{ revokedSessions: number; revokedCredentials: number }>;
+  markUserEmailVerified(userId: string, verifiedAtIso?: string): Promise<UserRecord>;
+
+  // Single-use expiring verification & password reset tokens (SHA-256 digests only)
+  createAuthToken(input: {
+    userId: string;
+    purpose: UserAuthTokenPurpose;
+    tokenSha256: string;
+    expiresAtIso: string;
+    revokeExisting?: boolean;
+    nowIso?: string;
+  }): Promise<UserAuthTokenRecord>;
+  consumeAuthToken(input: {
+    tokenSha256: string;
+    purpose: UserAuthTokenPurpose;
+    nowIso?: string;
+  }): Promise<{ token: UserAuthTokenRecord; user: UserRecord } | null>;
+  consumePasswordResetTokenAndUpdatePassword(input: {
+    tokenSha256: string;
+    newPasswordHash: string;
+    nowIso?: string;
+  }): Promise<UserRecord | null>;
+
+  // Additive investigation history account ownership links (preserves anonymous history intact)
+  linkHistorySessionToUser(input: {
+    sessionId: string;
+    userId: string;
+    source: HistoryAccountLinkSource;
+    linkedAtIso?: string;
+  }): Promise<HistoryAccountLinkRecord>;
+  getHistorySessionOwnerUserId(sessionId: string): Promise<string | null>;
+  listHistorySessionsForUser(userId: string): Promise<HistoryAccountLinkRecord[]>;
 
   // User sessions (separate from anonymous client_sessions; soft-revocation only in runtime store)
   createUserSession(input: CreateUserSessionInput): Promise<UserSessionRecord>;
@@ -477,6 +528,28 @@ function mapUserSessionRow(row: Record<string, unknown>): UserSessionRecord {
     lastSeenAt: normalizeIsoTimestamp(row.last_seen_at),
     expiresAt: normalizeIsoTimestamp(row.expires_at),
     revokedAt: normalizeNullableIsoTimestamp(row.revoked_at),
+  };
+}
+
+function mapUserAuthTokenRow(row: Record<string, unknown>): UserAuthTokenRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    purpose: String(row.purpose) as UserAuthTokenPurpose,
+    tokenSha256: String(row.token_sha256),
+    createdAt: normalizeIsoTimestamp(row.created_at),
+    expiresAt: normalizeIsoTimestamp(row.expires_at),
+    consumedAt: normalizeNullableIsoTimestamp(row.consumed_at),
+    revokedAt: normalizeNullableIsoTimestamp(row.revoked_at),
+  };
+}
+
+function mapHistoryAccountLinkRow(row: Record<string, unknown>): HistoryAccountLinkRecord {
+  return {
+    sessionId: String(row.session_id),
+    userId: String(row.user_id),
+    source: String(row.source) as HistoryAccountLinkSource,
+    linkedAt: normalizeIsoTimestamp(row.linked_at),
   };
 }
 
@@ -820,6 +893,32 @@ export class SqliteUserIdentityStore implements UserIdentityStore {
       CREATE INDEX IF NOT EXISTS idx_sqlite_org_members_user_status
         ON organization_members (user_id, status, organization_id)
         WHERE user_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS user_auth_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        purpose TEXT NOT NULL CHECK (purpose IN ('email_verification', 'password_reset')),
+        token_sha256 TEXT NOT NULL UNIQUE CHECK (length(token_sha256) = 64),
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        revoked_at TEXT,
+        CHECK (expires_at > created_at)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sqlite_user_auth_tokens_user_purpose
+        ON user_auth_tokens (user_id, purpose, expires_at DESC)
+        WHERE consumed_at IS NULL AND revoked_at IS NULL;
+
+      CREATE TABLE IF NOT EXISTS investigation_history_account_links (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        source TEXT NOT NULL CHECK (source IN ('session_claim', 'new_authenticated_session')),
+        linked_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sqlite_history_account_links_user
+        ON investigation_history_account_links (user_id, linked_at DESC);
     `);
 
     // Add Migration 015 nullable ownership/label columns cleanly without altering existing rows
@@ -1977,6 +2076,206 @@ export class SqliteUserIdentityStore implements UserIdentityStore {
         .get(orgId, credId) as Record<string, unknown>;
       return mapPublicCredentialRow(updated);
     });
+  }
+
+  public async markUserEmailVerified(
+    userId: string,
+    verifiedAtIso = new Date().toISOString()
+  ): Promise<UserRecord> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const res = this.db
+      .prepare(
+        'UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?), updated_at = ? WHERE id = ?'
+      )
+      .run(verifiedAtIso, verifiedAtIso, cleanUserId);
+    if (!res.changes) {
+      throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+    }
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(cleanUserId) as Record<string, unknown>;
+    return mapUserRow(row);
+  }
+
+  public async createAuthToken(input: {
+    userId: string;
+    purpose: UserAuthTokenPurpose;
+    tokenSha256: string;
+    expiresAtIso: string;
+    revokeExisting?: boolean;
+    nowIso?: string;
+  }): Promise<UserAuthTokenRecord> {
+    const id = generateUuidV7();
+    const userId = assertValidUuid(input.userId, 'userId');
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    return this.runInTransaction(() => {
+      if (input.revokeExisting !== false) {
+        this.db
+          .prepare(
+            `UPDATE user_auth_tokens
+             SET revoked_at = ?
+             WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL AND revoked_at IS NULL`
+          )
+          .run(nowIso, userId, input.purpose);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO user_auth_tokens (id, user_id, purpose, token_sha256, created_at, expires_at, consumed_at, revoked_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`
+        )
+        .run(id, userId, input.purpose, input.tokenSha256, nowIso, input.expiresAtIso);
+      const row = this.db.prepare('SELECT * FROM user_auth_tokens WHERE id = ?').get(id) as Record<string, unknown>;
+      return mapUserAuthTokenRow(row);
+    });
+  }
+
+  public async consumeAuthToken(input: {
+    tokenSha256: string;
+    purpose: UserAuthTokenPurpose;
+    nowIso?: string;
+  }): Promise<{ token: UserAuthTokenRecord; user: UserRecord } | null> {
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    return this.runInTransaction(() => {
+      const tokenRow = this.db
+        .prepare(
+          `SELECT * FROM user_auth_tokens
+           WHERE token_sha256 = ? AND purpose = ? LIMIT 1`
+        )
+        .get(input.tokenSha256, input.purpose) as Record<string, unknown> | undefined;
+      if (!tokenRow) return null;
+      const token = mapUserAuthTokenRow(tokenRow);
+      if (token.consumedAt || token.revokedAt) return null;
+      const expiresMs = Date.parse(token.expiresAt);
+      const nowMs = Date.parse(nowIso);
+      if (!Number.isFinite(expiresMs) || !Number.isFinite(nowMs) || expiresMs <= nowMs) {
+        return null;
+      }
+      const updateRes = this.db
+        .prepare(
+          `UPDATE user_auth_tokens
+           SET consumed_at = ?
+           WHERE id = ? AND consumed_at IS NULL AND revoked_at IS NULL`
+        )
+        .run(nowIso, token.id);
+      if (Number(updateRes.changes ?? 0) !== 1) return null;
+      const userRow = this.db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(token.userId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!userRow) return null;
+      return {
+        token: { ...token, consumedAt: nowIso },
+        user: mapUserRow(userRow),
+      };
+    });
+  }
+
+  public async consumePasswordResetTokenAndUpdatePassword(input: {
+    tokenSha256: string;
+    newPasswordHash: string;
+    nowIso?: string;
+  }): Promise<UserRecord | null> {
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    return this.runInTransaction(() => {
+      const tokenRow = this.db
+        .prepare(
+          `SELECT * FROM user_auth_tokens
+           WHERE token_sha256 = ? AND purpose = 'password_reset' LIMIT 1`
+        )
+        .get(input.tokenSha256) as Record<string, unknown> | undefined;
+      if (!tokenRow) return null;
+      const token = mapUserAuthTokenRow(tokenRow);
+      if (token.consumedAt || token.revokedAt) return null;
+      const expiresMs = Date.parse(token.expiresAt);
+      const nowMs = Date.parse(nowIso);
+      if (!Number.isFinite(expiresMs) || !Number.isFinite(nowMs) || expiresMs <= nowMs) {
+        return null;
+      }
+      const userRow = this.db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(token.userId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!userRow) return null;
+      const user = mapUserRow(userRow);
+      if (user.status !== 'active') return null;
+      const consumeRes = this.db
+        .prepare(
+          `UPDATE user_auth_tokens
+           SET consumed_at = ?
+           WHERE id = ? AND consumed_at IS NULL AND revoked_at IS NULL`
+        )
+        .run(nowIso, token.id);
+      if (Number(consumeRes.changes ?? 0) !== 1) return null;
+      // Revoke any other pending reset tokens for this user
+      this.db
+        .prepare(
+          `UPDATE user_auth_tokens
+           SET revoked_at = ?
+           WHERE user_id = ? AND purpose = 'password_reset' AND id <> ? AND consumed_at IS NULL AND revoked_at IS NULL`
+        )
+        .run(nowIso, user.id, token.id);
+      this.db
+        .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+        .run(input.newPasswordHash, nowIso, user.id);
+      // Revoke ALL active user sessions after password reset
+      this.db
+        .prepare('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+        .run(nowIso, user.id);
+      const updatedRow = this.db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(user.id) as Record<string, unknown>;
+      return mapUserRow(updatedRow);
+    });
+  }
+
+  public async linkHistorySessionToUser(input: {
+    sessionId: string;
+    userId: string;
+    source: HistoryAccountLinkSource;
+    linkedAtIso?: string;
+  }): Promise<HistoryAccountLinkRecord> {
+    const cleanSessionId = assertValidUuid(input.sessionId, 'sessionId');
+    const cleanUserId = assertValidUuid(input.userId, 'userId');
+    const linkedAtIso = input.linkedAtIso ?? new Date().toISOString();
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM investigation_history_account_links WHERE session_id = ? LIMIT 1')
+        .get(cleanSessionId) as Record<string, unknown> | undefined;
+      if (existing) {
+        const mapped = mapHistoryAccountLinkRow(existing);
+        if (mapped.userId !== cleanUserId) {
+          throw new ConflictError('This history session is already linked to another account.', {
+            code: 'HISTORY_SESSION_OWNED_BY_OTHER_USER',
+          });
+        }
+        return mapped;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO investigation_history_account_links (session_id, user_id, source, linked_at)
+           VALUES (?, ?, ?, ?)`
+        )
+        .run(cleanSessionId, cleanUserId, input.source, linkedAtIso);
+      const inserted = this.db
+        .prepare('SELECT * FROM investigation_history_account_links WHERE session_id = ? LIMIT 1')
+        .get(cleanSessionId) as Record<string, unknown>;
+      return mapHistoryAccountLinkRow(inserted);
+    });
+  }
+
+  public async getHistorySessionOwnerUserId(sessionId: string): Promise<string | null> {
+    if (!isValidUuid(sessionId)) return null;
+    const row = this.db
+      .prepare('SELECT user_id FROM investigation_history_account_links WHERE session_id = ? LIMIT 1')
+      .get(sessionId.trim().toLowerCase()) as { user_id?: unknown } | undefined;
+    return row?.user_id ? String(row.user_id) : null;
+  }
+
+  public async listHistorySessionsForUser(userId: string): Promise<HistoryAccountLinkRecord[]> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM investigation_history_account_links
+         WHERE user_id = ?
+         ORDER BY linked_at DESC, session_id DESC
+         LIMIT 200`
+      )
+      .all(cleanUserId) as Record<string, unknown>[];
+    return rows.map(mapHistoryAccountLinkRow);
   }
 }
 
@@ -3196,6 +3495,225 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
       });
     } catch (err) {
       throw sanitizeStoreError(err, 'Failed to revoke API credential.');
+    }
+  }
+
+  public async markUserEmailVerified(
+    userId: string,
+    verifiedAtIso = new Date().toISOString()
+  ): Promise<UserRecord> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const adapter = await this.ensureAdapterReady();
+    try {
+      const res = await adapter.query(
+        `UPDATE public.users
+         SET email_verified_at = COALESCE(email_verified_at, $2::timestamptz),
+             updated_at = $2::timestamptz
+         WHERE id = $1::uuid
+         RETURNING *;`,
+        [cleanUserId, verifiedAtIso]
+      );
+      if (res.rows.length === 0) {
+        throw new NotFoundError('User account not found.', { code: 'USER_NOT_FOUND' });
+      }
+      return mapUserRow(res.rows[0]);
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to mark user email verified.');
+    }
+  }
+
+  public async createAuthToken(input: {
+    userId: string;
+    purpose: UserAuthTokenPurpose;
+    tokenSha256: string;
+    expiresAtIso: string;
+    revokeExisting?: boolean;
+    nowIso?: string;
+  }): Promise<UserAuthTokenRecord> {
+    const id = generateUuidV7();
+    const cleanUserId = assertValidUuid(input.userId, 'userId');
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    const adapter = await this.ensureAdapterReady();
+    try {
+      return await adapter.transaction(async (client) => {
+        if (input.revokeExisting !== false) {
+          await client.query(
+            `UPDATE public.user_auth_tokens
+             SET revoked_at = $3::timestamptz
+             WHERE user_id = $1::uuid AND purpose = $2 AND consumed_at IS NULL AND revoked_at IS NULL;`,
+            [cleanUserId, input.purpose, nowIso]
+          );
+        }
+        const res = await client.query(
+          `INSERT INTO public.user_auth_tokens (id, user_id, purpose, token_sha256, created_at, expires_at, consumed_at, revoked_at)
+           VALUES ($1::uuid, $2::uuid, $3, $4, $5::timestamptz, $6::timestamptz, NULL, NULL)
+           RETURNING *;`,
+          [id, cleanUserId, input.purpose, input.tokenSha256, nowIso, input.expiresAtIso]
+        );
+        return mapUserAuthTokenRow(res.rows[0]);
+      });
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to create auth verification token.');
+    }
+  }
+
+  public async consumeAuthToken(input: {
+    tokenSha256: string;
+    purpose: UserAuthTokenPurpose;
+    nowIso?: string;
+  }): Promise<{ token: UserAuthTokenRecord; user: UserRecord } | null> {
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    const adapter = await this.ensureAdapterReady();
+    try {
+      return await adapter.transaction(async (client) => {
+        const consumedRes = await client.query(
+          `UPDATE public.user_auth_tokens
+           SET consumed_at = $3::timestamptz
+           WHERE token_sha256 = $1
+             AND purpose = $2
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+             AND expires_at > $3::timestamptz
+           RETURNING *;`,
+          [input.tokenSha256, input.purpose, nowIso]
+        );
+        if (consumedRes.rows.length !== 1) return null;
+        const token = mapUserAuthTokenRow(consumedRes.rows[0]);
+        const userRes = await client.query(
+          'SELECT * FROM public.users WHERE id = $1::uuid LIMIT 1;',
+          [token.userId]
+        );
+        if (userRes.rows.length === 0) return null;
+        return { token, user: mapUserRow(userRes.rows[0]) };
+      });
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to consume auth verification token.');
+    }
+  }
+
+  public async consumePasswordResetTokenAndUpdatePassword(input: {
+    tokenSha256: string;
+    newPasswordHash: string;
+    nowIso?: string;
+  }): Promise<UserRecord | null> {
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    const adapter = await this.ensureAdapterReady();
+    try {
+      return await adapter.transaction(async (client) => {
+        const consumedRes = await client.query(
+          `UPDATE public.user_auth_tokens
+           SET consumed_at = $2::timestamptz
+           WHERE token_sha256 = $1
+             AND purpose = 'password_reset'
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+             AND expires_at > $2::timestamptz
+           RETURNING *;`,
+          [input.tokenSha256, nowIso]
+        );
+        if (consumedRes.rows.length !== 1) return null;
+        const token = mapUserAuthTokenRow(consumedRes.rows[0]);
+        const userRes = await client.query(
+          'SELECT * FROM public.users WHERE id = $1::uuid LIMIT 1 FOR UPDATE;',
+          [token.userId]
+        );
+        if (userRes.rows.length === 0) return null;
+        const user = mapUserRow(userRes.rows[0]);
+        if (user.status !== 'active') return null;
+        await client.query(
+          `UPDATE public.user_auth_tokens
+           SET revoked_at = $3::timestamptz
+           WHERE user_id = $1::uuid AND purpose = 'password_reset' AND id <> $2::uuid AND consumed_at IS NULL AND revoked_at IS NULL;`,
+          [user.id, token.id, nowIso]
+        );
+        const updatedRes = await client.query(
+          'UPDATE public.users SET password_hash = $2, updated_at = $3::timestamptz WHERE id = $1::uuid RETURNING *;',
+          [user.id, input.newPasswordHash, nowIso]
+        );
+        await client.query(
+          'UPDATE public.user_sessions SET revoked_at = $2::timestamptz WHERE user_id = $1::uuid AND revoked_at IS NULL;',
+          [user.id, nowIso]
+        );
+        return mapUserRow(updatedRes.rows[0]);
+      });
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to reset user password.');
+    }
+  }
+
+  public async linkHistorySessionToUser(input: {
+    sessionId: string;
+    userId: string;
+    source: HistoryAccountLinkSource;
+    linkedAtIso?: string;
+  }): Promise<HistoryAccountLinkRecord> {
+    const cleanSessionId = assertValidUuid(input.sessionId, 'sessionId');
+    const cleanUserId = assertValidUuid(input.userId, 'userId');
+    const linkedAtIso = input.linkedAtIso ?? new Date().toISOString();
+    const adapter = await this.ensureAdapterReady();
+    try {
+      return await adapter.transaction(async (client) => {
+        const insertRes = await client.query(
+          `INSERT INTO public.investigation_history_account_links (session_id, user_id, source, linked_at)
+           VALUES ($1::uuid, $2::uuid, $3, $4::timestamptz)
+           ON CONFLICT (session_id) DO NOTHING
+           RETURNING *;`,
+          [cleanSessionId, cleanUserId, input.source, linkedAtIso]
+        );
+        if (insertRes.rows.length === 1) {
+          return mapHistoryAccountLinkRow(insertRes.rows[0]);
+        }
+        const existingRes = await client.query(
+          'SELECT * FROM public.investigation_history_account_links WHERE session_id = $1::uuid LIMIT 1;',
+          [cleanSessionId]
+        );
+        if (existingRes.rows.length === 0) {
+          throw new ConflictError('Unable to verify history session ownership.', {
+            code: 'HISTORY_SESSION_LINK_CONFLICT',
+          });
+        }
+        const mapped = mapHistoryAccountLinkRow(existingRes.rows[0]);
+        if (mapped.userId !== cleanUserId) {
+          throw new ConflictError('This history session is already linked to another account.', {
+            code: 'HISTORY_SESSION_OWNED_BY_OTHER_USER',
+          });
+        }
+        return mapped;
+      });
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to link history session to account.');
+    }
+  }
+
+  public async getHistorySessionOwnerUserId(sessionId: string): Promise<string | null> {
+    if (!isValidUuid(sessionId)) return null;
+    const adapter = await this.ensureAdapterReady();
+    try {
+      const res = await adapter.query(
+        'SELECT user_id FROM public.investigation_history_account_links WHERE session_id = $1::uuid LIMIT 1;',
+        [sessionId.trim().toLowerCase()]
+      );
+      const row = res.rows[0] as { user_id?: unknown } | undefined;
+      return row?.user_id ? String(row.user_id) : null;
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to check history session ownership.');
+    }
+  }
+
+  public async listHistorySessionsForUser(userId: string): Promise<HistoryAccountLinkRecord[]> {
+    const cleanUserId = assertValidUuid(userId, 'userId');
+    const adapter = await this.ensureAdapterReady();
+    try {
+      const res = await adapter.query(
+        `SELECT * FROM public.investigation_history_account_links
+         WHERE user_id = $1::uuid
+         ORDER BY linked_at DESC, session_id DESC
+         LIMIT 200;`,
+        [cleanUserId]
+      );
+      return res.rows.map(mapHistoryAccountLinkRow);
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to list linked history sessions.');
     }
   }
 }

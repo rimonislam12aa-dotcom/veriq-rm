@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { argon2id } from '@noble/hashes/argon2.js';
 import type { NextFunction, Request, Response } from 'express';
 import { createBruteForceTracker, type BruteForceTracker } from '../adminAuth.js';
 import {
@@ -39,12 +40,21 @@ export const USER_PASSWORD_MIN_LENGTH = 10;
 export const USER_PASSWORD_MAX_LENGTH = 256;
 export const USER_SESSION_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 export const USER_SESSION_TOUCH_INTERVAL_MS = 60 * 1000; // 1 min
+export const EMAIL_VERIFY_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+export const PASSWORD_RESET_DEFAULT_TTL_MS = 60 * 60 * 1000; // 1h
+
+export const ARGON2ID_DEFAULT_MEMORY_KIB = 65_536; // 64 MiB (OWASP baseline)
+export const ARGON2ID_DEFAULT_ITERATIONS = 3;
+export const ARGON2ID_DEFAULT_PARALLELISM = 1;
+export const ARGON2ID_HASH_BYTES = 32;
+export const ARGON2ID_SALT_BYTES = 16;
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
 const DUMMY_SALT = '00112233445566778899aabbccddeeff';
+const DUMMY_ARGON2_SALT = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export interface AuthenticatedUserContext {
@@ -80,15 +90,40 @@ export interface UserAuthResult {
   maxAgeSec: number;
 }
 
+export interface UserAuthNotificationPayload {
+  userId: string;
+  email: string;
+  displayName: string;
+  token: string;
+  expiresAt: string;
+}
+
+export interface UserAuthNotificationSender {
+  sendEmailVerification?: (payload: UserAuthNotificationPayload) => Promise<void> | void;
+  sendPasswordReset?: (payload: UserAuthNotificationPayload) => Promise<void> | void;
+}
+
+export interface Argon2idOptions {
+  memoryKiB?: number;
+  iterations?: number;
+  parallelism?: number;
+}
+
 export interface UserAuthServiceOptions {
   store: UserIdentityStore;
   getEnv?: () => NodeJS.ProcessEnv;
   sessionTtlMs?: number;
+  emailVerifyTtlMs?: number;
+  passwordResetTtlMs?: number;
   loginRateLimitMax?: number;
   registerRateLimitMax?: number;
+  verifyRateLimitMax?: number;
+  resetRateLimitMax?: number;
   lockoutMaxAttempts?: number;
   lockoutWindowMs?: number;
   lockoutDurationMs?: number;
+  argon2Options?: Argon2idOptions;
+  notificationSender?: UserAuthNotificationSender;
   now?: () => number;
 }
 
@@ -163,21 +198,124 @@ export function hashUserPassword(password: string): string {
   return `scrypt$${salt}$${derived.toString('hex')}`;
 }
 
+function resolveArgon2idParams(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides?: Argon2idOptions
+): { m: number; t: number; p: number } {
+  const rawM = overrides?.memoryKiB ?? Number(env.VERIQ_AUTH_ARGON2_MEMORY_KIB);
+  const rawT = overrides?.iterations ?? Number(env.VERIQ_AUTH_ARGON2_ITERATIONS);
+  const rawP = overrides?.parallelism ?? ARGON2ID_DEFAULT_PARALLELISM;
+  const m =
+    Number.isInteger(rawM) && rawM >= 8_192 && rawM <= 262_144
+      ? rawM
+      : ARGON2ID_DEFAULT_MEMORY_KIB;
+  const t = Number.isInteger(rawT) && rawT >= 1 && rawT <= 10 ? rawT : ARGON2ID_DEFAULT_ITERATIONS;
+  const p = Number.isInteger(rawP) && rawP >= 1 && rawP <= 4 ? rawP : ARGON2ID_DEFAULT_PARALLELISM;
+  return { m, t, p };
+}
+
+function toBase64NoPad(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('base64').replace(/=+$/g, '');
+}
+
+function fromBase64NoPad(raw: string): Buffer | null {
+  if (!raw || !/^[A-Za-z0-9+/]+$/.test(raw)) return null;
+  const buf = Buffer.from(raw, 'base64');
+  return buf.length > 0 ? buf : null;
+}
+
 /**
- * Verifies a password against a stored `scrypt$<saltHex>$<derivedHex>` digest in
- * constant time. Executes a dummy scrypt computation when the hash format is invalid
- * or the user does not exist to reduce timing side-channels.
+ * Hashes a password with RFC 9106 Argon2id (pure JS/TS via @noble/hashes, zero native deps)
+ * and encodes the result in standard PHC string format accepted by Migration 015 CHECK:
+ * `$argon2id$v=19$m=<KiB>,t=<iter>,p=<lanes>$<saltB64NoPad>$<hashB64NoPad>`
+ */
+export function hashUserPasswordArgon2id(password: string, options?: Argon2idOptions): string {
+  validateUserPassword(password);
+  const params = resolveArgon2idParams(process.env, options);
+  const salt = crypto.randomBytes(ARGON2ID_SALT_BYTES);
+  const derived = argon2id(Buffer.from(password, 'utf8'), salt, {
+    m: params.m,
+    t: params.t,
+    p: params.p,
+    dkLen: ARGON2ID_HASH_BYTES,
+  });
+  return `$argon2id$v=19$m=${params.m},t=${params.t},p=${params.p}$${toBase64NoPad(salt)}$${toBase64NoPad(derived)}`;
+}
+
+/**
+ * Returns true when a stored password hash uses a legacy algorithm (scrypt) or
+ * lower Argon2id parameters than recommended.
+ */
+export function needsPasswordRehash(storedHash: string | null | undefined): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  if (!storedHash.startsWith('$argon2id$')) return true;
+  const parts = storedHash.split('$');
+  if (parts.length !== 6) return true;
+  const match = /^m=(\d+),t=(\d+),p=(\d+)$/.exec(parts[3]);
+  if (!match) return true;
+  return Number(match[1]) < ARGON2ID_DEFAULT_MEMORY_KIB || Number(match[2]) < ARGON2ID_DEFAULT_ITERATIONS;
+}
+
+/**
+ * Verifies a password against either PHC Argon2id (`$argon2id$v=19$...`) or
+ * legacy `scrypt$<saltHex>$<derivedHex>` digests in constant time.
+ * Always executes a dummy derivation for missing users or malformed hashes to
+ * reduce timing side-channels.
  */
 export function verifyUserPassword(password: string, storedHash: string | null | undefined): boolean {
   const safePassword = typeof password === 'string' ? password : '';
-  if (!storedHash || typeof storedHash !== 'string') {
-    crypto.scryptSync(safePassword, DUMMY_SALT, SCRYPT_KEYLEN, {
-      N: SCRYPT_N,
-      r: SCRYPT_R,
-      p: SCRYPT_P,
+
+  const runDummyArgon2 = (): boolean => {
+    argon2id(Buffer.from(safePassword, 'utf8'), DUMMY_ARGON2_SALT, {
+      m: 8_192,
+      t: 1,
+      p: 1,
+      dkLen: ARGON2ID_HASH_BYTES,
     });
     return false;
+  };
+
+  if (!storedHash || typeof storedHash !== 'string') {
+    return runDummyArgon2();
   }
+
+  // PHC Argon2id format: $argon2id$v=19$m=65536,t=3,p=1$<saltB64>$<hashB64>
+  if (storedHash.startsWith('$argon2id$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 6 || parts[1] !== 'argon2id' || parts[2] !== 'v=19') {
+      return runDummyArgon2();
+    }
+    const paramMatch = /^m=(\d+),t=(\d+),p=(\d+)$/.exec(parts[3]);
+    if (!paramMatch) return runDummyArgon2();
+    const m = Number(paramMatch[1]);
+    const t = Number(paramMatch[2]);
+    const p = Number(paramMatch[3]);
+    // Strict parameter bounds prevent memory/CPU DoS from crafted hash strings
+    if (
+      !Number.isInteger(m) || m < 1_024 || m > 262_144 ||
+      !Number.isInteger(t) || t < 1 || t > 10 ||
+      !Number.isInteger(p) || p < 1 || p > 4
+    ) {
+      return runDummyArgon2();
+    }
+    const salt = fromBase64NoPad(parts[4]);
+    const expected = fromBase64NoPad(parts[5]);
+    if (!salt || !expected || salt.length < 16 || salt.length > 64 || expected.length < 16 || expected.length > 64) {
+      return runDummyArgon2();
+    }
+    const actual = Buffer.from(
+      argon2id(Buffer.from(safePassword, 'utf8'), salt, {
+        m,
+        t,
+        p,
+        dkLen: expected.length,
+      })
+    );
+    if (actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  }
+
+  // Legacy VERIQ scrypt$<saltHex>$<derivedHex> format
   const parts = storedHash.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') {
     crypto.scryptSync(safePassword, DUMMY_SALT, SCRYPT_KEYLEN, {
@@ -427,9 +565,15 @@ export class UserAuthService {
   public readonly store: UserIdentityStore;
   private readonly getEnv: () => NodeJS.ProcessEnv;
   private readonly configuredTtlMs?: number;
+  private readonly configuredVerifyTtlMs?: number;
+  private readonly configuredResetTtlMs?: number;
+  private readonly argon2Options?: Argon2idOptions;
+  private readonly notificationSender: UserAuthNotificationSender | null;
   private readonly now: () => number;
   private readonly loginLimiter: ReturnType<typeof createRateLimiter>;
   private readonly registerLimiter: ReturnType<typeof createRateLimiter>;
+  private readonly verifyLimiter: ReturnType<typeof createRateLimiter>;
+  private readonly resetLimiter: ReturnType<typeof createRateLimiter>;
   private readonly accountLockout: BruteForceTracker;
   private readonly ipLockout: BruteForceTracker;
 
@@ -437,6 +581,10 @@ export class UserAuthService {
     this.store = options.store;
     this.getEnv = options.getEnv ?? (() => process.env);
     this.configuredTtlMs = options.sessionTtlMs;
+    this.configuredVerifyTtlMs = options.emailVerifyTtlMs;
+    this.configuredResetTtlMs = options.passwordResetTtlMs;
+    this.argon2Options = options.argon2Options;
+    this.notificationSender = options.notificationSender ?? null;
     this.now = options.now ?? (() => Date.now());
     this.loginLimiter = createRateLimiter({
       windowMs: 15 * 60_000,
@@ -446,11 +594,48 @@ export class UserAuthService {
       windowMs: 60 * 60_000,
       maxRequests: options.registerRateLimitMax ?? 10,
     });
+    this.verifyLimiter = createRateLimiter({
+      windowMs: 60 * 60_000,
+      maxRequests: options.verifyRateLimitMax ?? 10,
+    });
+    this.resetLimiter = createRateLimiter({
+      windowMs: 60 * 60_000,
+      maxRequests: options.resetRateLimitMax ?? 5,
+    });
     const maxAttempts = options.lockoutMaxAttempts ?? 5;
     const windowMs = options.lockoutWindowMs ?? 15 * 60_000;
     const lockoutMs = options.lockoutDurationMs ?? 15 * 60_000;
     this.accountLockout = createBruteForceTracker(maxAttempts, windowMs, lockoutMs);
     this.ipLockout = createBruteForceTracker(maxAttempts * 3, windowMs, lockoutMs);
+  }
+
+  private getEmailVerifyTtlMs(): number {
+    if (this.configuredVerifyTtlMs !== undefined) return this.configuredVerifyTtlMs;
+    const raw = (this.getEnv().VERIQ_EMAIL_VERIFY_TTL_SEC ?? '').trim();
+    const sec = Number(raw);
+    if (Number.isInteger(sec) && sec >= 300 && sec <= 7 * 24 * 3600) {
+      return sec * 1000;
+    }
+    return EMAIL_VERIFY_DEFAULT_TTL_MS;
+  }
+
+  private getPasswordResetTtlMs(): number {
+    if (this.configuredResetTtlMs !== undefined) return this.configuredResetTtlMs;
+    const raw = (this.getEnv().VERIQ_PASSWORD_RESET_TTL_SEC ?? '').trim();
+    const sec = Number(raw);
+    if (Number.isInteger(sec) && sec >= 300 && sec <= 24 * 3600) {
+      return sec * 1000;
+    }
+    return PASSWORD_RESET_DEFAULT_TTL_MS;
+  }
+
+  private hashWithArgon2id(password: string): string {
+    const params = resolveArgon2idParams(this.getEnv(), this.argon2Options);
+    return hashUserPasswordArgon2id(password, {
+      memoryKiB: params.m,
+      iterations: params.t,
+      parallelism: params.p,
+    });
   }
 
   public getSessionTtlMs(): number {
@@ -496,7 +681,7 @@ export class UserAuthService {
     const emailNormalized = normalizeUserEmail(input.email);
     const displayName = normalizeDisplayName(input.displayName);
     validateUserPassword(input.password);
-    const passwordHash = hashUserPassword(input.password);
+    const passwordHash = this.hashWithArgon2id(input.password);
 
     // Registration creates ONLY the user + session; no organization is auto-created.
     const user = await this.store.createUser({
@@ -789,11 +974,211 @@ export class UserAuthService {
       });
     }
     validateUserPassword(input.newPassword);
-    const newHash = hashUserPassword(input.newPassword);
+    const newHash = this.hashWithArgon2id(input.newPassword);
     await this.store.updateUserPasswordHash(user.id, newHash, {
       revokeOtherThanSessionId: input.keepSessionId ?? null,
       nowIso: new Date(this.now()).toISOString(),
     });
+  }
+
+  /**
+   * Issues a single-use, expiring email verification token (SHA-256 digest only in DB).
+   * Always returns `{ accepted: true }` regardless of account existence to prevent
+   * account enumeration. Never logs or returns the raw token.
+   */
+  public async requestEmailVerification(input: {
+    email: string;
+    clientIp?: string;
+  }): Promise<{ accepted: true }> {
+    const clientIp = input.clientIp ?? 'unknown';
+    const nowMs = this.now();
+    const rateCheck = this.verifyLimiter.check(`verify:${clientIp}`, nowMs);
+    if (!rateCheck.allowed) {
+      throw new RateLimitError('Too many verification requests. Please try again later.', {
+        code: 'AUTH_RATE_LIMITED',
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+    }
+    const emailNormalized = normalizeUserEmail(input.email);
+    const user = await this.store.findUserByEmail(emailNormalized);
+    if (!user || user.status !== 'active' || user.emailVerifiedAt) {
+      return { accepted: true };
+    }
+    const rawToken = generateSecureSessionToken();
+    const tokenSha256 = hashSessionToken(rawToken);
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + this.getEmailVerifyTtlMs()).toISOString();
+    await this.store.createAuthToken({
+      userId: user.id,
+      purpose: 'email_verification',
+      tokenSha256,
+      expiresAtIso: expiresAt,
+      revokeExisting: true,
+      nowIso,
+    });
+    if (this.notificationSender?.sendEmailVerification) {
+      try {
+        await this.notificationSender.sendEmailVerification({
+          userId: user.id,
+          email: user.emailNormalized,
+          displayName: user.displayName,
+          token: rawToken,
+          expiresAt,
+        });
+      } catch {
+        // Notification failures must not reveal account existence or leak tokens
+      }
+    }
+    return { accepted: true };
+  }
+
+  /**
+   * Verifies and atomically consumes a single-use email verification token.
+   */
+  public async confirmEmailVerification(input: {
+    token: string;
+    clientIp?: string;
+  }): Promise<{ verified: true; user: PublicUserSummary }> {
+    const clientIp = input.clientIp ?? 'unknown';
+    const nowMs = this.now();
+    const rateCheck = this.verifyLimiter.check(`verify-confirm:${clientIp}`, nowMs);
+    if (!rateCheck.allowed) {
+      throw new RateLimitError('Too many verification attempts. Please try again later.', {
+        code: 'AUTH_RATE_LIMITED',
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+    }
+    if (!isValidSessionTokenFormat(input.token)) {
+      throw new ValidationError('Invalid or expired verification token.', {
+        code: 'INVALID_OR_EXPIRED_TOKEN',
+      });
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const consumed = await this.store.consumeAuthToken({
+      tokenSha256: hashSessionToken(input.token),
+      purpose: 'email_verification',
+      nowIso,
+    });
+    if (!consumed || consumed.user.status !== 'active') {
+      throw new ValidationError('Invalid or expired verification token.', {
+        code: 'INVALID_OR_EXPIRED_TOKEN',
+      });
+    }
+    const verifiedUser = await this.store.markUserEmailVerified(consumed.user.id, nowIso);
+    return { verified: true, user: toPublicUserSummary(verifiedUser) };
+  }
+
+  /**
+   * Issues a single-use, expiring password reset token (SHA-256 digest only in DB).
+   * Always returns `{ accepted: true }` regardless of account existence to prevent
+   * account enumeration. Never logs or returns the raw token.
+   */
+  public async requestPasswordReset(input: {
+    email: string;
+    clientIp?: string;
+  }): Promise<{ accepted: true }> {
+    const clientIp = input.clientIp ?? 'unknown';
+    const nowMs = this.now();
+    const rateCheck = this.resetLimiter.check(`reset:${clientIp}`, nowMs);
+    if (!rateCheck.allowed) {
+      throw new RateLimitError('Too many password reset requests. Please try again later.', {
+        code: 'AUTH_RATE_LIMITED',
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+    }
+    const emailNormalized = normalizeUserEmail(input.email);
+    const user = await this.store.findUserByEmail(emailNormalized);
+    if (!user || user.status !== 'active') {
+      return { accepted: true };
+    }
+    const rawToken = generateSecureSessionToken();
+    const tokenSha256 = hashSessionToken(rawToken);
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + this.getPasswordResetTtlMs()).toISOString();
+    await this.store.createAuthToken({
+      userId: user.id,
+      purpose: 'password_reset',
+      tokenSha256,
+      expiresAtIso: expiresAt,
+      revokeExisting: true,
+      nowIso,
+    });
+    if (this.notificationSender?.sendPasswordReset) {
+      try {
+        await this.notificationSender.sendPasswordReset({
+          userId: user.id,
+          email: user.emailNormalized,
+          displayName: user.displayName,
+          token: rawToken,
+          expiresAt,
+        });
+      } catch {
+        // Notification failures must not reveal account existence or leak tokens
+      }
+    }
+    return { accepted: true };
+  }
+
+  /**
+   * Atomically consumes a single-use, unexpired password reset token, updates the
+   * user password using Argon2id, and revokes all active user sessions.
+   */
+  public async confirmPasswordReset(input: {
+    token: string;
+    newPassword: string;
+    clientIp?: string;
+  }): Promise<{ reset: true }> {
+    const clientIp = input.clientIp ?? 'unknown';
+    const nowMs = this.now();
+    const rateCheck = this.resetLimiter.check(`reset-confirm:${clientIp}`, nowMs);
+    if (!rateCheck.allowed) {
+      throw new RateLimitError('Too many password reset attempts. Please try again later.', {
+        code: 'AUTH_RATE_LIMITED',
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+    }
+    if (!isValidSessionTokenFormat(input.token)) {
+      throw new ValidationError('Invalid or expired password reset token.', {
+        code: 'INVALID_OR_EXPIRED_TOKEN',
+      });
+    }
+    validateUserPassword(input.newPassword);
+    const newPasswordHash = this.hashWithArgon2id(input.newPassword);
+    const updatedUser = await this.store.consumePasswordResetTokenAndUpdatePassword({
+      tokenSha256: hashSessionToken(input.token),
+      newPasswordHash,
+      nowIso: new Date(nowMs).toISOString(),
+    });
+    if (!updatedUser) {
+      throw new ValidationError('Invalid or expired password reset token.', {
+        code: 'INVALID_OR_EXPIRED_TOKEN',
+      });
+    }
+    return { reset: true };
+  }
+
+  /**
+   * Links a server-verified anonymous history session ID to the authenticated user.
+   * Rejects cross-user claims with 409 Conflict; preserves existing anonymous history rows.
+   */
+  public async claimHistorySessionForUser(
+    userId: string,
+    anonymousSessionId: string
+  ) {
+    return this.store.linkHistorySessionToUser({
+      sessionId: anonymousSessionId,
+      userId,
+      source: 'session_claim',
+      linkedAtIso: new Date(this.now()).toISOString(),
+    });
+  }
+
+  public async listHistorySessionsForUser(userId: string) {
+    return this.store.listHistorySessionsForUser(userId);
+  }
+
+  public async getHistorySessionOwnerUserId(sessionId: string): Promise<string | null> {
+    return this.store.getHistorySessionOwnerUserId(sessionId);
   }
 
   /**

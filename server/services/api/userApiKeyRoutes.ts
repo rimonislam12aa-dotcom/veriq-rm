@@ -1,7 +1,7 @@
 import express, { type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
 import { API_SCOPES, type ApiEnvironment } from './apiAuth.js';
-import { NotFoundError, ValidationError } from './apiError.js';
+import { AuthenticationError, NotFoundError, ValidationError } from './apiError.js';
 import { sendError, sendSuccess } from './apiResponse.js';
 import { MAX_ROTATION_GRACE_SEC } from './apiTenantStore.js';
 import {
@@ -69,6 +69,25 @@ const RevokeOwnedApiKeySchema = z
 const UpdateUserProfileSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
+  })
+  .strict();
+
+const RequestEmailSchema = z
+  .object({
+    email: z.string().trim().min(3).max(254),
+  })
+  .strict();
+
+const ConfirmEmailVerificationSchema = z
+  .object({
+    token: z.string().trim().min(32).max(128),
+  })
+  .strict();
+
+const ConfirmPasswordResetSchema = z
+  .object({
+    token: z.string().trim().min(32).max(128),
+    newPassword: z.string().min(10).max(256),
   })
   .strict();
 
@@ -170,7 +189,7 @@ export function createUserAuthRouter(options: CreateUserAuthRouterOptions): Rout
     }
   });
 
-  router.get('/session', authService.requireUserAuth, (req: Request, res: Response) => {
+  const sendCurrentAuthSession = (req: Request, res: Response): void => {
     const auth = req.userAuth!;
     sendSuccess(
       res,
@@ -181,7 +200,84 @@ export function createUserAuthRouter(options: CreateUserAuthRouterOptions): Rout
       },
       { req, statusCode: 200 }
     );
-  });
+  };
+
+  router.get('/session', authService.requireUserAuth, sendCurrentAuthSession);
+  router.get('/me', authService.requireUserAuth, sendCurrentAuthSession);
+
+  router.post(
+    '/verify-email/request',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = RequestEmailSchema.parse(req.body ?? {});
+        const result = await authService.requestEmailVerification({
+          email: parsed.email,
+          clientIp: resolveClientIp(req),
+        });
+        sendSuccess(res, result, { req, statusCode: 200 });
+      } catch (err) {
+        sendError(res, err, { req });
+      }
+    }
+  );
+
+  router.post(
+    '/verify-email/confirm',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = ConfirmEmailVerificationSchema.parse(req.body ?? {});
+        const result = await authService.confirmEmailVerification({
+          token: parsed.token,
+          clientIp: resolveClientIp(req),
+        });
+        sendSuccess(res, result, { req, statusCode: 200 });
+      } catch (err) {
+        sendError(res, err, { req });
+      }
+    }
+  );
+
+  router.post(
+    '/password-reset/request',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = RequestEmailSchema.parse(req.body ?? {});
+        const result = await authService.requestPasswordReset({
+          email: parsed.email,
+          clientIp: resolveClientIp(req),
+        });
+        sendSuccess(res, result, { req, statusCode: 200 });
+      } catch (err) {
+        sendError(res, err, { req });
+      }
+    }
+  );
+
+  router.post(
+    '/password-reset/confirm',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = ConfirmPasswordResetSchema.parse(req.body ?? {});
+        const result = await authService.confirmPasswordReset({
+          token: parsed.token,
+          newPassword: parsed.newPassword,
+          clientIp: resolveClientIp(req),
+        });
+        authService.clearSessionCookie(req, res);
+        sendSuccess(res, result, { req, statusCode: 200 });
+      } catch (err) {
+        sendError(res, err, { req });
+      }
+    }
+  );
 
   return router;
 }
@@ -191,6 +287,8 @@ export interface CreateUserApiKeysRouterOptions {
   membershipService: OrganizationMembershipService;
   store: UserIdentityStore;
   getEnv?: () => NodeJS.ProcessEnv;
+  /** Optional resolver returning the server-verified anonymous history session ID from cookies. */
+  resolveVerifiedHistorySessionId?: (req: Request, res: Response) => Promise<string | null>;
 }
 
 /**
@@ -201,7 +299,7 @@ export interface CreateUserApiKeysRouterOptions {
  */
 export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions): Router {
   const router = express.Router();
-  const { authService, membershipService, store } = options;
+  const { authService, membershipService, store, resolveVerifiedHistorySessionId } = options;
   const getEnv = options.getEnv ?? (() => process.env);
 
   router.use((_req, res, next) => {
@@ -311,6 +409,57 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
 
   router.post('/sessions/:sessionId/revoke', authService.requireCsrf, handleRevokeSessionById);
   router.delete('/sessions/:sessionId', authService.requireCsrf, handleRevokeSessionById);
+
+  router.get('/history/sessions', async (req: Request, res: Response) => {
+    try {
+      const auth = req.userAuth!;
+      const sessions = await authService.listHistorySessionsForUser(auth.user.id);
+      sendSuccess(res, { sessions }, { req, statusCode: 200 });
+    } catch (err) {
+      sendError(res, err, { req });
+    }
+  });
+
+  router.post(
+    '/history/claim-session',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        if (
+          req.body &&
+          typeof req.body === 'object' &&
+          ('sessionId' in req.body ||
+            'session_id' in req.body ||
+            'anonymousSessionId' in req.body)
+        ) {
+          throw new ValidationError(
+            'Client-supplied session identifiers are not allowed; use the active verified session cookie.',
+            { code: 'UNTRUSTED_SESSION_CLAIM' }
+          );
+        }
+        if (!resolveVerifiedHistorySessionId) {
+          throw new ValidationError('History session claiming is not enabled on this server.', {
+            code: 'HISTORY_CLAIM_UNAVAILABLE',
+          });
+        }
+        // Only link the server-verified cookie session — never trust client-supplied sessionId
+        const verifiedSessionId = await resolveVerifiedHistorySessionId(req, res);
+        if (!verifiedSessionId) {
+          throw new AuthenticationError('An active verified history session cookie is required.', {
+            code: 'HISTORY_SESSION_REQUIRED',
+          });
+        }
+        const link = await authService.claimHistorySessionForUser(
+          req.userAuth!.user.id,
+          verifiedSessionId
+        );
+        sendSuccess(res, { linked: true, link }, { req, statusCode: 200 });
+      } catch (err) {
+        sendError(res, err, { req });
+      }
+    }
+  );
 
   router.get('/organizations', async (req: Request, res: Response) => {
     try {
