@@ -1059,7 +1059,10 @@ export async function verifyLiveNeonServerIdentity(
       `Live test connection blocked: connected database "${dbName}" does not match expected target database "${target.databaseName}".`
     );
   }
-  if (schemaName !== 'public') {
+  const isPermittedSchema =
+    schemaName === 'public' ||
+    (schemaName === 'pg_catalog' && databaseUser === 'veriq_api_history');
+  if (!isPermittedSchema) {
     throw new NeonBranchGuardError(
       `Live test connection blocked: connected default schema "${schemaName || '(unavailable)'}" is not "public".`
     );
