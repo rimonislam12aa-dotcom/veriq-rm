@@ -24,6 +24,13 @@ import {
 import { createHistoryRouter } from './server/historyRoutes.js';
 import { logStructured } from './server/logger.js';
 import {
+  extractSafeHttpAlertContext,
+  getErrorEmailAlertService,
+  shouldAlertForHttpError,
+  type ErrorAlertInput,
+  type ErrorEmailAlertService,
+} from './server/services/errorEmailAlert.js';
+import {
   createHistoryStore,
   HistorySqliteStore,
   type HistoryStore,
@@ -194,6 +201,8 @@ export interface CreateVeriqAppOptions {
   lockoutMaxAttempts?: number;
   runSearch?: typeof runIntelligentWebSearchWithMeta;
   runInvestigate?: typeof runEvidenceInvestigationWithMeta;
+  /** Optional injected error email alert service (defaults to singleton Nodemailer service). */
+  errorAlertService?: ErrorEmailAlertService;
 }
 
 function resolveTrustProxySetting(
@@ -247,6 +256,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   const getEnv = options?.getEnv ?? (() => process.env);
   const env = getEnv();
   const secStatus = validateSecurityEnvironment(env);
+  const errorAlertService = options?.errorAlertService ?? getErrorEmailAlertService();
 
   const store = createPhase2Store({
     sqlitePath: options?.sqlitePath,
@@ -1278,8 +1288,19 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   }
 
   // Guard unexpected non-API errors so stack traces or internals never leak
-  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     logStructured('error', 'http.unhandled_error', 'Unhandled HTTP middleware error.', { error: err });
+    if (shouldAlertForHttpError(err)) {
+      try {
+        errorAlertService.notify({
+          eventType: 'http.unhandled_error',
+          error: err,
+          http: extractSafeHttpAlertContext(req, 500),
+        });
+      } catch {
+        // Alert delivery must never interfere with HTTP error responses
+      }
+    }
     if (res.headersSent) {
       next(err);
       return;
@@ -1317,10 +1338,121 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   };
 }
 
+export interface BoundedShutdownParams {
+  reason: string;
+  forceFailureExit: boolean;
+  fatalAlert?: ErrorAlertInput;
+  shutdown: () => Promise<{ state: string; poolsClosed: boolean; timedOut: boolean }>;
+  waitForDrainCompletion: () => Promise<{ state: string; poolsClosed: boolean; timedOut: boolean }>;
+  getShutdownStatus: () => { state: string; poolsClosed: boolean; timedOut: boolean };
+  forceExitCapMs: number;
+  alertService: ErrorEmailAlertService;
+  fatalAlertTimeoutMs?: number;
+  exit?: (code: number) => void;
+}
+
+/**
+ * Executes bounded graceful shutdown and attempts at most one bounded email alert
+ * for fatal process crashes, shutdown errors, or incomplete non-crash shutdowns.
+ * Email failures or timeouts never prevent final termination.
+ */
+export async function runBoundedShutdownWithAlerts(
+  params: BoundedShutdownParams
+): Promise<{ exitCode: number }> {
+  const exitFn = params.exit ?? ((code: number) => process.exit(code));
+  const alertTimeoutMs = params.fatalAlertTimeoutMs ?? 3_000;
+  let fatalAlertPromise: Promise<unknown> | null = null;
+  let capTimer: NodeJS.Timeout | undefined;
+
+  const dispatchOneAlert = (input: ErrorAlertInput): Promise<unknown> => {
+    if (fatalAlertPromise) return fatalAlertPromise;
+    fatalAlertPromise = Promise.resolve()
+      .then(() => params.alertService.notifyFatal(input, alertTimeoutMs))
+      .catch(() => undefined);
+    return fatalAlertPromise;
+  };
+
+  if (params.fatalAlert) {
+    // Start fatal notification alongside shutdown so we never exceed bounded exit timing
+    void dispatchOneAlert(params.fatalAlert);
+  }
+
+  let exitCode = 0;
+  try {
+    const initialStatus = await params.shutdown();
+    const finalStatus =
+      initialStatus.state === 'blocked_drain_timeout'
+        ? await Promise.race([
+            params.waitForDrainCompletion(),
+            new Promise<typeof initialStatus>((resolve) => {
+              capTimer = setTimeout(() => resolve(params.getShutdownStatus()), params.forceExitCapMs);
+              capTimer.unref?.();
+            }),
+          ])
+        : initialStatus;
+    if (!finalStatus.poolsClosed || finalStatus.state === 'failed' || params.forceFailureExit) {
+      logStructured('error', 'server.shutdown_incomplete', 'Graceful shutdown ended with incomplete or failed state.', {
+        context: {
+          state: finalStatus.state,
+          poolsClosed: finalStatus.poolsClosed,
+          timedOut: finalStatus.timedOut,
+        },
+      });
+      if (!params.fatalAlert && (!finalStatus.poolsClosed || finalStatus.state === 'failed')) {
+        await dispatchOneAlert({
+          eventType: 'server.shutdown_incomplete',
+          severity: 'HIGH',
+          message: 'Graceful shutdown ended with incomplete or failed state.',
+          context: {
+            reason: params.reason,
+            state: finalStatus.state,
+            poolsClosed: finalStatus.poolsClosed,
+            timedOut: finalStatus.timedOut,
+          },
+        });
+      }
+      exitCode = 1;
+    } else {
+      logStructured('info', 'server.shutdown_complete', 'Graceful shutdown completed cleanly.', {
+        context: { state: finalStatus.state, timedOut: finalStatus.timedOut },
+      });
+      exitCode = 0;
+    }
+  } catch (err) {
+    logStructured('error', 'server.shutdown_error', 'Graceful shutdown threw an error.', { error: err });
+    if (!fatalAlertPromise) {
+      await dispatchOneAlert({
+        eventType: 'server.shutdown_error',
+        severity: 'HIGH',
+        error: err,
+        context: { reason: params.reason },
+      });
+    }
+    exitCode = 1;
+  } finally {
+    if (capTimer) clearTimeout(capTimer);
+    if (fatalAlertPromise) {
+      await fatalAlertPromise;
+    }
+    try {
+      params.alertService.close();
+    } catch {
+      // Closing alert transport must never block process termination
+    }
+  }
+
+  exitFn(exitCode);
+  return { exitCode };
+}
+
 let signalShutdownRegistered = false;
 
 async function startServer() {
-  const { app, apiOrchestrator, close } = await createVeriqApp({ autoStartJobWorker: true });
+  const errorAlertService = getErrorEmailAlertService();
+  const { app, apiOrchestrator, close } = await createVeriqApp({
+    autoStartJobWorker: true,
+    errorAlertService,
+  });
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     logStructured('info', 'server.started', `VERIQ server listening on port ${PORT}.`);
   });
@@ -1333,9 +1465,13 @@ async function startServer() {
     const forceExitCapMs = Number.isFinite(rawForceExitMs)
       ? Math.max(1_000, Math.min(Math.floor(rawForceExitMs), 120_000))
       : 15_000;
-    let shutdownInFlight: Promise<void> | null = null;
+    let shutdownInFlight: Promise<{ exitCode: number }> | null = null;
 
-    const executeBoundedShutdown = (reason: string, forceFailureExit: boolean): Promise<void> => {
+    const executeBoundedShutdown = (
+      reason: string,
+      forceFailureExit: boolean,
+      fatalAlert?: ErrorAlertInput
+    ): Promise<{ exitCode: number }> => {
       if (shutdownInFlight) {
         logStructured('warn', 'server.shutdown_repeat', `Ignoring duplicate shutdown trigger (${reason}).`);
         return shutdownInFlight;
@@ -1343,42 +1479,16 @@ async function startServer() {
       logStructured('info', 'server.shutdown_start', `Starting graceful shutdown (${reason}).`, {
         context: { forceExitCapMs },
       });
-      shutdownInFlight = (async () => {
-        let capTimer: NodeJS.Timeout | undefined;
-        try {
-          const initialStatus = await shutdown();
-          const finalStatus =
-            initialStatus.state === 'blocked_drain_timeout'
-              ? await Promise.race([
-                  apiOrchestrator.waitForDrainCompletion(),
-                  new Promise<typeof initialStatus>((resolve) => {
-                    capTimer = setTimeout(() => resolve(apiOrchestrator.getShutdownStatus()), forceExitCapMs);
-                    capTimer.unref?.();
-                  }),
-                ])
-              : initialStatus;
-          if (!finalStatus.poolsClosed || finalStatus.state === 'failed' || forceFailureExit) {
-            logStructured('error', 'server.shutdown_incomplete', 'Graceful shutdown ended with incomplete or failed state.', {
-              context: {
-                state: finalStatus.state,
-                poolsClosed: finalStatus.poolsClosed,
-                timedOut: finalStatus.timedOut,
-              },
-            });
-            process.exit(1);
-            return;
-          }
-          logStructured('info', 'server.shutdown_complete', 'Graceful shutdown completed cleanly.', {
-            context: { state: finalStatus.state, timedOut: finalStatus.timedOut },
-          });
-          process.exit(0);
-        } catch (err) {
-          logStructured('error', 'server.shutdown_error', 'Graceful shutdown threw an error.', { error: err });
-          process.exit(1);
-        } finally {
-          if (capTimer) clearTimeout(capTimer);
-        }
-      })();
+      shutdownInFlight = runBoundedShutdownWithAlerts({
+        reason,
+        forceFailureExit,
+        fatalAlert,
+        shutdown,
+        waitForDrainCompletion: () => apiOrchestrator.waitForDrainCompletion(),
+        getShutdownStatus: () => apiOrchestrator.getShutdownStatus(),
+        forceExitCapMs,
+        alertService: errorAlertService,
+      });
       return shutdownInFlight;
     };
 
@@ -1392,13 +1502,23 @@ async function startServer() {
       logStructured('error', 'process.uncaught_exception', 'Uncaught exception detected; terminating safely.', {
         error: err,
       });
-      void executeBoundedShutdown('uncaughtException', true);
+      void executeBoundedShutdown('uncaughtException', true, {
+        eventType: 'process.uncaught_exception',
+        severity: 'CRITICAL',
+        error: err,
+        context: { reason: 'uncaughtException' },
+      });
     });
     process.on('unhandledRejection', (reason) => {
       logStructured('error', 'process.unhandled_rejection', 'Unhandled promise rejection detected; terminating safely.', {
         error: reason,
       });
-      void executeBoundedShutdown('unhandledRejection', true);
+      void executeBoundedShutdown('unhandledRejection', true, {
+        eventType: 'process.unhandled_rejection',
+        severity: 'CRITICAL',
+        error: reason,
+        context: { reason: 'unhandledRejection' },
+      });
     });
   }
 }
