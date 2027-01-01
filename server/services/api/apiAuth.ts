@@ -1,10 +1,17 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { redactSensitiveText } from '../../redaction.js';
+import {
+  API_KEY_PEPPER_MAX_VERSION,
+  API_KEY_PEPPER_MIN_LENGTH,
+  API_KEY_PEPPER_MIN_VERSION,
+  isValidApiKeyPepperValue,
+} from '../../security.js';
 import type { AuditService } from '../auditService.js';
 import type { EventService } from '../eventService.js';
 import {
   AuthenticationError,
+  classifyError,
   ForbiddenError,
   RateLimitError,
   ServiceUnavailableError,
@@ -46,8 +53,7 @@ export const KEY_PREFIX_RE = /^veriq_(live|test)_([A-Za-z0-9_-]{8,32})$/;
 export const FULL_API_KEY_RE = /^(veriq_(live|test)_([A-Za-z0-9_-]{8,32}))\.([A-Za-z0-9_-]{32,128})$/;
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
-const MIN_PEPPER_LENGTH = 32;
-const PLACEHOLDER_PEPPER_RE = /(?:change_me|your_|my_|placeholder|example_pepper|default_pepper|todo)/i;
+const MIN_PEPPER_LENGTH = API_KEY_PEPPER_MIN_LENGTH;
 
 export interface ParsedApiKey {
   plaintextKey: string;
@@ -125,9 +131,16 @@ export function normalizeApiScopes(raw: unknown): ApiScope[] {
  * Never falls back to a hardcoded secret.
  */
 export function resolveActivePepperVersion(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = (env.VERIQ_API_KEY_PEPPER_VERSION ?? '1').trim();
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1000) {
+  const raw =
+    env.VERIQ_API_KEY_PEPPER_VERSION === undefined
+      ? '1'
+      : env.VERIQ_API_KEY_PEPPER_VERSION.trim();
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < API_KEY_PEPPER_MIN_VERSION ||
+    parsed > API_KEY_PEPPER_MAX_VERSION
+  ) {
     throw new ServiceUnavailableError(
       'API credential pepper version configuration is invalid.',
       { code: 'API_AUTH_PEPPER_UNAVAILABLE' }
@@ -150,7 +163,11 @@ export function resolveApiKeyPepper(
 ): { pepper: string; version: number } {
   const activeVersion = resolveActivePepperVersion(env);
   const requestedVersion = version ?? activeVersion;
-  if (!Number.isInteger(requestedVersion) || requestedVersion < 1) {
+  if (
+    !Number.isInteger(requestedVersion) ||
+    requestedVersion < API_KEY_PEPPER_MIN_VERSION ||
+    requestedVersion > API_KEY_PEPPER_MAX_VERSION
+  ) {
     throw new ServiceUnavailableError(
       'API credential pepper version is invalid.',
       { code: 'API_AUTH_PEPPER_UNAVAILABLE' }
@@ -163,11 +180,7 @@ export function resolveApiKeyPepper(
     requestedVersion === activeVersion ? (env.VERIQ_API_KEY_PEPPER ?? '').trim() : '';
 
   const candidate = versionedVal || fallbackDefault;
-  if (
-    !candidate ||
-    candidate.length < MIN_PEPPER_LENGTH ||
-    PLACEHOLDER_PEPPER_RE.test(candidate)
-  ) {
+  if (!isValidApiKeyPepperValue(candidate)) {
     throw new ServiceUnavailableError(
       'API credential verification secret is not configured.',
       { code: 'API_AUTH_PEPPER_UNAVAILABLE' }
@@ -454,7 +467,18 @@ export class ApiKeyAuthService {
       );
     }
 
-    const authRecord = await this.store.findAuthRecordByPublicKeyId(parsed.publicKeyId);
+    let authRecord: Awaited<ReturnType<ApiCredentialStore['findAuthRecordByPublicKeyId']>>;
+    try {
+      authRecord = await this.store.findAuthRecordByPublicKeyId(parsed.publicKeyId);
+    } catch (lookupErr) {
+      const classified = classifyError(lookupErr);
+      if (classified instanceof ServiceUnavailableError) {
+        throw classified;
+      }
+      throw new ServiceUnavailableError('External API credential store is unavailable.', {
+        code: 'API_AUTH_STORE_UNAVAILABLE',
+      });
+    }
     if (!authRecord) {
       await this.emitAuthAudit({
         eventType: 'api_auth_failed',
@@ -696,6 +720,11 @@ export class ApiKeyAuthService {
       } catch (err) {
         if (err instanceof AuthenticationError || err instanceof ForbiddenError || err instanceof RateLimitError || err instanceof ServiceUnavailableError) {
           sendError(res, err, { ctx });
+          return;
+        }
+        const classified = classifyError(err);
+        if (classified instanceof ServiceUnavailableError) {
+          sendError(res, classified, { ctx });
           return;
         }
         sendError(

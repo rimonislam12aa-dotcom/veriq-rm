@@ -561,11 +561,11 @@ describe('VERIQ Batch 4C.3.11-R3 — Offline Reconciliation Decision Simulation'
 });
 
 describe('VERIQ Batch 4C.3.11-R3 — Migration 013/014/015 Compatibility', () => {
-  it('preserves migration discovery order (001..013, 015..018) with 014 remaining reserved', () => {
+  it('preserves migration discovery order (001..013, 015..019) with 014 remaining reserved', () => {
     const discovered = discoverMigrations();
     assert.deepEqual(
       discovered.map((m) => m.version),
-      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017', '018']
+      ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '015', '016', '017', '018', '019']
     );
     assert.equal(discovered.some((m) => m.version === '014'), false);
     assert.ok(fs.existsSync(path.join(ROOT, 'docs/MIGRATION_014_IDEMPOTENCY_ENVIRONMENT_SPEC.md')));

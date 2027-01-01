@@ -8,4 +8,5 @@ export * from './apiTenantStore.js';
 export * from './apiRateLimit.js';
 export * from './postgresApiRuntime.js';
 export * from './apiCredentialRoutes.js';
+export * from './developerApiRoutes.js';
 export * from './apiOrchestrator.js';

@@ -221,6 +221,21 @@ export function classifyError(err: unknown, uiLanguage: Language = 'en'): ApiErr
     });
   }
 
+  // API gateway PostgreSQL role identity mismatch (avoid circular import from apiTenantStore)
+  if (
+    err instanceof Error &&
+    err.name === 'ApiGatewayRoleError' &&
+    (err as { code?: unknown }).code === 'API_GATEWAY_ROLE_MISMATCH'
+  ) {
+    const message =
+      uiLanguage === 'bn'
+        ? 'এপিআই গেটওয়ে ডেটাবেজ রোল যাচাইকরণ ব্যর্থ হয়েছে।'
+        : 'API gateway database role verification failed.';
+    return new ServiceUnavailableError(message, {
+      code: 'API_GATEWAY_ROLE_MISMATCH',
+    });
+  }
+
   // Job lifecycle & conflict errors
   if (err instanceof JobConflictError) {
     return new ConflictError(err.message, { code: err.code || 'JOB_CONFLICT' });

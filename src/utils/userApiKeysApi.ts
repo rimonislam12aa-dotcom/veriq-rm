@@ -125,10 +125,150 @@ export interface IssuedUserApiKeyResponse {
   credential: UserOwnedApiCredentialSummary;
 }
 
+export interface IssuedDeveloperApiKeyResponse {
+  apiKey: string;
+  credential: UserOwnedApiCredentialSummary;
+  organizationId: string;
+  consumerId: string;
+  warning: string;
+}
+
 export interface RotatedUserApiKeyResponse {
   previous: UserOwnedApiCredentialSummary;
   apiKey: string;
   credential: UserOwnedApiCredentialSummary;
+  warning?: string;
+}
+
+export type RotatedDeveloperApiKeyResponse = RotatedUserApiKeyResponse;
+
+export interface UserUsageBucketStats {
+  requests: number;
+  units: number;
+  errors: number;
+}
+
+export interface UserOrgUsageSummary {
+  organizationId: string;
+  environment: UserApiEnvironment | 'all';
+  totalRequests: number;
+  totalUnits: number;
+  errorCount: number;
+  byEndpoint: Record<string, UserUsageBucketStats>;
+  byCredential?: Record<string, UserUsageBucketStats>;
+  lastRequestAt: string | null;
+  billingStatus: 'PENDING';
+}
+
+export interface ProvisionDeveloperWorkspaceResponse {
+  created: boolean;
+  organization: UserOrganizationRecord;
+  membership: UserOrganizationMembershipRecord;
+  permissions: UserRolePermissions;
+  consumers: UserApiConsumerRecord[];
+}
+
+export interface DeveloperEndpointCatalogEntry {
+  method: string;
+  path: string;
+  scope: string | null;
+  requiresAiKey: boolean;
+  description: string;
+}
+
+export interface DeveloperPortalOverviewResponse {
+  authMode: 'user_session' | 'api_key';
+  platform: string;
+  version: string;
+  evidenceEngine: {
+    independentExecution: boolean;
+    aiSynthesisOptional: boolean;
+    geminiRequired: boolean;
+  };
+  user?: PublicUserSummary;
+  organizations?: UserOrganizationMembershipItem[];
+  supportedScopes: string[];
+  endpoints: DeveloperEndpointCatalogEntry[];
+}
+
+export interface DeveloperPortalUsageResponse {
+  authMode: 'user_session' | 'api_key';
+  usage: UserOrgUsageSummary | null;
+}
+
+export const API_KEY_SCOPE_OPTIONS: ReadonlyArray<{
+  scope: string;
+  labelEn: string;
+  labelBn: string;
+  recommended?: boolean;
+}> = [
+  {
+    scope: 'evidence:verify',
+    labelEn: 'Run independent evidence verification',
+    labelBn: 'স্বাধীন প্রমাণ যাচাই চালান',
+    recommended: true,
+  },
+  {
+    scope: 'evidence:read',
+    labelEn: 'Read verification reports & usage',
+    labelBn: 'যাচাই প্রতিবেদন ও ব্যবহার দেখুন',
+    recommended: true,
+  },
+  {
+    scope: 'evidence:extract',
+    labelEn: 'Deterministic claim extraction',
+    labelBn: 'ডিটারমিনিস্টিক দাবি নিষ্কাশন',
+  },
+  {
+    scope: 'investigate:run',
+    labelEn: 'Run full investigation workflow',
+    labelBn: 'পূর্ণ অনুসন্ধান ওয়ার্কফ্লো চালান',
+  },
+  {
+    scope: 'search:run',
+    labelEn: 'Run evidence search',
+    labelBn: 'প্রমাণ অনুসন্ধান চালান',
+  },
+  {
+    scope: 'translate:run',
+    labelEn: 'Translate report content',
+    labelBn: 'প্রতিবেদন অনুবাদ করুন',
+  },
+  {
+    scope: 'assistant:run',
+    labelEn: 'Follow-up investigation assistant',
+    labelBn: 'ফলো-আপ অনুসন্ধান সহায়ক',
+  },
+  {
+    scope: 'domain:resolve',
+    labelEn: 'Domain intelligence & resolution',
+    labelBn: 'ডোমেইন বিশ্লেষণ ও রেজোলিউশন',
+  },
+  {
+    scope: 'jobs:write',
+    labelEn: 'Create background jobs',
+    labelBn: 'ব্যাকগ্রাউন্ড জব তৈরি করুন',
+  },
+  {
+    scope: 'jobs:read',
+    labelEn: 'Inspect background job status',
+    labelBn: 'ব্যাকগ্রাউন্ড জব অবস্থা দেখুন',
+  },
+];
+
+/** Mirrors backend `MAX_ROTATION_GRACE_SEC` (7 days) in `server/services/api/apiTenantStore.ts`. */
+export const MAX_ROTATION_GRACE_SEC = 7 * 24 * 3600;
+
+/** Self-service scopes derived from `API_KEY_SCOPE_OPTIONS` (subset of backend `API_SCOPES`). */
+export const USER_SELF_SERVICE_API_SCOPES: readonly string[] = API_KEY_SCOPE_OPTIONS.map(
+  (option) => option.scope
+);
+
+export const DEFAULT_ONE_TIME_KEY_WARNING =
+  'Store this API key securely now. For your security, the full secret cannot be viewed again.';
+
+export function isValidRotationGracePeriodSec(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= MAX_ROTATION_GRACE_SEC;
 }
 
 export class UserApiKeysClientError extends Error {
@@ -219,6 +359,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Unwraps `/api/v1/*` `{ ok: true, data, meta }` envelopes transparently while passing
+ * legacy unwrapped `/api/me/*` and `/api/auth/*` JSON payloads straight through.
+ */
+export function unwrapApiEnvelope<T>(payload: unknown): T {
+  if (isRecord(payload) && payload.ok === true && 'data' in payload) {
+    return payload.data as T;
+  }
+  return payload as T;
+}
+
 async function requestJson<T>(
   path: string,
   init: { method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown }
@@ -296,7 +447,7 @@ async function requestJson<T>(
       correlationId
     );
   }
-  return payload as T;
+  return unwrapApiEnvelope<T>(payload);
 }
 
 export async function registerEndUser(input: {
@@ -385,6 +536,27 @@ export async function listMyOrganizations(): Promise<{
   return requestJson('/api/me/organizations', { method: 'GET' });
 }
 
+export async function createPersonalDeveloperWorkspace(
+  name?: string
+): Promise<ProvisionDeveloperWorkspaceResponse> {
+  const trimmed = name?.trim();
+  return requestJson('/api/me/developer-workspace', {
+    method: 'POST',
+    body: trimmed ? { name: trimmed } : {},
+  });
+}
+
+export async function getMyOrganizationUsage(
+  organizationId: string,
+  environment?: UserApiEnvironment
+): Promise<{ usage: UserOrgUsageSummary }> {
+  const qs = environment ? `?environment=${encodeURIComponent(environment)}` : '';
+  return requestJson(
+    `/api/me/organizations/${encodeURIComponent(organizationId)}/usage${qs}`,
+    { method: 'GET' }
+  );
+}
+
 export async function listMyOrgConsumers(
   organizationId: string,
   environment?: UserApiEnvironment
@@ -469,4 +641,87 @@ export async function revokeMyOrgApiKey(
       body: reason ? { reason } : {},
     }
   );
+}
+
+// --- Phase 5C Developer API Routes (`/api/v1/keys*`, `/api/v1/developer*`) ---
+
+export async function listDeveloperApiKeys(filters?: {
+  organizationId?: string;
+  consumerId?: string;
+  environment?: UserApiEnvironment;
+}): Promise<{
+  apiKeys: UserOwnedApiCredentialSummary[];
+  total: number;
+  organizations: UserOrganizationMembershipItem[];
+}> {
+  const params = new URLSearchParams();
+  if (filters?.organizationId) params.set('organizationId', filters.organizationId);
+  if (filters?.consumerId) params.set('consumerId', filters.consumerId);
+  if (filters?.environment) params.set('environment', filters.environment);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return requestJson(`/api/v1/keys${qs}`, { method: 'GET' });
+}
+
+export async function createDeveloperApiKey(input: {
+  organizationId?: string;
+  consumerId?: string;
+  environment?: UserApiEnvironment;
+  label?: string | null;
+  scopes?: string[];
+  expiresAt?: string;
+}): Promise<IssuedDeveloperApiKeyResponse> {
+  return requestJson('/api/v1/keys', {
+    method: 'POST',
+    body: input,
+  });
+}
+
+export async function renameDeveloperApiKey(
+  credentialId: string,
+  label: string | null
+): Promise<{ credential: UserOwnedApiCredentialSummary }> {
+  return requestJson(`/api/v1/keys/${encodeURIComponent(credentialId)}`, {
+    method: 'PATCH',
+    body: { label },
+  });
+}
+
+export async function rotateDeveloperApiKey(
+  credentialId: string,
+  input?: {
+    gracePeriodSec?: number;
+    label?: string | null;
+    scopes?: string[];
+    expiresAt?: string;
+  }
+): Promise<RotatedDeveloperApiKeyResponse> {
+  return requestJson(`/api/v1/keys/${encodeURIComponent(credentialId)}/rotate`, {
+    method: 'POST',
+    body: input ?? {},
+  });
+}
+
+export async function revokeDeveloperApiKey(
+  credentialId: string,
+  reason?: string
+): Promise<{ credential: UserOwnedApiCredentialSummary }> {
+  return requestJson(`/api/v1/keys/${encodeURIComponent(credentialId)}`, {
+    method: 'DELETE',
+    body: reason?.trim() ? { reason: reason.trim() } : {},
+  });
+}
+
+export async function getDeveloperPortalOverview(): Promise<DeveloperPortalOverviewResponse> {
+  return requestJson('/api/v1/developer', { method: 'GET' });
+}
+
+export async function getDeveloperPortalUsage(
+  organizationId?: string,
+  environment?: UserApiEnvironment
+): Promise<DeveloperPortalUsageResponse> {
+  const params = new URLSearchParams();
+  if (organizationId) params.set('organizationId', organizationId);
+  if (environment) params.set('environment', environment);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return requestJson(`/api/v1/developer/usage${qs}`, { method: 'GET' });
 }

@@ -1010,7 +1010,7 @@ describe('Phase 5B.2: Dashboard Partial Failure Isolation & Backend Root-Cause V
       /\b(?:DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|DROP\s+COLUMN|UPDATE\s+public\.organizations)\b/i
     );
 
-    // Runner executes ONLY 018 when 001..013, 015..017 are already applied
+    // Runner executes 018 and 019 in order when 001..013, 015..017 are already applied
     const appliedSqlStatements: string[] = [];
     const testHost = 'ep-veriq-rm-test.us-east-2.aws.neon.tech';
     const runnerAdapter = makeFakePgAdapter(async (sql) => {
@@ -1033,13 +1033,17 @@ describe('Phase 5B.2: Dashboard Partial Failure Isolation & Backend Root-Cause V
         return { rows: [{ tbl: 'public.schema_migrations' }], rowCount: 1 };
       }
       if (sql.includes('SELECT version FROM public.schema_migrations')) {
-        const appliedSoFar = appliedSqlStatements.some((s) =>
+        const applied018 = appliedSqlStatements.some((s) =>
           s.includes('018_restore_organization_quota_columns.sql')
+        );
+        const applied019 = appliedSqlStatements.some((s) =>
+          s.includes('019_api_gateway_security_hardening.sql')
         );
         const versions = [
           '001', '002', '003', '004', '005', '006', '007',
           '008', '009', '010', '011', '012', '013', '015', '016', '017',
-          ...(appliedSoFar ? ['018'] : []),
+          ...(applied018 ? ['018'] : []),
+          ...(applied019 ? ['019'] : []),
         ];
         return { rows: versions.map((version) => ({ version })), rowCount: versions.length };
       }
@@ -1065,7 +1069,10 @@ describe('Phase 5B.2: Dashboard Partial Failure Isolation & Backend Root-Cause V
         [MIGRATION_CONFIRM_ENV]: MIGRATION_CONFIRM_VALUE,
       } as NodeJS.ProcessEnv,
     });
-    assert.deepEqual(migrationRun.applied, ['018_restore_organization_quota_columns.sql']);
+    assert.deepEqual(migrationRun.applied, [
+      '018_restore_organization_quota_columns.sql',
+      '019_api_gateway_security_hardening.sql',
+    ]);
     assert.equal(migrationRun.skipped.length, 16);
   });
 

@@ -305,7 +305,7 @@ export function runReleaseReadinessChecks(options?: { rootDir?: string; requireD
       { name: 'scrypt hash literal', regex: /scrypt\$[0-9a-f]{16,}/ },
       {
         name: 'Database role/credential identifier',
-        regex: /POSTGRES_PASSWORD|DATABASE_URL_READONLY|DATABASE_URL_HISTORY|CRAWLER_DATABASE_URL|VITE_DATABASE_URL|VERIQ_CRAWLER_PG_VERIFIER|VERIQ_API_RO_PG_VERIFIER|VERIQ_API_ADMIN_PG_VERIFIER|VERIQ_API_HISTORY_PG_VERIFIER|VERIQ_API_GATEWAY_PG_VERIFIER|veriq_crawler_rw|veriq_api_ro|veriq_api_admin|veriq_api_history|veriq_api_gateway|veriq_(?:live|test)_[A-Za-z0-9_-]{12,}/,
+        regex: /POSTGRES_PASSWORD|DATABASE_URL_READONLY|DATABASE_URL_HISTORY|CRAWLER_DATABASE_URL|VITE_DATABASE_URL|VERIQ_API_KEY_PEPPER|VERIQ_API_CONTROL_PLANE_DATABASE_URL|VERIQ_API_GATEWAY_DATABASE_URL|VERIQ_CRAWLER_PG_VERIFIER|VERIQ_API_RO_PG_VERIFIER|VERIQ_API_ADMIN_PG_VERIFIER|VERIQ_API_HISTORY_PG_VERIFIER|VERIQ_API_GATEWAY_PG_VERIFIER|VERIQ_API_CONTROL_PLANE_PG_VERIFIER|ADMIN_PASSWORD_HASH|CRAWLER_WORKER_HMAC_SECRET|SMTP_PASS|JWT_SECRET|veriq_crawler_rw|veriq_api_ro|veriq_api_admin|veriq_api_history|veriq_api_gateway|veriq_api_control_plane|veriq_(?:live|test)_[A-Za-z0-9_-]{12,}/,
       },
       { name: 'Local container path', regex: /\/app\/applet\b/ },
     ];

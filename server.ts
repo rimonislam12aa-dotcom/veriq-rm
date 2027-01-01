@@ -79,6 +79,7 @@ import {
   createApiKeyAuthService,
   createApiOrchestrator,
   createApiUsageMeter,
+  createDeveloperApiRouter,
   createOrchestratedApiRouter,
   createPostgresApiUsageMeterBackend,
   createPostgresTenantRateLimitBackend,
@@ -249,6 +250,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   unifiedWorkflow: UnifiedVerificationWorkflow;
   idempotencyStore: ApiIdempotencyStore;
   apiCredentialStore: ApiCredentialStore;
+  userIdentityStore: UserIdentityStore;
   apiAuthService: ApiKeyAuthService;
   tenantEvidenceStore: TenantEvidenceStore;
   tenantRateLimiter: TenantRateLimiter;
@@ -986,6 +988,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       authService: userAuthService,
       membershipService: organizationMembershipService,
       store: userIdentityStore,
+      usageMeter,
       getEnv,
       ...(historyAccountOwnershipEnabled
         ? {
@@ -1030,6 +1033,22 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   app.use(
     '/api/jobs',
     createJobRouter(jobService, {
+      getEnv,
+    })
+  );
+
+  // Phase 5C: Self-service API Key Management & Developer Portal (/api/v1/keys*, /api/v1/developer*)
+  // Mounted BEFORE orchestrated router so unmatched paths fall through cleanly.
+  app.use(
+    '/api/v1',
+    createDeveloperApiRouter({
+      authService: userAuthService,
+      membershipService: organizationMembershipService,
+      store: userIdentityStore,
+      apiAuthService,
+      tenantRateLimiter,
+      usageMeter,
+      dashboardLimiter: dashboardRateLimiter,
       getEnv,
     })
   );
@@ -1396,6 +1415,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     unifiedWorkflow,
     idempotencyStore,
     apiCredentialStore,
+    userIdentityStore,
     apiAuthService,
     tenantEvidenceStore,
     tenantRateLimiter,

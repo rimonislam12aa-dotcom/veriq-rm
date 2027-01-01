@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "release:check": "tsx scripts/check-release-readiness.ts",
     "db:migrate": "tsx scripts/run-migrations.ts",
-    "db:provision:control-plane": "tsx scripts/provision-control-plane-role.ts"
+    "db:provision:control-plane": "tsx scripts/provision-control-plane-role.ts",
+    "db:provision:api-gateway": "tsx scripts/provision-api-gateway-role.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

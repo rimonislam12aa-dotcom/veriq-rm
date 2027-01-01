@@ -41,6 +41,10 @@ import {
   mapDashboardSectionErrorMessage,
   validateDisplayNameInput,
 } from '../utils/userAuthState';
+import {
+  UserApiKeysSection,
+  type UserApiKeysSectionSnapshot,
+} from './UserApiKeysSection';
 
 export interface AccountDashboardViewProps {
   uiLanguage: Language;
@@ -54,6 +58,8 @@ export interface AccountDashboardViewProps {
   onToast: (message: string) => void;
   /** Optional initial section state override (primarily for deterministic snapshot/UI rendering tests). */
   initialDashboardState?: Partial<DashboardLoadState>;
+  /** Optional initial API keys state override (primarily for deterministic snapshot/UI rendering tests). */
+  initialApiKeysSectionState?: Partial<UserApiKeysSectionSnapshot>;
   /** Optional custom section loaders (primarily for deterministic mount/loop regression tests). */
   sectionLoaders?: DashboardSectionLoaders;
 }
@@ -225,6 +231,7 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
   onBack,
   onToast,
   initialDashboardState,
+  initialApiKeysSectionState,
   sectionLoaders,
 }) => {
   const isBn = uiLanguage === 'bn';
@@ -976,6 +983,18 @@ export const AccountDashboardView: React.FC<AccountDashboardViewProps> = ({
             : 'All roles and permissions are enforced server-side. Organization creation, invitations, and role changes are managed by an administrator.'}
         </p>
       </div>
+
+      {/* 3b. Self-Service API Keys & Developer Platform (Phase 5C) */}
+      <UserApiKeysSection
+        uiLanguage={uiLanguage}
+        organizations={organizations}
+        organizationsLoaded={organizationsLoaded}
+        organizationsError={organizationsError}
+        onWorkspaceCreated={() => loadDashboardData(true)}
+        onSessionExpired={(msg) => callbacksRef.current.onSessionExpired(msg)}
+        onToast={onToast}
+        initialSectionState={initialApiKeysSectionState}
+      />
 
       {/* 4. Session Management */}
       <div className="veriq-gcard w-full min-w-0 max-w-full p-4 space-y-3" aria-labelledby="veriq-sessions-title">

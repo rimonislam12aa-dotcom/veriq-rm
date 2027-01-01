@@ -39,3 +39,14 @@ services:
         sync: false
       - key: STRICT_ENV_VALIDATION
         value: 'false'
+      - key: VERIQ_API_KEY_PEPPER
+        sync: false
+      - key: VERIQ_API_KEY_PEPPER_VERSION
+        value: '1'
+      - key: VERIQ_API_CONTROL_PLANE_DATABASE_URL
+        sync: false
+      - key: VERIQ_API_GATEWAY_DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_HISTORY
+        sync: false
+

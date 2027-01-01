@@ -34,6 +34,7 @@ import {
   type ApiConsumerRecord,
   type ApiOrganizationRecord,
 } from './api/apiTenantStore.js';
+export type { ApiConsumerRecord, ApiOrganizationRecord };
 
 export type UserAccountStatus = 'active' | 'suspended' | 'disabled';
 export type OrganizationMemberRole =
@@ -228,6 +229,25 @@ export interface RenameOwnedCredentialInput {
   allowAdminCredentialManagement?: boolean;
 }
 
+export interface ProvisionPersonalDeveloperWorkspaceInput {
+  userId: string;
+  displayName?: string;
+  name?: string;
+}
+
+export interface ProvisionPersonalDeveloperWorkspaceResult {
+  created: boolean;
+  organization: ApiOrganizationRecord;
+  membership: OrganizationMemberRecord;
+  consumers: ApiConsumerRecord[];
+}
+
+export interface FoundCredentialWithMembership {
+  credential: PublicOwnedApiCredentialSummary;
+  organization: ApiOrganizationRecord;
+  membership: OrganizationMemberRecord;
+}
+
 export interface UserIdentityStore {
   readonly backend: 'sqlite' | 'postgres';
   isConfigured(): boolean;
@@ -377,6 +397,19 @@ export interface UserIdentityStore {
   revokeOwnedCredential(
     input: RevokeOwnedCredentialInput
   ): Promise<PublicOwnedApiCredentialSummary>;
+
+  // Phase 5C self-service developer workspace & cross-org lookup
+  provisionPersonalDeveloperWorkspace(
+    input: ProvisionPersonalDeveloperWorkspaceInput
+  ): Promise<ProvisionPersonalDeveloperWorkspaceResult>;
+  ensureDefaultConsumerForOrganization(input: {
+    organizationId: string;
+    environment: ApiEnvironment;
+  }): Promise<ApiConsumerRecord>;
+  findCredentialForUserAcrossOrganizations(input: {
+    userId: string;
+    credentialId: string;
+  }): Promise<FoundCredentialWithMembership | null>;
 }
 
 export class ControlPlaneRoleError extends Error {
@@ -2097,6 +2130,292 @@ export class SqliteUserIdentityStore implements UserIdentityStore {
     });
   }
 
+  public async provisionPersonalDeveloperWorkspace(
+    input: ProvisionPersonalDeveloperWorkspaceInput
+  ): Promise<ProvisionPersonalDeveloperWorkspaceResult> {
+    const cleanUserId = assertValidUuid(input.userId, 'userId');
+    const nowIso = new Date().toISOString();
+    const workspaceSlug = `dev-${cleanUserId.replace(/-/g, '').slice(0, 16)}`;
+
+    return this.runInTransaction(() => {
+      const userRow = this.db
+        .prepare('SELECT id, display_name, status FROM users WHERE id = ? LIMIT 1')
+        .get(cleanUserId) as { id: string; display_name: string; status: string } | undefined;
+      if (!userRow || userRow.status !== 'active') {
+        throw new ForbiddenError('Authenticated user account is not active.', {
+          code: 'ACCOUNT_INACTIVE',
+        });
+      }
+
+      const resolvedDisplayName = (
+        input.displayName?.trim() ||
+        userRow.display_name?.trim() ||
+        'Developer'
+      )
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .slice(0, 120) || 'Developer';
+
+      const requestedName = (input.name?.trim() || `${resolvedDisplayName}'s Workspace`)
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .trim()
+        .slice(0, 160);
+      const workspaceName = requestedName.length >= 2 ? requestedName : 'VERIQ Developer Workspace';
+
+      let created = false;
+      let orgRow = this.db
+        .prepare('SELECT * FROM organizations WHERE slug = ? LIMIT 1')
+        .get(workspaceSlug) as Record<string, unknown> | undefined;
+
+      if (!orgRow) {
+        const orgId = generateUuidV7();
+        this.db
+          .prepare(
+            `INSERT INTO organizations (id, slug, name, status, plan_tier, created_at, updated_at)
+             VALUES (?, ?, ?, 'active', 'pilot', ?, ?)`
+          )
+          .run(orgId, workspaceSlug, workspaceName, nowIso, nowIso);
+        orgRow = this.db
+          .prepare('SELECT * FROM organizations WHERE id = ? LIMIT 1')
+          .get(orgId) as Record<string, unknown>;
+        created = true;
+      }
+
+      const orgId = String(orgRow.id);
+      if (String(orgRow.status) !== 'active') {
+        throw new ForbiddenError('Personal developer workspace is not active.', {
+          code: 'ORGANIZATION_INACTIVE',
+        });
+      }
+
+      let memRow = this.db
+        .prepare(
+          'SELECT * FROM organization_members WHERE organization_id = ? AND user_id = ? LIMIT 1'
+        )
+        .get(orgId, cleanUserId) as Record<string, unknown> | undefined;
+
+      if (!memRow) {
+        const memId = generateUuidV7();
+        this.db
+          .prepare(
+            `INSERT INTO organization_members (id, organization_id, user_id, display_name, role, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'owner', 'active', ?, ?)`
+          )
+          .run(memId, orgId, cleanUserId, resolvedDisplayName, nowIso, nowIso);
+        memRow = this.db
+          .prepare('SELECT * FROM organization_members WHERE id = ? LIMIT 1')
+          .get(memId) as Record<string, unknown>;
+      } else if (String(memRow.status) !== 'active' || String(memRow.role) !== 'owner') {
+        this.db
+          .prepare(
+            `UPDATE organization_members
+             SET display_name = ?, role = 'owner', status = 'active', updated_at = ?
+             WHERE id = ?`
+          )
+          .run(resolvedDisplayName, nowIso, String(memRow.id));
+        memRow = this.db
+          .prepare('SELECT * FROM organization_members WHERE id = ? LIMIT 1')
+          .get(String(memRow.id)) as Record<string, unknown>;
+      }
+
+      const existingConsumers = this.db
+        .prepare('SELECT * FROM api_consumers WHERE organization_id = ? ORDER BY created_at ASC')
+        .all(orgId) as Array<Record<string, unknown>>;
+
+      const ensureConsumerForEnv = (env: ApiEnvironment): void => {
+        const hasActive = existingConsumers.some(
+          (c) => String(c.environment) === env && String(c.status) === 'active'
+        );
+        if (hasActive) return;
+        const baseName = env === 'live' ? 'Default Live Consumer' : 'Default Test Consumer';
+        const hasSameName = existingConsumers.some(
+          (c) => String(c.environment) === env && String(c.name) === baseName
+        );
+        const consumerName = hasSameName ? `${baseName} (Auto)` : baseName;
+        const description =
+          env === 'live'
+            ? 'Self-service production API consumer'
+            : 'Self-service test API consumer';
+        const consumerId = generateUuidV7();
+        this.db
+          .prepare(
+            `INSERT INTO api_consumers (id, organization_id, name, environment, status, description, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`
+          )
+          .run(consumerId, orgId, consumerName, env, description, nowIso, nowIso);
+      };
+
+      ensureConsumerForEnv('test');
+      ensureConsumerForEnv('live');
+
+      const consumers = (
+        this.db
+          .prepare('SELECT * FROM api_consumers WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100')
+          .all(orgId) as Array<Record<string, unknown>>
+      ).map(mapConsumerRow);
+
+      return {
+        created,
+        organization: mapOrgRow(orgRow),
+        membership: mapMemberRow(memRow),
+        consumers,
+      };
+    });
+  }
+
+  public async ensureDefaultConsumerForOrganization(input: {
+    organizationId: string;
+    environment: ApiEnvironment;
+  }): Promise<ApiConsumerRecord> {
+    const orgId = assertValidUuid(input.organizationId, 'organizationId');
+    if (input.environment !== 'live' && input.environment !== 'test') {
+      throw new ValidationError('Invalid environment. Expected "live" or "test".', {
+        code: 'INVALID_ENVIRONMENT',
+      });
+    }
+    const nowIso = new Date().toISOString();
+    return this.runInTransaction(() => {
+      const orgRow = this.db
+        .prepare('SELECT status FROM organizations WHERE id = ? LIMIT 1')
+        .get(orgId) as { status: string } | undefined;
+      if (!orgRow) {
+        throw new NotFoundError('Organization not found.', { code: 'ORGANIZATION_NOT_FOUND' });
+      }
+      if (orgRow.status !== 'active') {
+        throw new ForbiddenError('This organization is not currently active.', {
+          code: 'ORGANIZATION_INACTIVE',
+        });
+      }
+
+      const activeRow = this.db
+        .prepare(
+          `SELECT * FROM api_consumers
+           WHERE organization_id = ? AND environment = ? AND status = 'active'
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(orgId, input.environment) as Record<string, unknown> | undefined;
+      if (activeRow) {
+        return mapConsumerRow(activeRow);
+      }
+
+      const baseName =
+        input.environment === 'live' ? 'Default Live Consumer' : 'Default Test Consumer';
+      const existingSameName = this.db
+        .prepare(
+          'SELECT id FROM api_consumers WHERE organization_id = ? AND environment = ? AND name = ? LIMIT 1'
+        )
+        .get(orgId, input.environment, baseName) as { id: string } | undefined;
+      const consumerName = existingSameName
+        ? `${baseName} (${generateUuidV7().slice(-6)})`
+        : baseName;
+      const consumerId = generateUuidV7();
+      const description =
+        input.environment === 'live'
+          ? 'Self-service production API consumer'
+          : 'Self-service test API consumer';
+      this.db
+        .prepare(
+          `INSERT INTO api_consumers (id, organization_id, name, environment, status, description, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`
+        )
+        .run(consumerId, orgId, consumerName, input.environment, description, nowIso, nowIso);
+      const inserted = this.db
+        .prepare('SELECT * FROM api_consumers WHERE id = ? LIMIT 1')
+        .get(consumerId) as Record<string, unknown>;
+      return mapConsumerRow(inserted);
+    });
+  }
+
+  public async findCredentialForUserAcrossOrganizations(input: {
+    userId: string;
+    credentialId: string;
+  }): Promise<FoundCredentialWithMembership | null> {
+    if (!isValidUuid(input.userId) || !isValidUuid(input.credentialId)) {
+      return null;
+    }
+    const cleanUserId = input.userId.trim().toLowerCase();
+    const cleanCredId = input.credentialId.trim().toLowerCase();
+    const row = this.db
+      .prepare(
+        `SELECT
+           c.id AS cred_id, c.organization_id AS cred_organization_id, c.consumer_id AS cred_consumer_id,
+           c.environment AS cred_environment, c.public_key_id AS cred_public_key_id,
+           c.key_prefix AS cred_key_prefix, c.pepper_version AS cred_pepper_version,
+           c.scopes AS cred_scopes, c.status AS cred_status,
+           c.owner_user_id AS cred_owner_user_id, c.created_by_user_id AS cred_created_by_user_id,
+           c.created_by_actor_kind AS cred_created_by_actor_kind, c.label AS cred_label,
+           c.rotated_from_id AS cred_rotated_from_id, c.grace_expires_at AS cred_grace_expires_at,
+           c.expires_at AS cred_expires_at, c.revoked_at AS cred_revoked_at,
+           c.revocation_reason AS cred_revocation_reason, c.last_used_at AS cred_last_used_at,
+           c.created_at AS cred_created_at, c.updated_at AS cred_updated_at,
+           o.id AS org_id, o.slug AS org_slug, o.name AS org_name, o.status AS org_status,
+           o.plan_tier AS org_plan_tier, o.rate_limit_rpm AS org_rate_limit_rpm,
+           o.burst_limit AS org_burst_limit, o.concurrency_limit AS org_concurrency_limit,
+           o.daily_quota AS org_daily_quota, o.monthly_unit_quota AS org_monthly_unit_quota,
+           o.created_at AS org_created_at, o.updated_at AS org_updated_at,
+           m.id AS mem_id, m.organization_id AS mem_organization_id, m.user_id AS mem_user_id,
+           m.display_name AS mem_display_name, m.role AS mem_role, m.status AS mem_status,
+           m.created_at AS mem_created_at, m.updated_at AS mem_updated_at
+         FROM api_credentials c
+         JOIN organization_members m
+           ON m.organization_id = c.organization_id AND m.user_id = ? AND m.status = 'active'
+         JOIN organizations o
+           ON o.id = c.organization_id
+         WHERE c.id = ?
+         LIMIT 1`
+      )
+      .get(cleanUserId, cleanCredId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      credential: mapPublicCredentialRow({
+        id: row.cred_id,
+        organization_id: row.cred_organization_id,
+        consumer_id: row.cred_consumer_id,
+        environment: row.cred_environment,
+        public_key_id: row.cred_public_key_id,
+        key_prefix: row.cred_key_prefix,
+        pepper_version: row.cred_pepper_version,
+        scopes: row.cred_scopes,
+        status: row.cred_status,
+        owner_user_id: row.cred_owner_user_id,
+        created_by_user_id: row.cred_created_by_user_id,
+        created_by_actor_kind: row.cred_created_by_actor_kind,
+        label: row.cred_label,
+        rotated_from_id: row.cred_rotated_from_id,
+        grace_expires_at: row.cred_grace_expires_at,
+        expires_at: row.cred_expires_at,
+        revoked_at: row.cred_revoked_at,
+        revocation_reason: row.cred_revocation_reason,
+        last_used_at: row.cred_last_used_at,
+        created_at: row.cred_created_at,
+        updated_at: row.cred_updated_at,
+      }),
+      organization: mapOrgRow({
+        id: row.org_id,
+        slug: row.org_slug,
+        name: row.org_name,
+        status: row.org_status,
+        plan_tier: row.org_plan_tier,
+        rate_limit_rpm: row.org_rate_limit_rpm,
+        burst_limit: row.org_burst_limit,
+        concurrency_limit: row.org_concurrency_limit,
+        daily_quota: row.org_daily_quota,
+        monthly_unit_quota: row.org_monthly_unit_quota,
+        created_at: row.org_created_at,
+        updated_at: row.org_updated_at,
+      }),
+      membership: mapMemberRow({
+        id: row.mem_id,
+        organization_id: row.mem_organization_id,
+        user_id: row.mem_user_id,
+        display_name: row.mem_display_name,
+        role: row.mem_role,
+        status: row.mem_status,
+        created_at: row.mem_created_at,
+        updated_at: row.mem_updated_at,
+      }),
+    };
+  }
+
   public async markUserEmailVerified(
     userId: string,
     verifiedAtIso = new Date().toISOString()
@@ -3566,6 +3885,334 @@ export class PostgresUserIdentityStore implements UserIdentityStore {
       });
     } catch (err) {
       throw sanitizeStoreError(err, 'Failed to revoke API credential.');
+    }
+  }
+
+  public async provisionPersonalDeveloperWorkspace(
+    input: ProvisionPersonalDeveloperWorkspaceInput
+  ): Promise<ProvisionPersonalDeveloperWorkspaceResult> {
+    const cleanUserId = assertValidUuid(input.userId, 'userId');
+    const workspaceSlug = `dev-${cleanUserId.replace(/-/g, '').slice(0, 16)}`;
+    const adapter = await this.ensureAdapterReady();
+
+    try {
+      return await adapter.transaction(async (client) => {
+        const userRes = await client.query(
+          'SELECT id, display_name, status FROM public.users WHERE id = $1::uuid LIMIT 1 FOR SHARE;',
+          [cleanUserId]
+        );
+        const userRow = userRes.rows[0] as
+          | { id: string; display_name?: string; status?: string }
+          | undefined;
+        if (!userRow || userRow.status !== 'active') {
+          throw new ForbiddenError('Authenticated user account is not active.', {
+            code: 'ACCOUNT_INACTIVE',
+          });
+        }
+
+        const resolvedDisplayName = (
+          input.displayName?.trim() ||
+          String(userRow.display_name ?? '').trim() ||
+          'Developer'
+        )
+          .replace(/[\x00-\x1f\x7f]/g, '')
+          .slice(0, 120) || 'Developer';
+
+        const requestedName = (input.name?.trim() || `${resolvedDisplayName}'s Workspace`)
+          .replace(/[\x00-\x1f\x7f]/g, '')
+          .trim()
+          .slice(0, 160);
+        const workspaceName =
+          requestedName.length >= 2 ? requestedName : 'VERIQ Developer Workspace';
+
+        let created = false;
+        let orgRow: Record<string, unknown> | undefined;
+        const existingOrgRes = await client.query(
+          'SELECT * FROM public.organizations WHERE slug = $1 LIMIT 1;',
+          [workspaceSlug]
+        );
+        orgRow = existingOrgRes.rows[0];
+
+        if (!orgRow) {
+          const newOrgId = generateUuidV7();
+          const insertOrgRes = await client.query(
+            `INSERT INTO public.organizations (id, slug, name, status, plan_tier)
+             VALUES ($1::uuid, $2, $3, 'active', 'pilot')
+             ON CONFLICT (slug) DO NOTHING
+             RETURNING *;`,
+            [newOrgId, workspaceSlug, workspaceName]
+          );
+          if (insertOrgRes.rows[0]) {
+            orgRow = insertOrgRes.rows[0];
+            created = true;
+          } else {
+            const recheckRes = await client.query(
+              'SELECT * FROM public.organizations WHERE slug = $1 LIMIT 1;',
+              [workspaceSlug]
+            );
+            orgRow = recheckRes.rows[0];
+          }
+        }
+
+        if (!orgRow) {
+          throw new Error('Unable to provision personal developer workspace.');
+        }
+
+        const orgId = String(orgRow.id);
+        if (String(orgRow.status) !== 'active') {
+          throw new ForbiddenError('Personal developer workspace is not active.', {
+            code: 'ORGANIZATION_INACTIVE',
+          });
+        }
+
+        const existingMemRes = await client.query(
+          `SELECT * FROM public.organization_members
+           WHERE organization_id = $1::uuid AND user_id = $2::uuid
+           LIMIT 1 FOR UPDATE;`,
+          [orgId, cleanUserId]
+        );
+        let memRow = existingMemRes.rows[0] as Record<string, unknown> | undefined;
+        if (!memRow) {
+          const memId = generateUuidV7();
+          const insertMemRes = await client.query(
+            `INSERT INTO public.organization_members (id, organization_id, user_id, display_name, role, status)
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'owner', 'active')
+             RETURNING *;`,
+            [memId, orgId, cleanUserId, resolvedDisplayName]
+          );
+          memRow = insertMemRes.rows[0];
+        } else if (String(memRow.status) !== 'active' || String(memRow.role) !== 'owner') {
+          const updateMemRes = await client.query(
+            `UPDATE public.organization_members
+             SET display_name = $2, role = 'owner', status = 'active'
+             WHERE id = $1::uuid
+             RETURNING *;`,
+            [String(memRow.id), resolvedDisplayName]
+          );
+          memRow = updateMemRes.rows[0];
+        }
+
+        const existingConsumersRes = await client.query(
+          'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid ORDER BY created_at ASC;',
+          [orgId]
+        );
+        const existingConsumers = existingConsumersRes.rows as Array<Record<string, unknown>>;
+
+        for (const env of ['test', 'live'] as const) {
+          const hasActive = existingConsumers.some(
+            (c) => String(c.environment) === env && String(c.status) === 'active'
+          );
+          if (hasActive) continue;
+          const baseName = env === 'live' ? 'Default Live Consumer' : 'Default Test Consumer';
+          const hasSameName = existingConsumers.some(
+            (c) => String(c.environment) === env && String(c.name) === baseName
+          );
+          const consumerName = hasSameName ? `${baseName} (Auto)` : baseName;
+          const description =
+            env === 'live'
+              ? 'Self-service production API consumer'
+              : 'Self-service test API consumer';
+          const consumerId = generateUuidV7();
+          await client.query(
+            `INSERT INTO public.api_consumers (id, organization_id, name, environment, status, description)
+             VALUES ($1::uuid, $2::uuid, $3, $4, 'active', $5)
+             ON CONFLICT (organization_id, environment, name) DO NOTHING;`,
+            [consumerId, orgId, consumerName, env, description]
+          );
+        }
+
+        const finalConsumersRes = await client.query(
+          'SELECT * FROM public.api_consumers WHERE organization_id = $1::uuid ORDER BY created_at DESC LIMIT 100;',
+          [orgId]
+        );
+
+        if (!memRow) {
+          throw new Error('Unable to upsert workspace membership.');
+        }
+
+        return {
+          created,
+          organization: mapOrgRow(orgRow),
+          membership: mapMemberRow(memRow),
+          consumers: finalConsumersRes.rows.map(mapConsumerRow),
+        };
+      });
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to provision personal developer workspace.');
+    }
+  }
+
+  public async ensureDefaultConsumerForOrganization(input: {
+    organizationId: string;
+    environment: ApiEnvironment;
+  }): Promise<ApiConsumerRecord> {
+    const orgId = assertValidUuid(input.organizationId, 'organizationId');
+    if (input.environment !== 'live' && input.environment !== 'test') {
+      throw new ValidationError('Invalid environment. Expected "live" or "test".', {
+        code: 'INVALID_ENVIRONMENT',
+      });
+    }
+    const adapter = await this.ensureAdapterReady();
+    try {
+      return await adapter.transaction(async (client) => {
+        const orgRes = await client.query(
+          'SELECT status FROM public.organizations WHERE id = $1::uuid LIMIT 1;',
+          [orgId]
+        );
+        const orgRow = orgRes.rows[0] as { status?: string } | undefined;
+        if (!orgRow) {
+          throw new NotFoundError('Organization not found.', { code: 'ORGANIZATION_NOT_FOUND' });
+        }
+        if (orgRow.status !== 'active') {
+          throw new ForbiddenError('This organization is not currently active.', {
+            code: 'ORGANIZATION_INACTIVE',
+          });
+        }
+
+        const activeRes = await client.query(
+          `SELECT * FROM public.api_consumers
+           WHERE organization_id = $1::uuid AND environment = $2 AND status = 'active'
+           ORDER BY created_at DESC LIMIT 1;`,
+          [orgId, input.environment]
+        );
+        if (activeRes.rows[0]) {
+          return mapConsumerRow(activeRes.rows[0]);
+        }
+
+        const baseName =
+          input.environment === 'live' ? 'Default Live Consumer' : 'Default Test Consumer';
+        const sameNameRes = await client.query(
+          'SELECT id FROM public.api_consumers WHERE organization_id = $1::uuid AND environment = $2 AND name = $3 LIMIT 1;',
+          [orgId, input.environment, baseName]
+        );
+        const consumerName = sameNameRes.rows[0]
+          ? `${baseName} (${generateUuidV7().slice(-6)})`
+          : baseName;
+        const consumerId = generateUuidV7();
+        const description =
+          input.environment === 'live'
+            ? 'Self-service production API consumer'
+            : 'Self-service test API consumer';
+
+        const insertRes = await client.query(
+          `INSERT INTO public.api_consumers (id, organization_id, name, environment, status, description)
+           VALUES ($1::uuid, $2::uuid, $3, $4, 'active', $5)
+           ON CONFLICT (organization_id, environment, name) DO NOTHING
+           RETURNING *;`,
+          [consumerId, orgId, consumerName, input.environment, description]
+        );
+        if (insertRes.rows[0]) {
+          return mapConsumerRow(insertRes.rows[0]);
+        }
+        const retryRes = await client.query(
+          `SELECT * FROM public.api_consumers
+           WHERE organization_id = $1::uuid AND environment = $2 AND status = 'active'
+           ORDER BY created_at DESC LIMIT 1;`,
+          [orgId, input.environment]
+        );
+        if (!retryRes.rows[0]) {
+          throw new Error('Failed to resolve default API consumer.');
+        }
+        return mapConsumerRow(retryRes.rows[0]);
+      });
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to resolve default API consumer.');
+    }
+  }
+
+  public async findCredentialForUserAcrossOrganizations(input: {
+    userId: string;
+    credentialId: string;
+  }): Promise<FoundCredentialWithMembership | null> {
+    if (!isValidUuid(input.userId) || !isValidUuid(input.credentialId)) {
+      return null;
+    }
+    const cleanUserId = input.userId.trim().toLowerCase();
+    const cleanCredId = input.credentialId.trim().toLowerCase();
+    const adapter = await this.ensureAdapterReady();
+    try {
+      const res = await adapter.query(
+        `SELECT
+           c.id AS cred_id, c.organization_id AS cred_organization_id, c.consumer_id AS cred_consumer_id,
+           c.environment AS cred_environment, c.public_key_id AS cred_public_key_id,
+           c.key_prefix AS cred_key_prefix, c.pepper_version AS cred_pepper_version,
+           c.scopes AS cred_scopes, c.status AS cred_status,
+           c.owner_user_id AS cred_owner_user_id, c.created_by_user_id AS cred_created_by_user_id,
+           c.created_by_actor_kind AS cred_created_by_actor_kind, c.label AS cred_label,
+           c.rotated_from_id AS cred_rotated_from_id, c.grace_expires_at AS cred_grace_expires_at,
+           c.expires_at AS cred_expires_at, c.revoked_at AS cred_revoked_at,
+           c.revocation_reason AS cred_revocation_reason, c.last_used_at AS cred_last_used_at,
+           c.created_at AS cred_created_at, c.updated_at AS cred_updated_at,
+           o.id AS org_id, o.slug AS org_slug, o.name AS org_name, o.status AS org_status,
+           o.plan_tier AS org_plan_tier, o.rate_limit_rpm AS org_rate_limit_rpm,
+           o.burst_limit AS org_burst_limit, o.concurrency_limit AS org_concurrency_limit,
+           o.daily_quota AS org_daily_quota, o.monthly_unit_quota AS org_monthly_unit_quota,
+           o.created_at AS org_created_at, o.updated_at AS org_updated_at,
+           m.id AS mem_id, m.organization_id AS mem_organization_id, m.user_id AS mem_user_id,
+           m.display_name AS mem_display_name, m.role AS mem_role, m.status AS mem_status,
+           m.created_at AS mem_created_at, m.updated_at AS mem_updated_at
+         FROM public.api_credentials c
+         JOIN public.organization_members m
+           ON m.organization_id = c.organization_id AND m.user_id = $1::uuid AND m.status = 'active'
+         JOIN public.organizations o
+           ON o.id = c.organization_id
+         WHERE c.id = $2::uuid
+         LIMIT 1;`,
+        [cleanUserId, cleanCredId]
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        credential: mapPublicCredentialRow({
+          id: row.cred_id,
+          organization_id: row.cred_organization_id,
+          consumer_id: row.cred_consumer_id,
+          environment: row.cred_environment,
+          public_key_id: row.cred_public_key_id,
+          key_prefix: row.cred_key_prefix,
+          pepper_version: row.cred_pepper_version,
+          scopes: row.cred_scopes,
+          status: row.cred_status,
+          owner_user_id: row.cred_owner_user_id,
+          created_by_user_id: row.cred_created_by_user_id,
+          created_by_actor_kind: row.cred_created_by_actor_kind,
+          label: row.cred_label,
+          rotated_from_id: row.cred_rotated_from_id,
+          grace_expires_at: row.cred_grace_expires_at,
+          expires_at: row.cred_expires_at,
+          revoked_at: row.cred_revoked_at,
+          revocation_reason: row.cred_revocation_reason,
+          last_used_at: row.cred_last_used_at,
+          created_at: row.cred_created_at,
+          updated_at: row.cred_updated_at,
+        }),
+        organization: mapOrgRow({
+          id: row.org_id,
+          slug: row.org_slug,
+          name: row.org_name,
+          status: row.org_status,
+          plan_tier: row.org_plan_tier,
+          rate_limit_rpm: row.org_rate_limit_rpm,
+          burst_limit: row.org_burst_limit,
+          concurrency_limit: row.org_concurrency_limit,
+          daily_quota: row.org_daily_quota,
+          monthly_unit_quota: row.org_monthly_unit_quota,
+          created_at: row.org_created_at,
+          updated_at: row.org_updated_at,
+        }),
+        membership: mapMemberRow({
+          id: row.mem_id,
+          organization_id: row.mem_organization_id,
+          user_id: row.mem_user_id,
+          display_name: row.mem_display_name,
+          role: row.mem_role,
+          status: row.mem_status,
+          created_at: row.mem_created_at,
+          updated_at: row.mem_updated_at,
+        }),
+      };
+    } catch (err) {
+      throw sanitizeStoreError(err, 'Failed to look up API credential.');
     }
   }
 
