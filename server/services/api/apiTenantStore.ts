@@ -257,6 +257,7 @@ export const FORBIDDEN_API_GATEWAY_DB_ROLES = new Set<string>([
   'neondb_owner',
   'veriq_admin',
   'veriq_api_admin',
+  'veriq_api_control_plane',
   'veriq_crawler_rw',
   'veriq_api_history',
   'veriq_api_ro',
@@ -328,6 +329,15 @@ export function resolveApiGatewayDsn(
     throw new DatabaseNotConfiguredError(
       'VERIQ_API_GATEWAY_DATABASE_URL must be distinct from VERIQ_API_CONTROL_PLANE_DATABASE_URL.'
     );
+  }
+  if (controlPlane) {
+    const gwUser = extractDsnUsernameSafe(validated);
+    const cpUser = extractDsnUsernameSafe(controlPlane);
+    if (gwUser && cpUser && gwUser === cpUser) {
+      throw new DatabaseNotConfiguredError(
+        'VERIQ_API_GATEWAY_DATABASE_URL must use a separate database role from VERIQ_API_CONTROL_PLANE_DATABASE_URL.'
+      );
+    }
   }
   return validated;
 }

@@ -6,12 +6,127 @@ import { logStructured } from './logger.js';
 import { redactSensitiveText } from './redaction.js';
 
 const PLACEHOLDER_RE = /^(?:MY_|CHANGE_ME|REPLACE_|EXAMPLE_|dev-secret|secret123|password|admin123)/i;
+const EXTRA_SECRET_PLACEHOLDER_RE = /(?:change_me|your_|example_secret|default_secret|todo)/i;
 const SCRYPT_HASH_RE = /^scrypt\$[0-9a-f]{32,64}\$[0-9a-f]{64,128}$/i;
+
+export const API_KEY_PEPPER_MIN_LENGTH = 32;
+export const API_KEY_PEPPER_MIN_VERSION = 1;
+export const API_KEY_PEPPER_MAX_VERSION = 1000;
+export const API_KEY_PEPPER_PLACEHOLDER_RE =
+  /(?:change_me|your_|my_|placeholder|example_pepper|default_pepper|todo|replace_|example_|dev-secret|secret123|password|admin123)/i;
+
+export function isPlaceholderApiKeyPepper(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  return API_KEY_PEPPER_PLACEHOLDER_RE.test(trimmed);
+}
+
+export function isValidApiKeyPepperValue(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed.length >= API_KEY_PEPPER_MIN_LENGTH &&
+    !isPlaceholderApiKeyPepper(trimmed)
+  );
+}
+
+export interface ApiKeyPepperValidationSummary {
+  configured: boolean;
+  activeVersion: number | null;
+  issues: string[];
+}
+
+export function validateApiKeyPepperEnvironment(
+  env: NodeJS.ProcessEnv = process.env
+): ApiKeyPepperValidationSummary {
+  const pepperIssues: string[] = [];
+
+  const rawVersion =
+    env.VERIQ_API_KEY_PEPPER_VERSION === undefined
+      ? '1'
+      : env.VERIQ_API_KEY_PEPPER_VERSION.trim();
+  let activeVersion: number | null = null;
+  if (/^\d+$/.test(rawVersion)) {
+    const parsedVersion = Number(rawVersion);
+    if (
+      Number.isInteger(parsedVersion) &&
+      parsedVersion >= API_KEY_PEPPER_MIN_VERSION &&
+      parsedVersion <= API_KEY_PEPPER_MAX_VERSION
+    ) {
+      activeVersion = parsedVersion;
+    }
+  }
+  if (activeVersion === null) {
+    pepperIssues.push(
+      `VERIQ_API_KEY_PEPPER_VERSION must be an integer between ${API_KEY_PEPPER_MIN_VERSION} and ${API_KEY_PEPPER_MAX_VERSION}`
+    );
+  }
+
+  const rawDefaultPepper = (env.VERIQ_API_KEY_PEPPER ?? '').trim();
+  if (rawDefaultPepper && !isValidApiKeyPepperValue(rawDefaultPepper)) {
+    pepperIssues.push(
+      `VERIQ_API_KEY_PEPPER is shorter than ${API_KEY_PEPPER_MIN_LENGTH} characters or uses a placeholder value`
+    );
+  }
+
+  for (const [key, value] of Object.entries(env)) {
+    if (key === 'VERIQ_API_KEY_PEPPER' || key === 'VERIQ_API_KEY_PEPPER_VERSION') {
+      continue;
+    }
+    if (!/^VERIQ_API_KEY_PEPPER_V/i.test(key)) {
+      continue;
+    }
+    const trimmedVal = typeof value === 'string' ? value.trim() : '';
+    const versionMatch = /^VERIQ_API_KEY_PEPPER_V(\d+)$/.exec(key);
+    if (!versionMatch) {
+      if (trimmedVal) {
+        pepperIssues.push(
+          `${key} uses an invalid versioned pepper variable name (expected VERIQ_API_KEY_PEPPER_V<1..${API_KEY_PEPPER_MAX_VERSION}>)`
+        );
+      }
+      continue;
+    }
+    const versionNum = Number(versionMatch[1]);
+    if (
+      !Number.isInteger(versionNum) ||
+      versionNum < API_KEY_PEPPER_MIN_VERSION ||
+      versionNum > API_KEY_PEPPER_MAX_VERSION
+    ) {
+      if (trimmedVal) {
+        pepperIssues.push(
+          `${key} specifies an out-of-range version (expected ${API_KEY_PEPPER_MIN_VERSION}..${API_KEY_PEPPER_MAX_VERSION})`
+        );
+      }
+      continue;
+    }
+    if (trimmedVal && !isValidApiKeyPepperValue(trimmedVal)) {
+      pepperIssues.push(
+        `${key} is shorter than ${API_KEY_PEPPER_MIN_LENGTH} characters or uses a placeholder value`
+      );
+    }
+  }
+
+  const activeVersionedPepper =
+    activeVersion !== null
+      ? (env[`VERIQ_API_KEY_PEPPER_V${activeVersion}`] ?? '').trim()
+      : '';
+  const activeCandidate = activeVersionedPepper || rawDefaultPepper;
+  const configured =
+    pepperIssues.length === 0 &&
+    activeVersion !== null &&
+    isValidApiKeyPepperValue(activeCandidate);
+
+  return {
+    configured,
+    activeVersion,
+    issues: pepperIssues,
+  };
+}
 
 export interface SecurityEnvStatus {
   adminAuthConfigured: boolean;
   jwtExpiresInSec: number;
   workerRemoteConfigured: boolean;
+  apiKeyPepperConfigured?: boolean;
   issues: string[];
 }
 
@@ -44,7 +159,12 @@ export function validateSecurityEnvironment(
   if (!adminHash || !SCRYPT_HASH_RE.test(adminHash)) {
     issues.push('ADMIN_PASSWORD_HASH is missing or not in scrypt$<saltHex>$<hashHex> format');
   }
-  if (!jwtSecret || jwtSecret.length < 32 || PLACEHOLDER_RE.test(jwtSecret)) {
+  if (
+    !jwtSecret ||
+    jwtSecret.length < 32 ||
+    PLACEHOLDER_RE.test(jwtSecret) ||
+    EXTRA_SECRET_PLACEHOLDER_RE.test(jwtSecret)
+  ) {
     issues.push('JWT_SECRET is missing, uses a placeholder, or is shorter than 32 characters');
   }
   if (isProd && hasWildcardCorsConfig(env)) {
@@ -70,7 +190,12 @@ export function validateSecurityEnvironment(
         parsed.hostname === '::1';
       if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && !isProd && isLoopback)) {
         issues.push('CRAWLER_WORKER_URL must use https:// (or http://localhost in non-production)');
-      } else if (!workerHmac || workerHmac.length < 32 || PLACEHOLDER_RE.test(workerHmac)) {
+      } else if (
+        !workerHmac ||
+        workerHmac.length < 32 ||
+        PLACEHOLDER_RE.test(workerHmac) ||
+        EXTRA_SECRET_PLACEHOLDER_RE.test(workerHmac)
+      ) {
         issues.push('CRAWLER_WORKER_HMAC_SECRET (>= 32 chars) is required when CRAWLER_WORKER_URL is set');
       } else {
         workerRemoteConfigured = true;
@@ -83,8 +208,17 @@ export function validateSecurityEnvironment(
   const adminAuthConfigured =
     Boolean(adminUser && adminUser.length >= 3 && !PLACEHOLDER_RE.test(adminUser)) &&
     Boolean(adminHash && SCRYPT_HASH_RE.test(adminHash)) &&
-    Boolean(jwtSecret && jwtSecret.length >= 32 && !PLACEHOLDER_RE.test(jwtSecret)) &&
+    Boolean(
+      jwtSecret &&
+        jwtSecret.length >= 32 &&
+        !PLACEHOLDER_RE.test(jwtSecret) &&
+        !EXTRA_SECRET_PLACEHOLDER_RE.test(jwtSecret)
+    ) &&
     (!workerUrl || workerRemoteConfigured);
+
+  const pepperValidation = validateApiKeyPepperEnvironment(env);
+  issues.push(...pepperValidation.issues);
+  const apiKeyPepperConfigured = pepperValidation.configured;
 
   if (env.STRICT_ENV_VALIDATION === 'true' && (!adminAuthConfigured || (isProd && hasWildcardCorsConfig(env)))) {
     throw new Error(`STRICT_ENV_VALIDATION_FAILED: ${issues.join('; ')}`);
@@ -94,6 +228,7 @@ export function validateSecurityEnvironment(
     adminAuthConfigured,
     jwtExpiresInSec,
     workerRemoteConfigured,
+    apiKeyPepperConfigured,
     issues,
   };
 }
@@ -571,6 +706,14 @@ export function isGlobalApiLimiterExcludedPath(reqPath: string): boolean {
     normalized.startsWith('/me/') ||
     normalized === '/api/me' ||
     normalized.startsWith('/api/me/') ||
+    normalized === '/v1/keys' ||
+    normalized.startsWith('/v1/keys/') ||
+    normalized === '/api/v1/keys' ||
+    normalized.startsWith('/api/v1/keys/') ||
+    normalized === '/v1/developer' ||
+    normalized.startsWith('/v1/developer/') ||
+    normalized === '/api/v1/developer' ||
+    normalized.startsWith('/api/v1/developer/') ||
     normalized === '/health' ||
     normalized.startsWith('/health/') ||
     normalized === '/api/health' ||

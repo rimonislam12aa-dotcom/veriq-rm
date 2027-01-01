@@ -12,6 +12,7 @@ import {
   ValidationError,
 } from './apiError.js';
 import { sendError, sendSuccess } from './apiResponse.js';
+import type { ApiUsageMeter, ApiUsageSummary } from './apiRateLimit.js';
 import { MAX_ROTATION_GRACE_SEC } from './apiTenantStore.js';
 import { getRequestContext } from './requestContext.js';
 import {
@@ -99,6 +100,12 @@ const ConfirmPasswordResetSchema = z
   .object({
     token: z.string().trim().min(32).max(128),
     newPassword: z.string().min(10).max(256),
+  })
+  .strict();
+
+const ProvisionDeveloperWorkspaceSchema = z
+  .object({
+    name: z.string().trim().min(2).max(160).optional(),
   })
   .strict();
 
@@ -447,6 +454,7 @@ export interface CreateUserApiKeysRouterOptions {
   authService: UserAuthService;
   membershipService: OrganizationMembershipService;
   store: UserIdentityStore;
+  usageMeter?: ApiUsageMeter | null;
   getEnv?: () => NodeJS.ProcessEnv;
   /** Optional resolver returning the server-verified anonymous history session ID from cookies. */
   resolveVerifiedHistorySessionId?: (req: Request, res: Response) => Promise<string | null>;
@@ -460,7 +468,7 @@ export interface CreateUserApiKeysRouterOptions {
  */
 export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions): Router {
   const router = express.Router();
-  const { authService, membershipService, store, resolveVerifiedHistorySessionId } = options;
+  const { authService, membershipService, store, usageMeter, resolveVerifiedHistorySessionId } = options;
   const getEnv = options.getEnv ?? (() => process.env);
 
   router.use((_req, res, next) => {
@@ -651,6 +659,111 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       );
     } catch (err) {
       logAccountApiFailure('/api/me/organizations', req, res, err, store.backend, 'list_organizations');
+      sendError(res, err, { req });
+    }
+  });
+
+  router.post(
+    '/developer-workspace',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const parsed = ProvisionDeveloperWorkspaceSchema.parse(req.body ?? {});
+        const user = req.userAuth!.user;
+        const provisioned = await store.provisionPersonalDeveloperWorkspace({
+          userId: user.id,
+          displayName: user.displayName,
+          name: parsed.name,
+        });
+        sendSuccess(
+          res,
+          {
+            created: provisioned.created,
+            organization: provisioned.organization,
+            membership: provisioned.membership,
+            permissions: membershipService.getRolePermissions(provisioned.membership.role),
+            consumers: provisioned.consumers,
+          },
+          { req, statusCode: provisioned.created ? 201 : 200 }
+        );
+      } catch (err) {
+        logAccountApiFailure(
+          '/api/me/developer-workspace',
+          req,
+          res,
+          err,
+          store.backend,
+          'provision_developer_workspace'
+        );
+        sendError(res, err, { req });
+      }
+    }
+  );
+
+  router.get('/organizations/:organizationId/usage', async (req: Request, res: Response) => {
+    try {
+      const user = req.userAuth!.user;
+      const organizationId = parseUuidParam(req.params.organizationId, 'organizationId');
+      const environment = parseOptionalEnvQuery(req.query.environment);
+      const authCtx = await membershipService.authorizeOrgAccess(user, organizationId, 'org:read');
+
+      const emptySummary: ApiUsageSummary = {
+        organizationId,
+        environment: environment ?? 'all',
+        totalRequests: 0,
+        totalUnits: 0,
+        errorCount: 0,
+        byEndpoint: {},
+        byCredential: {},
+        lastRequestAt: null,
+        billingStatus: 'PENDING',
+      };
+      const rawSummary = usageMeter
+        ? await usageMeter.getSummaryAsync(organizationId, environment)
+        : emptySummary;
+
+      let filteredByCredential: ApiUsageSummary['byCredential'] = {};
+      if (
+        rawSummary.byCredential &&
+        (authCtx.permissions.listKeysScope === 'org_user_owned' ||
+          authCtx.permissions.listKeysScope === 'own')
+      ) {
+        const creds = await store.listCredentialsForOrganization(organizationId, {
+          ...(authCtx.permissions.listKeysScope === 'own' ? { ownerUserId: user.id } : {}),
+          ...(environment ? { environment } : {}),
+        });
+        const allowedIds = new Set(
+          membershipService
+            .filterCredentialsForRole(authCtx.membership.role, user.id, creds)
+            .map((c) => c.id)
+        );
+        for (const [credId, stats] of Object.entries(rawSummary.byCredential)) {
+          if (allowedIds.has(credId)) {
+            filteredByCredential[credId] = stats;
+          }
+        }
+      }
+
+      sendSuccess(
+        res,
+        {
+          usage: {
+            ...rawSummary,
+            byCredential: filteredByCredential,
+          },
+        },
+        { req, statusCode: 200 }
+      );
+    } catch (err) {
+      logAccountApiFailure(
+        '/api/me/organizations/:organizationId/usage',
+        req,
+        res,
+        err,
+        store.backend,
+        'get_org_usage'
+      );
       sendError(res, err, { req });
     }
   });
