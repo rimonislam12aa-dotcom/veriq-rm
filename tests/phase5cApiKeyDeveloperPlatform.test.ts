@@ -897,4 +897,208 @@ describe('Phase 5C: User API Key Management & Developer API Platform', () => {
     assert.match(dashboardHtml, /\$VERIQ_API_KEY/);
     assert.match(dashboardHtml, /\/api\/v1\/evidence\/verify/);
   });
+
+  it('provisions missing default test consumer idempotently for an existing org and completes API key issuance end-to-end', async () => {
+    const srv = await startTempVeriqServer();
+    try {
+      const { baseUrl, runtime } = srv;
+
+      // Register org owner, viewer, and unrelated outside user
+      const ownerReg = await reqJson(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'owner.missingconsumer@example.org',
+          password: 'OwnerPassword#2027',
+          displayName: 'Org Owner',
+        },
+      });
+      assert.equal(ownerReg.status, 201);
+      const ownerCookie = extractCookiePair(ownerReg.setCookies, 'veriq_user_sid');
+
+      const viewerReg = await reqJson(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'viewer.missingconsumer@example.org',
+          password: 'ViewerPassword#2027',
+          displayName: 'Org Viewer',
+        },
+      });
+      assert.equal(viewerReg.status, 201);
+      const viewerCookie = extractCookiePair(viewerReg.setCookies, 'veriq_user_sid');
+
+      const outsiderReg = await reqJson(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'outsider.missingconsumer@example.org',
+          password: 'OutsiderPassword#2027',
+          displayName: 'Outsider',
+        },
+      });
+      assert.equal(outsiderReg.status, 201);
+      const outsiderCookie = extractCookiePair(outsiderReg.setCookies, 'veriq_user_sid');
+
+      // Existing active org with ZERO api_consumers
+      const org = await runtime.userIdentityStore.createOrganization({
+        slug: 'existing-no-consumer-org',
+        name: 'Existing Org Without Consumers',
+        planTier: 'pilot',
+      });
+      await runtime.userIdentityStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: ownerReg.body.user.id,
+        displayName: 'Org Owner',
+        role: 'owner',
+        status: 'active',
+      });
+      await runtime.userIdentityStore.upsertOrganizationMember({
+        organizationId: org.id,
+        userId: viewerReg.body.user.id,
+        displayName: 'Org Viewer',
+        role: 'viewer',
+        status: 'active',
+      });
+
+      const initialConsumers = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers`,
+        { cookie: ownerCookie }
+      );
+      assert.equal(initialConsumers.status, 200);
+      assert.deepEqual(initialConsumers.body.consumers, []);
+
+      // Security checks: missing CSRF -> 403, untrusted claim -> 400, viewer -> 403, cross-org -> 404
+      const noCsrf = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers/default`,
+        {
+          method: 'POST',
+          cookie: ownerCookie,
+          csrf: false,
+          body: { environment: 'test' },
+        }
+      );
+      assert.equal(noCsrf.status, 403);
+      assert.equal(noCsrf.body.code, 'CSRF_VALIDATION_FAILED');
+
+      const forgedClaim = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers/default`,
+        {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: { environment: 'test', status: 'active' },
+        }
+      );
+      assert.equal(forgedClaim.status, 400);
+
+      const viewerAttempt = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers/default`,
+        {
+          method: 'POST',
+          cookie: viewerCookie,
+          body: { environment: 'test' },
+        }
+      );
+      assert.equal(viewerAttempt.status, 403);
+      assert.equal(viewerAttempt.body.code, 'INSUFFICIENT_ROLE');
+
+      const outsiderAttempt = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers/default`,
+        {
+          method: 'POST',
+          cookie: outsiderCookie,
+          body: { environment: 'test' },
+        }
+      );
+      assert.equal(outsiderAttempt.status, 404);
+      assert.equal(outsiderAttempt.body.code, 'ORGANIZATION_NOT_FOUND');
+
+      // Authorized owner provisions default test consumer
+      const firstProvision = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers/default`,
+        {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: { environment: 'test' },
+        }
+      );
+      assert.equal(firstProvision.status, 200);
+      const consumer1 = firstProvision.body.consumer;
+      assert.equal(consumer1.organizationId, org.id);
+      assert.equal(consumer1.environment, 'test');
+      assert.equal(consumer1.status, 'active');
+
+      // Idempotency: second call returns the SAME consumer ID and does not duplicate rows
+      const secondProvision = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers/default`,
+        {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: { environment: 'test' },
+        }
+      );
+      assert.equal(secondProvision.status, 200);
+      assert.equal(secondProvision.body.consumer.id, consumer1.id);
+
+      const afterConsumers = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/consumers`,
+        { cookie: ownerCookie }
+      );
+      assert.equal(afterConsumers.status, 200);
+      assert.equal(afterConsumers.body.consumers.length, 1);
+      assert.equal(afterConsumers.body.consumers[0].id, consumer1.id);
+
+      // End-to-end API key creation using the newly provisioned active test consumer
+      const createdKey = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/api-keys`,
+        {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: {
+            consumerId: consumer1.id,
+            environment: 'test',
+            label: 'Provisioned Test Key',
+            scopes: ['evidence:extract', 'evidence:read'],
+          },
+        }
+      );
+      assert.equal(createdKey.status, 201);
+      assert.equal(createdKey.headers.get('cache-control'), 'no-store');
+      const apiKey: string = createdKey.body.apiKey;
+      assert.match(apiKey, /^veriq_test_[A-Za-z0-9_-]{8,32}\.[A-Za-z0-9_-]{32,128}$/);
+      assert.equal(createdKey.body.credential.consumerId, consumer1.id);
+      assert.equal(createdKey.body.credential.organizationId, org.id);
+      assert.equal(createdKey.body.credential.environment, 'test');
+
+      // Secret is never returned in metadata listing
+      const listKeys = await reqJson(
+        baseUrl,
+        `/api/me/organizations/${org.id}/api-keys`,
+        { cookie: ownerCookie }
+      );
+      assert.equal(listKeys.status, 200);
+      assert.equal(listKeys.body.apiKeys.length, 1);
+      assert.equal(JSON.stringify(listKeys.body).includes(apiKey), false);
+
+      // Newly issued key authenticates against /api/v1/evidence/claims/extract
+      const extractRes = await reqJson(baseUrl, '/api/v1/evidence/claims/extract', {
+        method: 'POST',
+        headers: { 'X-API-Key': apiKey },
+        body: {
+          claim: 'Oral rehydration therapy reduces severe dehydration risk.',
+          language: 'en',
+        },
+      });
+      assert.equal(extractRes.status, 200);
+      assert.equal(extractRes.body.ok, true);
+    } finally {
+      await srv.cleanup();
+    }
+  });
 });

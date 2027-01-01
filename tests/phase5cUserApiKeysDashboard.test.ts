@@ -18,6 +18,7 @@ import {
   USER_SELF_SERVICE_API_SCOPES,
   UserApiKeysClientError,
   createMyOrgApiKey,
+  ensureMyOrgDefaultConsumer,
   isValidRotationGracePeriodSec,
   listMyOrgApiKeys,
   listMyOrgConsumers,
@@ -150,6 +151,7 @@ describe('Phase 5C: User API Key Management Dashboard', () => {
     );
     for (const fnName of [
       'createMyOrgApiKey',
+      'ensureMyOrgDefaultConsumer',
       'renameMyOrgApiKey',
       'rotateMyOrgApiKey',
       'revokeMyOrgApiKey',
@@ -356,6 +358,18 @@ describe('Phase 5C: User API Key Management Dashboard', () => {
         res.end(JSON.stringify({ consumers: SAMPLE_CONSUMERS }));
         return;
       }
+      if (method === 'POST' && url === `/api/me/organizations/${ORG_ID}/consumers/default`) {
+        res.end(
+          JSON.stringify({
+            consumer: {
+              ...SAMPLE_CONSUMERS[0],
+              environment: parsedBody.environment,
+              name: parsedBody.environment === 'live' ? 'Default Live Consumer' : 'Default Test Consumer',
+            },
+          })
+        );
+        return;
+      }
       if (method === 'GET' && url === `/api/me/organizations/${ORG_ID}/api-keys`) {
         res.end(JSON.stringify({ apiKeys: [makeCred()] }));
         return;
@@ -420,6 +434,11 @@ describe('Phase 5C: User API Key Management Dashboard', () => {
       const cons = await listMyOrgConsumers(ORG_ID);
       assert.equal(cons.consumers.length, 1);
 
+      const provisionedConsumer = await ensureMyOrgDefaultConsumer(ORG_ID, 'test');
+      assert.equal(provisionedConsumer.consumer.environment, 'test');
+      assert.equal(provisionedConsumer.consumer.status, 'active');
+      assert.equal(provisionedConsumer.consumer.organizationId, ORG_ID);
+
       const list = await listMyOrgApiKeys(ORG_ID);
       assert.equal(list.apiKeys.length, 1);
 
@@ -476,5 +495,90 @@ describe('Phase 5C: User API Key Management Dashboard', () => {
         server.close((err) => (err ? reject(err) : resolve()))
       );
     }
+  });
+
+  it('renders missing/disabled consumer provisioning CTA only for authorized creators and filters consumers by active org', () => {
+    const ownerOrg = makeOrg(
+      'owner',
+      {
+        canReadOrg: true,
+        canReadConsumers: true,
+        listKeysScope: 'org_user_owned',
+        canCreateKeys: true,
+        manageKeysScope: 'org_user_owned',
+      },
+      OWNER_USER_ID
+    );
+
+    const missingBnHtml = renderToStaticMarkup(
+      React.createElement(UserApiKeysSection, {
+        uiLanguage: 'bn',
+        organizations: [ownerOrg],
+        organizationsLoaded: true,
+        onWorkspaceCreated: () => undefined,
+        onSessionExpired: () => undefined,
+        onToast: () => undefined,
+        initialSectionState: {
+          selectedOrgId: ORG_ID,
+          apiKeys: [],
+          consumers: [
+            {
+              ...SAMPLE_CONSUMERS[0],
+              id: '01950000-0000-7000-8000-000000000299',
+              organizationId: OTHER_ORG_ID,
+              name: 'Foreign Org Consumer',
+            },
+          ],
+          createOpen: true,
+        },
+      })
+    );
+    assert.match(missingBnHtml, /নির্বাচিত &quot;test&quot; এনভায়রনমেন্টে কোনো সক্রিয় কনজিউমার অ্যাপ নেই।/);
+    assert.match(missingBnHtml, /data-provision-default-consumer="true"/);
+    assert.match(missingBnHtml, /ডিফল্ট &quot;test&quot; কনজিউমার অ্যাপ তৈরি করুন/);
+    assert.doesNotMatch(missingBnHtml, /Foreign Org Consumer/);
+
+    const disabledEnHtml = renderToStaticMarkup(
+      React.createElement(UserApiKeysSection, {
+        uiLanguage: 'en',
+        organizations: [ownerOrg],
+        organizationsLoaded: true,
+        onWorkspaceCreated: () => undefined,
+        onSessionExpired: () => undefined,
+        onToast: () => undefined,
+        initialSectionState: {
+          selectedOrgId: ORG_ID,
+          apiKeys: [],
+          consumers: [
+            {
+              ...SAMPLE_CONSUMERS[0],
+              status: 'disabled',
+            },
+          ],
+          createOpen: true,
+        },
+      })
+    );
+    assert.match(disabledEnHtml, /are disabled, and no active consumer app is available/);
+    assert.match(disabledEnHtml, /Provision default &quot;test&quot; consumer app/);
+
+    const activeEnHtml = renderToStaticMarkup(
+      React.createElement(UserApiKeysSection, {
+        uiLanguage: 'en',
+        organizations: [ownerOrg],
+        organizationsLoaded: true,
+        onWorkspaceCreated: () => undefined,
+        onSessionExpired: () => undefined,
+        onToast: () => undefined,
+        initialSectionState: {
+          selectedOrgId: ORG_ID,
+          apiKeys: [],
+          consumers: SAMPLE_CONSUMERS,
+          createOpen: true,
+        },
+      })
+    );
+    assert.match(activeEnHtml, /Sandbox App \(test\)/);
+    assert.doesNotMatch(activeEnHtml, /data-provision-default-consumer="true"/);
   });
 });
