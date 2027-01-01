@@ -749,12 +749,12 @@ describe('Phase C: Rate limiting isolation and safe structured HTTP_RATE_LIMIT l
   });
 });
 
-describe('Phase D: Permanent migration sequence 001..018 (014 reserved)', () => {
-  it('discovers all 17 migrations cleanly, verifies static safety, and keeps 014 reserved', () => {
+describe('Phase D: Permanent migration sequence 001..019 (014 reserved)', () => {
+  it('discovers all 18 migrations cleanly, verifies static safety, and keeps 014 reserved', () => {
     const discovered = discoverMigrations();
     const expectedVersions = [
       '001', '002', '003', '004', '005', '006', '007', '008', '009',
-      '010', '011', '012', '013', '015', '016', '017', '018',
+      '010', '011', '012', '013', '015', '016', '017', '018', '019',
     ];
     assert.deepEqual(
       discovered.map((m) => m.version),
@@ -769,7 +769,7 @@ describe('Phase D: Permanent migration sequence 001..018 (014 reserved)', () => 
     }
   });
 
-  it('applies full sequence 009..018 in order leaving 014 reserved and verifying ledger completion', async () => {
+  it('applies full sequence 009..019 in order leaving 014 reserved and verifying ledger completion', async () => {
     const adapter = new PostgresNodeAdapter({
       connectionString: 'postgresql://veriq_admin:DummyPass123@127.0.0.1:5432/veriq_test?sslmode=verify-full',
       nodeEnv: 'test',
@@ -780,7 +780,7 @@ describe('Phase D: Permanent migration sequence 001..018 (014 reserved)', () => 
 
     (pool as unknown as { connect: () => Promise<unknown> }).connect = async () => ({
       query: async (sql: string) => {
-        if (sql.includes('current_database()')) {
+        if (sql.includes('current_database()') && !sql.includes('INSERT INTO public.schema_migrations')) {
           return {
             rows: [{
               db_name: 'veriq_test',
@@ -801,7 +801,7 @@ describe('Phase D: Permanent migration sequence 001..018 (014 reserved)', () => 
             rowCount: appliedVersions.size,
           };
         }
-        for (const v of ['009', '010', '011', '012', '013', '015', '016', '017', '018']) {
+        for (const v of ['009', '010', '011', '012', '013', '015', '016', '017', '018', '019']) {
           if (sql.includes(`'${v}'`) && sql.includes('INSERT INTO public.schema_migrations')) {
             appliedVersions.add(v);
           }
@@ -828,7 +828,7 @@ describe('Phase D: Permanent migration sequence 001..018 (014 reserved)', () => 
 
       assert.deepEqual(
         result.applied.map((f) => f.slice(0, 3)),
-        ['009', '010', '011', '012', '013', '015', '016', '017', '018']
+        ['009', '010', '011', '012', '013', '015', '016', '017', '018', '019']
       );
       assert.equal(appliedVersions.has('014'), false);
     } finally {
