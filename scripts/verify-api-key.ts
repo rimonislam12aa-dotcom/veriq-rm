@@ -221,7 +221,11 @@ async function safeRequest(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(url, { ...init, signal: controller.signal });
+    const res = await fetchImpl(url, {
+      ...init,
+      redirect: 'manual',
+      signal: controller.signal,
+    });
     const rawText = await res.text();
     let json: Record<string, unknown> | null = null;
     try {

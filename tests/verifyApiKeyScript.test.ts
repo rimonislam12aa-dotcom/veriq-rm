@@ -354,6 +354,39 @@ describe('scripts/verify-api-key.ts', () => {
     }
   });
 
+  it('does not follow redirects when sending an API key', async () => {
+    const rawKey = `veriq_test_redirect0001.${'R'.repeat(43)}`;
+    const calls: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+    const report = await runApiKeyVerification({
+      developerOnly: true,
+      env: {
+        VERIQ_API_BASE_URL: 'https://veriq.example.org',
+        VERIQ_API_KEY: rawKey,
+      },
+      fetchImpl: async (input, init) => {
+        calls.push({
+          url: String(input),
+          redirect: init?.redirect,
+        });
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://attacker.example/collect' },
+        });
+      },
+    });
+
+    assert.deepEqual(calls, [
+      {
+        url: 'https://veriq.example.org/api/v1/developer',
+        redirect: 'manual',
+      },
+    ]);
+    assert.equal(report.overall, 'FAIL');
+    assert.equal(report.checks[0]?.httpStatus, 302);
+    assert.equal(report.requestsExecuted, 1);
+    assert.equal(JSON.stringify(report).includes(rawKey), false);
+  });
+
   it('handles HTTP 401, 403, 503, missing authMode, invalid principal.environment, missing scopes, and secret echoes cleanly', async () => {
     const prefix = 'veriq_test_errprobe0001';
     const rawKey = `${prefix}.${'Z'.repeat(43)}`;
