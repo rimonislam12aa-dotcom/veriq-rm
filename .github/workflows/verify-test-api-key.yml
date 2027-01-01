@@ -1,0 +1,28 @@
+name: VERIQ Test API Key Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-test-api-key:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Verify Test API Key
+        env:
+          VERIQ_API_BASE_URL: https://veriq-test.onrender.com
+          VERIQ_API_KEY: ${{ secrets.VERIQ_TEST_API_KEY }}
+          VERIQ_EXPECTED_ENV: test
+        run: npx tsx scripts/verify-api-key.ts --developer-only
