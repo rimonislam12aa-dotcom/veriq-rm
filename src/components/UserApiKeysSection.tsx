@@ -21,6 +21,7 @@ import {
   MAX_ROTATION_GRACE_SEC,
   createMyOrgApiKey,
   createPersonalDeveloperWorkspace,
+  ensureMyOrgDefaultConsumer,
   getMyOrganizationUsage,
   isValidRotationGracePeriodSec,
   listMyOrgApiKeys,
@@ -49,6 +50,7 @@ export interface UserApiKeysSectionSnapshot {
     label: string | null;
   } | null;
   showQuickstart: boolean;
+  createOpen: boolean;
 }
 
 export interface UserApiKeysSectionProps {
@@ -155,12 +157,19 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
   const [consumers, setConsumers] = useState<UserApiConsumerRecord[]>(
     initialSectionState?.consumers ?? []
   );
+  const [consumersStatus, setConsumersStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>(
+    hasSnapshot ? 'loaded' : 'idle'
+  );
+  const [consumersError, setConsumersError] = useState<string | null>(null);
+  const [provisioningConsumer, setProvisioningConsumer] = useState(false);
   const [usage, setUsage] = useState<UserOrgUsageSummary | null>(
     initialSectionState?.usage ?? null
   );
 
   // Create API key form state
-  const [createOpen, setCreateOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState<boolean>(
+    initialSectionState?.createOpen ?? false
+  );
   const [keyLabel, setKeyLabel] = useState('');
   const [keyEnv, setKeyEnv] = useState<UserApiEnvironment>('test');
   const [selectedConsumerId, setSelectedConsumerId] = useState<string>('');
@@ -194,7 +203,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
   const uiLangRef = useRef(uiLanguage);
   uiLangRef.current = uiLanguage;
   const loadedOrgKeyRef = useRef<string>('');
-  const fetchInFlightRef = useRef<boolean>(false);
+  const fetchRequestIdRef = useRef<number>(0);
 
   // Clear ephemeral secrets from memory on unmount
   useEffect(() => {
@@ -222,9 +231,20 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
     [organizations, selectedOrgId]
   );
 
+  const activeOrgId = activeOrg?.organization.id ?? '';
+  const orgConsumers = useMemo(
+    () => (activeOrgId ? consumers.filter((c) => c.organizationId === activeOrgId) : []),
+    [consumers, activeOrgId]
+  );
+
   const consumersForCreateEnv = useMemo(
-    () => consumers.filter((c) => c.environment === keyEnv && c.status === 'active'),
-    [consumers, keyEnv]
+    () => orgConsumers.filter((c) => c.environment === keyEnv && c.status === 'active'),
+    [orgConsumers, keyEnv]
+  );
+
+  const hasDisabledConsumerForCreateEnv = useMemo(
+    () => orgConsumers.some((c) => c.environment === keyEnv && c.status !== 'active'),
+    [orgConsumers, keyEnv]
   );
 
   useEffect(() => {
@@ -250,19 +270,24 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
   const fetchDeveloperData = useCallback(
     async (
       orgItem: UserOrganizationMembershipItem | null,
-      envFilter: UserApiEnvironment | 'all',
-      options?: { force?: boolean }
+      envFilter: UserApiEnvironment | 'all'
     ) => {
       if (!orgItem) return;
-      if (fetchInFlightRef.current && !options?.force) return;
       const orgId = orgItem.organization.id;
-      fetchInFlightRef.current = true;
-      setLoadingKeys(true);
-      setSectionError(null);
-
+      const requestId = ++fetchRequestIdRef.current;
       const canListKeys = orgItem.permissions.listKeysScope !== 'none';
       const canReadConsumers = orgItem.permissions.canReadConsumers;
       const canReadOrg = orgItem.permissions.canReadOrg;
+
+      setLoadingKeys(true);
+      setSectionError(null);
+      if (canReadConsumers) {
+        setConsumersStatus('loading');
+        setConsumersError(null);
+      } else {
+        setConsumersStatus('loaded');
+        setConsumersError(null);
+      }
 
       try {
         const [keysRes, consumersRes, usageRes] = await Promise.allSettled([
@@ -277,7 +302,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
             : Promise.resolve({ usage: null }),
         ]);
 
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || fetchRequestIdRef.current !== requestId) return;
 
         for (const [res, ep] of [
           [keysRes, '/api/me/organizations/:organizationId/api-keys'],
@@ -301,6 +326,12 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
         }
         if (consumersRes.status === 'fulfilled') {
           setConsumers(consumersRes.value.consumers);
+          setConsumersStatus('loaded');
+          setConsumersError(null);
+        } else {
+          setConsumers([]);
+          setConsumersStatus('error');
+          setConsumersError(mapAuthErrorMessage(consumersRes.reason, uiLangRef.current));
         }
         if (usageRes.status === 'fulfilled') {
           setUsage(usageRes.value.usage);
@@ -314,8 +345,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
           setSectionError(mapAuthErrorMessage(usageRes.reason, uiLangRef.current));
         }
       } finally {
-        fetchInFlightRef.current = false;
-        if (mountedRef.current) {
+        if (mountedRef.current && fetchRequestIdRef.current === requestId) {
           setLoadingKeys(false);
         }
       }
@@ -344,6 +374,10 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
     try {
       const res = await createPersonalDeveloperWorkspace(workspaceNameInput);
       setWorkspaceNameInput('');
+      setSelectedOrgId(res.organization.id);
+      setConsumers(res.consumers);
+      setConsumersStatus('loaded');
+      setConsumersError(null);
       setSectionMessage(
         res.created
           ? isBn
@@ -359,6 +393,42 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
       handleClientError(err, '/api/me/developer-workspace');
     } finally {
       if (mountedRef.current) setWorkspaceBusy(false);
+    }
+  };
+
+  const handleEnsureDefaultConsumer = async () => {
+    if (provisioningConsumer || actionBusy || !activeOrg) return;
+    if (!activeOrg.permissions.canCreateKeys) return;
+    setProvisioningConsumer(true);
+    setSectionError(null);
+    setSectionMessage(null);
+    setConsumersError(null);
+    const targetOrg = activeOrg;
+    const targetEnv = keyEnv;
+    try {
+      const { consumer } = await ensureMyOrgDefaultConsumer(
+        targetOrg.organization.id,
+        targetEnv
+      );
+      if (!mountedRef.current) return;
+      setConsumers((prev) => {
+        const filtered = prev.filter((item) => item.id !== consumer.id);
+        return [consumer, ...filtered];
+      });
+      setConsumersStatus('loaded');
+      setConsumersError(null);
+      setSelectedConsumerId(consumer.id);
+      setSectionMessage(
+        isBn
+          ? `"${targetEnv}" এনভায়রনমেন্টের জন্য সক্রিয় কনজিউমার অ্যাপ (${consumer.name}) প্রস্তুত। এখন API কী তৈরি করতে পারেন।`
+          : `Active "${targetEnv}" consumer app (${consumer.name}) is ready. You can now issue an API key.`
+      );
+      loadedOrgKeyRef.current = '';
+      await fetchDeveloperData(targetOrg, usageEnvFilter);
+    } catch (err) {
+      handleClientError(err, '/api/me/organizations/:organizationId/consumers/default');
+    } finally {
+      if (mountedRef.current) setProvisioningConsumer(false);
     }
   };
 
@@ -434,7 +504,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
           : 'New API key issued. Copy and store it from the banner below now.'
       );
       loadedOrgKeyRef.current = '';
-      await fetchDeveloperData(activeOrg, usageEnvFilter, { force: true });
+      await fetchDeveloperData(activeOrg, usageEnvFilter);
     } catch (err) {
       handleClientError(err, '/api/me/organizations/:organizationId/api-keys');
     } finally {
@@ -454,7 +524,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
       setRenameDraft('');
       setSectionMessage(isBn ? 'API কী লেবেল আপডেট হয়েছে।' : 'API key label updated.');
       loadedOrgKeyRef.current = '';
-      await fetchDeveloperData(activeOrg, usageEnvFilter, { force: true });
+      await fetchDeveloperData(activeOrg, usageEnvFilter);
     } catch (err) {
       handleClientError(err, '/api/me/organizations/:organizationId/api-keys/:credentialId');
     } finally {
@@ -502,7 +572,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
             : 'API key rotated and the previous key was revoked immediately.'
       );
       loadedOrgKeyRef.current = '';
-      await fetchDeveloperData(activeOrg, usageEnvFilter, { force: true });
+      await fetchDeveloperData(activeOrg, usageEnvFilter);
     } catch (err) {
       handleClientError(err, '/api/me/organizations/:organizationId/api-keys/:credentialId/rotate');
     } finally {
@@ -525,7 +595,7 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
       setRevokeReason('');
       setSectionMessage(isBn ? 'API কী বাতিল করা হয়েছে।' : 'API key revoked.');
       loadedOrgKeyRef.current = '';
-      await fetchDeveloperData(activeOrg, usageEnvFilter, { force: true });
+      await fetchDeveloperData(activeOrg, usageEnvFilter);
     } catch (err) {
       handleClientError(err, '/api/me/organizations/:organizationId/api-keys/:credentialId/revoke');
     } finally {
@@ -763,6 +833,12 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
                   onChange={(e) => {
                     loadedOrgKeyRef.current = '';
                     setSelectedOrgId(e.target.value);
+                    setApiKeys([]);
+                    setConsumers([]);
+                    setSelectedConsumerId('');
+                    setUsage(null);
+                    setConsumersStatus('idle');
+                    setConsumersError(null);
                     setRenamingId(null);
                     setRotatingId(null);
                     setRevokingId(null);
@@ -959,10 +1035,23 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
                         id="veriq-new-key-consumer"
                         value={selectedConsumerId}
                         onChange={(e) => setSelectedConsumerId(e.target.value)}
-                        disabled={actionBusy || consumersForCreateEnv.length === 0}
+                        disabled={
+                          actionBusy ||
+                          provisioningConsumer ||
+                          consumersStatus !== 'loaded' ||
+                          consumersForCreateEnv.length === 0
+                        }
                         className="w-full rounded-lg border border-white/25 bg-[#141414] px-2.5 py-2 text-[13px] text-white focus:border-white focus:outline-none disabled:opacity-60"
                       >
-                        {consumersForCreateEnv.length === 0 ? (
+                        {consumersStatus === 'loading' || consumersStatus === 'idle' ? (
+                          <option value="">
+                            {isBn ? 'কনজিউমার লোড হচ্ছে...' : 'Loading consumers...'}
+                          </option>
+                        ) : consumersStatus === 'error' ? (
+                          <option value="">
+                            {isBn ? 'কনজিউমার লোড করা যায়নি' : 'Failed to load consumers'}
+                          </option>
+                        ) : consumersForCreateEnv.length === 0 ? (
                           <option value="">
                             {isBn ? 'সক্রিয় কনজিউমার নেই' : 'No active consumer available'}
                           </option>
@@ -976,12 +1065,66 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
                       </select>
                     </div>
                   </div>
-                  {consumersForCreateEnv.length === 0 && (
-                    <p className="text-[11.5px] text-amber-200/90">
+                  {(consumersStatus === 'loading' || consumersStatus === 'idle') &&
+                  activeOrg.permissions.canReadConsumers ? (
+                    <p className="text-[11.5px] text-[#bdbdbd]" aria-busy="true">
                       {isBn
-                        ? `নির্বাচিত "${keyEnv}" এনভায়রনমেন্টে কোনো সক্রিয় কনজিউমার অ্যাপ নেই।`
-                        : `No active consumer app exists for the "${keyEnv}" environment in this workspace.`}
+                        ? 'এই ওয়ার্কস্পেসের কনজিউমার অ্যাপগুলো লোড হচ্ছে...'
+                        : 'Loading consumer apps for this workspace...'}
                     </p>
+                  ) : consumersStatus === 'error' ? (
+                    <div className="space-y-2 rounded-lg border border-red-400/40 bg-red-950/25 p-2.5">
+                      <p className="text-[11.5px] text-red-100">
+                        {consumersError ||
+                          (isBn
+                            ? 'কনজিউমার অ্যাপ তালিকা লোড করা যায়নি।'
+                            : 'Failed to load consumer apps.')}
+                      </p>
+                      <button
+                        type="button"
+                        disabled={loadingKeys || actionBusy}
+                        onClick={() => {
+                          loadedOrgKeyRef.current = '';
+                          void fetchDeveloperData(activeOrg, usageEnvFilter);
+                        }}
+                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-md border border-red-300/60 bg-black px-2.5 text-[11.5px] font-semibold text-white hover:border-white disabled:opacity-50"
+                      >
+                        <RefreshCw size={12} aria-hidden="true" />
+                        <span>{isBn ? 'পুনরায় চেষ্টা করুন' : 'Retry'}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    consumersForCreateEnv.length === 0 && (
+                      <div className="space-y-2 rounded-lg border border-amber-400/40 bg-amber-950/20 p-2.5">
+                        <p className="text-[11.5px] text-amber-200/90">
+                          {hasDisabledConsumerForCreateEnv
+                            ? isBn
+                              ? `নির্বাচিত "${keyEnv}" এনভায়রনমেন্টের বিদ্যমান কনজিউমার অ্যাপ নিষ্ক্রিয় রয়েছে এবং কোনো সক্রিয় কনজিউমার অ্যাপ নেই।`
+                              : `Existing "${keyEnv}" consumer apps in this workspace are disabled, and no active consumer app is available.`
+                            : isBn
+                              ? `নির্বাচিত "${keyEnv}" এনভায়রনমেন্টে কোনো সক্রিয় কনজিউমার অ্যাপ নেই।`
+                              : `No active consumer app exists for the "${keyEnv}" environment in this workspace.`}
+                        </p>
+                        <button
+                          type="button"
+                          data-provision-default-consumer="true"
+                          disabled={provisioningConsumer || actionBusy}
+                          onClick={() => void handleEnsureDefaultConsumer()}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-white bg-white px-3 text-[12px] font-bold text-black hover:opacity-90 disabled:opacity-50"
+                        >
+                          <Plus size={13} aria-hidden="true" />
+                          <span>
+                            {provisioningConsumer
+                              ? isBn
+                                ? 'কনজিউমার অ্যাপ তৈরি হচ্ছে...'
+                                : 'Provisioning consumer app...'
+                              : isBn
+                                ? `ডিফল্ট "${keyEnv}" কনজিউমার অ্যাপ তৈরি করুন`
+                                : `Provision default "${keyEnv}" consumer app`}
+                          </span>
+                        </button>
+                      </div>
+                    )
                   )}
 
                   <div className="space-y-1.5">
@@ -1056,7 +1199,12 @@ export const UserApiKeysSection: React.FC<UserApiKeysSectionProps> = ({
                   <div className="flex flex-wrap gap-2 pt-1">
                     <button
                       type="submit"
-                      disabled={actionBusy || selectedScopes.length === 0 || !selectedConsumerId}
+                      disabled={
+                        actionBusy ||
+                        provisioningConsumer ||
+                        selectedScopes.length === 0 ||
+                        !selectedConsumerId
+                      }
                       className="min-h-[38px] flex-1 rounded-lg border border-white bg-white px-3 text-[12.5px] font-bold text-black hover:opacity-90 disabled:opacity-50"
                     >
                       {actionBusy

@@ -109,6 +109,12 @@ const ProvisionDeveloperWorkspaceSchema = z
   })
   .strict();
 
+const EnsureDefaultConsumerSchema = z
+  .object({
+    environment: z.enum(['live', 'test']),
+  })
+  .strict();
+
 function setNoStoreHeaders(res: Response): void {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Pragma', 'no-cache');
@@ -783,6 +789,35 @@ export function createUserApiKeysRouter(options: CreateUserApiKeysRouterOptions)
       sendError(res, err, { req });
     }
   });
+
+  router.post(
+    '/organizations/:organizationId/consumers/default',
+    authService.requireCsrf,
+    async (req: Request, res: Response) => {
+      try {
+        assertNoUntrustedOwnershipClaims(req.body);
+        const user = req.userAuth!.user;
+        const organizationId = parseUuidParam(req.params.organizationId, 'organizationId');
+        const parsed = EnsureDefaultConsumerSchema.parse(req.body ?? {});
+        await membershipService.authorizeOrgAccess(user, organizationId, 'keys:create');
+        const consumer = await store.ensureDefaultConsumerForOrganization({
+          organizationId,
+          environment: parsed.environment,
+        });
+        sendSuccess(res, { consumer }, { req, statusCode: 200 });
+      } catch (err) {
+        logAccountApiFailure(
+          '/api/me/organizations/:organizationId/consumers/default',
+          req,
+          res,
+          err,
+          store.backend,
+          'ensure_default_consumer'
+        );
+        sendError(res, err, { req });
+      }
+    }
+  );
 
   router.get('/organizations/:organizationId/api-keys', async (req: Request, res: Response) => {
     try {

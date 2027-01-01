@@ -567,6 +567,19 @@ export async function listMyOrgConsumers(
   });
 }
 
+export async function ensureMyOrgDefaultConsumer(
+  organizationId: string,
+  environment: UserApiEnvironment
+): Promise<{ consumer: UserApiConsumerRecord }> {
+  return requestJson(
+    `/api/me/organizations/${encodeURIComponent(organizationId)}/consumers/default`,
+    {
+      method: 'POST',
+      body: { environment },
+    }
+  );
+}
+
 export async function listMyOrgApiKeys(
   organizationId: string,
   filters?: { consumerId?: string; environment?: UserApiEnvironment }
