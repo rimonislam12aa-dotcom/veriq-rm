@@ -203,25 +203,29 @@ gen_pass() {
 CRAWLER_PASS="$(gen_pass)"
 API_RO_PASS="$(gen_pass)"
 API_ADMIN_PASS="$(gen_pass)"
+API_GATEWAY_PASS="$(gen_pass)"
 mask_secret "$CRAWLER_PASS"
 mask_secret "$API_RO_PASS"
 mask_secret "$API_ADMIN_PASS"
+mask_secret "$API_GATEWAY_PASS"
 
 VERIQ_CRAWLER_PG_VERIFIER="$(VERIQ_PG_PASSWORD_INPUT="$CRAWLER_PASS" npx --no-install tsx scripts/hash-pg-scram.ts)"
 VERIQ_API_RO_PG_VERIFIER="$(VERIQ_PG_PASSWORD_INPUT="$API_RO_PASS" npx --no-install tsx scripts/hash-pg-scram.ts)"
 VERIQ_API_ADMIN_PG_VERIFIER="$(VERIQ_PG_PASSWORD_INPUT="$API_ADMIN_PASS" npx --no-install tsx scripts/hash-pg-scram.ts)"
+VERIQ_API_GATEWAY_PG_VERIFIER="$(VERIQ_PG_PASSWORD_INPUT="$API_GATEWAY_PASS" npx --no-install tsx scripts/hash-pg-scram.ts)"
 mask_secret "$VERIQ_CRAWLER_PG_VERIFIER"
 mask_secret "$VERIQ_API_RO_PG_VERIFIER"
 mask_secret "$VERIQ_API_ADMIN_PG_VERIFIER"
+mask_secret "$VERIQ_API_GATEWAY_PG_VERIFIER"
 
 SCRAM_RE='^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$'
-for v in "$VERIQ_CRAWLER_PG_VERIFIER" "$VERIQ_API_RO_PG_VERIFIER" "$VERIQ_API_ADMIN_PG_VERIFIER"; do
+for v in "$VERIQ_CRAWLER_PG_VERIFIER" "$VERIQ_API_RO_PG_VERIFIER" "$VERIQ_API_ADMIN_PG_VERIFIER" "$VERIQ_API_GATEWAY_PG_VERIFIER"; do
   if ! printf '%s' "$v" | grep -qE "$SCRAM_RE"; then
     echo "FAIL: Generated SCRAM-SHA-256 verifier failed format validation" >&2
     exit 1
   fi
 done
-export VERIQ_CRAWLER_PG_VERIFIER VERIQ_API_RO_PG_VERIFIER VERIQ_API_ADMIN_PG_VERIFIER
+export VERIQ_CRAWLER_PG_VERIFIER VERIQ_API_RO_PG_VERIFIER VERIQ_API_ADMIN_PG_VERIFIER VERIQ_API_GATEWAY_PG_VERIFIER
 echo "PASS: Disposable credentials & SCRAM-SHA-256 verifiers generated safely"
 
 echo "=== 3. Migration Discovery, Fresh Execution, Schema & Idempotency ==="
@@ -248,6 +252,7 @@ EXPECTED_MIGRATIONS=(
   "db/migrations/016_user_auth_tokens_and_history_ownership.sql"
   "db/migrations/017_fix_user_auth_validation_constraints.sql"
   "db/migrations/018_restore_organization_quota_columns.sql"
+  "db/migrations/019_api_gateway_security_hardening.sql"
 )
 for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   if [ ! -f "$expected_mig" ]; then
@@ -256,16 +261,54 @@ for expected_mig in "${EXPECTED_MIGRATIONS[@]}"; do
   fi
 done
 
+apply_migrations_with_ci_gateway_bootstrap() {
+  local target_db="$1"
+  local quiet_mode="${2:-false}"
+  local mig base_mig gw_exists gw_report
+
+  for mig in "${MIGRATION_FILES[@]}"; do
+    base_mig="$(basename "$mig")"
+    if [ "$base_mig" = "019_api_gateway_security_hardening.sql" ]; then
+      echo "Bootstrapping isolated CI test role veriq_api_gateway via db/roles/006_api_consumer_role_grants.sql before ${base_mig}..."
+      pg_super -d "$target_db" -f db/roles/006_api_consumer_role_grants.sql >/dev/null
+      gw_exists="$(pg_super -d "$target_db" -tAc "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = 'veriq_api_gateway';")"
+      if [ "$gw_exists" != "1" ]; then
+        echo "FAIL: Isolated CI bootstrap failed — veriq_api_gateway does not exist before Migration 019." >&2
+        exit 1
+      fi
+      gw_report="$WORK_DIR/${target_db}_mig_019.out"
+      pg_super -d "$target_db" -q -AtF '|' -f "$mig" >"$gw_report" 2>&1
+      if [ "$quiet_mode" != "true" ]; then
+        cat "$gw_report"
+      fi
+      if grep -qE '\|FAIL$' "$gw_report"; then
+        echo "FAIL: Migration 019 reported failing security check(s) on ${target_db}." >&2
+        cat "$gw_report" >&2
+        exit 1
+      fi
+      if ! grep -qE '^overall\|overall_compliance\|PASS \(20/20 mandatory\)\|20/20\|PASS$' "$gw_report"; then
+        echo "FAIL: Migration 019 did not report overall_compliance PASS (20/20) on ${target_db}." >&2
+        cat "$gw_report" >&2
+        exit 1
+      fi
+      continue
+    fi
+    if [ "$quiet_mode" != "true" ]; then
+      echo "Applying migration: $mig"
+      pg_super -d "$target_db" -f "$mig"
+    else
+      pg_super -d "$target_db" -f "$mig" >/dev/null
+    fi
+  done
+}
+
 pg_super -d postgres -c "DROP DATABASE IF EXISTS veriq_verify_fresh WITH (FORCE);"
 pg_super -d postgres -c "CREATE DATABASE veriq_verify_fresh ENCODING 'UTF8' TEMPLATE template0;"
 
-for mig in "${MIGRATION_FILES[@]}"; do
-  echo "Applying migration: $mig"
-  pg_super -d veriq_verify_fresh -f "$mig"
-done
+apply_migrations_with_ci_gateway_bootstrap veriq_verify_fresh false
 
 # Migration 014 remains reserved/deferred per docs/MIGRATION_014_IDEMPOTENCY_ENVIRONMENT_SPEC.md
-EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012,013,015,016,017,018"
+EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012,013,015,016,017,018,019"
 MIG_VERSIONS="$(pg_super -d veriq_verify_fresh -tAc "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations;")"
 if [ "$MIG_VERSIONS" != "$EXPECTED_MIG_VERSIONS" ]; then
   echo "FAIL: Expected schema_migrations versions '${EXPECTED_MIG_VERSIONS}', got '${MIG_VERSIONS}'" >&2
@@ -390,14 +433,25 @@ WORKER_TRIG_COUNT="$(pg_super -d veriq_verify_fresh -tAc "
 # Rerun all discovered migrations idempotently
 for mig in "${MIGRATION_FILES[@]}"; do
   base_mig="$(basename "$mig")"
-  pg_super -d veriq_verify_fresh -f "$mig" >"$WORK_DIR/rerun_${base_mig}.out" 2>&1
-  if printf '%s' "$base_mig" | grep -qE '^(00[34569]|01[0123])_'; then
-    grep -q "skipping duplicate execution" "$WORK_DIR/rerun_${base_mig}.out"
+  if [ "$base_mig" = "019_api_gateway_security_hardening.sql" ]; then
+    pg_super -d veriq_verify_fresh -q -AtF '|' -f "$mig" >"$WORK_DIR/rerun_${base_mig}.out" 2>&1
+    grep -q "skipping DDL mutations" "$WORK_DIR/rerun_${base_mig}.out"
+    if grep -qE '\|FAIL$' "$WORK_DIR/rerun_${base_mig}.out"; then
+      echo "FAIL: Migration 019 rerun reported failing security check(s)." >&2
+      cat "$WORK_DIR/rerun_${base_mig}.out" >&2
+      exit 1
+    fi
+    grep -qE '^overall\|overall_compliance\|PASS \(20/20 mandatory\)\|20/20\|PASS$' "$WORK_DIR/rerun_${base_mig}.out"
+  else
+    pg_super -d veriq_verify_fresh -f "$mig" >"$WORK_DIR/rerun_${base_mig}.out" 2>&1
+    if printf '%s' "$base_mig" | grep -qE '^(00[34569]|01[0123])_'; then
+      grep -q "skipping duplicate execution" "$WORK_DIR/rerun_${base_mig}.out"
+    fi
   fi
 done
 MIG_COUNT_AFTER="$(pg_super -d veriq_verify_fresh -tAc "SELECT count(*) FROM public.schema_migrations;")"
 [ "$MIG_COUNT_AFTER" = "${#MIGRATION_FILES[@]}" ]
-echo "PASS: Discovered migrations (${#MIGRATION_FILES[@]}), schema objects, trigger hardening, and rerun idempotency verified"
+echo "PASS: Discovered migrations (${#MIGRATION_FILES[@]}), schema objects, trigger hardening, Migration 019 (20/20 PASS), and rerun idempotency verified"
 
 echo "=== 4. Role Provisioning (provision_all_roles.sql), Rerun & SCRAM Auth Round-Trip ==="
 pg_super -d veriq_verify_fresh -f db/roles/provision_all_roles.sql
@@ -865,9 +919,7 @@ echo "PASS: Backup, archive TOC validation, and full disposable restore (${RESTO
 echo "=== 10. Real Python & Node.js PostgreSQL 18 Integration Tests (with TLS Handshake) ==="
 pg_super -d postgres -c "DROP DATABASE IF EXISTS veriq_verify_integration WITH (FORCE);"
 pg_super -d postgres -c "CREATE DATABASE veriq_verify_integration ENCODING 'UTF8' TEMPLATE template0;"
-for mig in "${MIGRATION_FILES[@]}"; do
-  pg_super -d veriq_verify_integration -f "$mig" >/dev/null
-done
+apply_migrations_with_ci_gateway_bootstrap veriq_verify_integration true
 pg_super -d veriq_verify_integration -f db/roles/provision_all_roles.sql >/dev/null
 
 build_loopback_dsn() {

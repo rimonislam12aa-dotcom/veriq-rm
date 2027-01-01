@@ -305,4 +305,23 @@ describe('Migration 019: Deep PG18 & Neon Security Review', () => {
       await adapter.close();
     }
   });
+
+  it('verifies scripts/verify-pg16.sh bootstraps veriq_api_gateway strictly in isolated loopback CI DB before Migration 019', () => {
+    const verifyScript = fs.readFileSync(
+      path.resolve(process.cwd(), 'scripts/verify-pg16.sh'),
+      'utf8'
+    );
+
+    assert.match(verifyScript, /"db\/migrations\/019_api_gateway_security_hardening\.sql"/);
+    assert.match(verifyScript, /EXPECTED_MIG_VERSIONS="001,002,003,004,005,006,007,008,009,010,011,012,013,015,016,017,018,019"/);
+    assert.match(verifyScript, /VERIQ_API_GATEWAY_PG_VERIFIER=/);
+    assert.match(verifyScript, /mask_secret "\$VERIQ_API_GATEWAY_PG_VERIFIER"/);
+    assert.match(verifyScript, /export VERIQ_CRAWLER_PG_VERIFIER VERIQ_API_RO_PG_VERIFIER VERIQ_API_ADMIN_PG_VERIFIER VERIQ_API_GATEWAY_PG_VERIFIER/);
+    assert.match(verifyScript, /pg_super -d "\$target_db" -f db\/roles\/006_api_consumer_role_grants\.sql/);
+    assert.match(verifyScript, /SELECT count\(\*\) FROM pg_catalog\.pg_roles WHERE rolname = 'veriq_api_gateway';/);
+    assert.match(verifyScript, /overall\\\|overall_compliance\\\|PASS \\\(20\/20 mandatory\\\)\\\|20\/20\\\|PASS\$/);
+    assert.match(verifyScript, /apply_migrations_with_ci_gateway_bootstrap veriq_verify_fresh false/);
+    assert.match(verifyScript, /apply_migrations_with_ci_gateway_bootstrap veriq_verify_integration true/);
+    assert.match(verifyScript, /grep -q "skipping DDL mutations"/);
+  });
 });
