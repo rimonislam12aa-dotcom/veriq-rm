@@ -1069,7 +1069,59 @@ function timingSafeTokenEqual(candidate: string, expected: string): boolean {
   return crypto.timingSafeEqual(candidateDigest, expectedDigest);
 }
 
+export function hasInternalAlertTokenHeader(req: express.Request): boolean {
+  return req.headers['x-veriq-alert-test-token'] !== undefined;
+}
+
+export function matchesConfiguredInternalAlertToken(
+  candidate: string,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const expectedToken = (env.VERIQ_ALERT_TEST_TOKEN ?? '').trim();
+  if (
+    !expectedToken ||
+    expectedToken.length < SMTP_DELIVERY_TEST_MIN_TOKEN_LENGTH ||
+    HEADER_CONTROL_RE.test(expectedToken)
+  ) {
+    return false;
+  }
+  const trimmedCandidate = candidate.trim();
+  if (!trimmedCandidate || HEADER_CONTROL_RE.test(trimmedCandidate)) {
+    return false;
+  }
+  return timingSafeTokenEqual(trimmedCandidate, expectedToken);
+}
+
+function hasExternalApiKeyCredentialOnRequest(req: express.Request): boolean {
+  if (req.headers['x-api-key'] !== undefined) {
+    return true;
+  }
+  const rawAuth = req.headers.authorization;
+  if (Array.isArray(rawAuth)) {
+    return true;
+  }
+  if (typeof rawAuth === 'string') {
+    const trimmed = rawAuth.trim();
+    if (/^ApiKey\s+/i.test(trimmed)) {
+      return true;
+    }
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(trimmed);
+    if (bearerMatch && /^veriq_(?:live|test)_/i.test(bearerMatch[1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractAlertTestTokenFromRequest(req: express.Request): string | null {
+  // Never accept external API credentials or duplicate headers on internal alert endpoint
+  if (hasExternalApiKeyCredentialOnRequest(req)) {
+    return null;
+  }
+  if (Array.isArray(req.headers.authorization) || Array.isArray(req.headers['x-veriq-alert-test-token'])) {
+    return null;
+  }
+
   const authHeader =
     typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
   const customHeader =
@@ -1092,6 +1144,36 @@ function extractAlertTestTokenFromRequest(req: express.Request): string | null {
   const token = bearerToken || customHeader;
   if (!token || HEADER_CONTROL_RE.test(token)) return null;
   return token;
+}
+
+export type InternalAlertTokenVerification =
+  | { ok: true }
+  | { ok: false; reason: 'external_key_rejected' | 'not_configured' | 'missing_or_invalid' };
+
+/**
+ * Reuses the internal SMTP alert token verifier with constant-time SHA-256 comparison.
+ * Explicitly rejects external API keys (`X-API-Key`, `ApiKey`, `Bearer veriq_...`).
+ */
+export function verifyInternalAlertToken(
+  req: express.Request,
+  env: NodeJS.ProcessEnv = process.env
+): InternalAlertTokenVerification {
+  if (hasExternalApiKeyCredentialOnRequest(req)) {
+    return { ok: false, reason: 'external_key_rejected' };
+  }
+  const expectedToken = (env.VERIQ_ALERT_TEST_TOKEN ?? '').trim();
+  if (
+    !expectedToken ||
+    expectedToken.length < SMTP_DELIVERY_TEST_MIN_TOKEN_LENGTH ||
+    HEADER_CONTROL_RE.test(expectedToken)
+  ) {
+    return { ok: false, reason: 'not_configured' };
+  }
+  const candidateToken = extractAlertTestTokenFromRequest(req);
+  if (!candidateToken || !timingSafeTokenEqual(candidateToken, expectedToken)) {
+    return { ok: false, reason: 'missing_or_invalid' };
+  }
+  return { ok: true };
 }
 
 function mapDeliveryResultToSafeTestResponse(
@@ -1135,18 +1217,8 @@ export function createSmtpDeliveryTestHandler(
       return;
     }
 
-    const expectedToken = (env.VERIQ_ALERT_TEST_TOKEN ?? '').trim();
-    if (
-      !expectedToken ||
-      expectedToken.length < SMTP_DELIVERY_TEST_MIN_TOKEN_LENGTH ||
-      HEADER_CONTROL_RE.test(expectedToken)
-    ) {
-      res.status(401).json({ ok: false, status: 'unauthorized' });
-      return;
-    }
-
-    const candidateToken = extractAlertTestTokenFromRequest(req);
-    if (!candidateToken || !timingSafeTokenEqual(candidateToken, expectedToken)) {
+    const verification = verifyInternalAlertToken(req, env);
+    if (!verification.ok) {
       res.status(401).json({ ok: false, status: 'unauthorized' });
       return;
     }

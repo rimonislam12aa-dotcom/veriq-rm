@@ -85,6 +85,8 @@ import {
   createPostgresTenantRateLimitBackend,
   createTenantEvidenceStore,
   createTenantRateLimiter,
+  createUnifiedAuthService,
+  getRequestContext,
   requestContextMiddleware,
   centralApiErrorHandler,
   apiTrafficLoggingMiddleware,
@@ -96,6 +98,7 @@ import {
   type ApiIdempotencyStore,
   type ApiKeyAuthService,
   type ApiOrchestrator,
+  type ApiScope,
   type ApiUsageMeter,
   type TenantEvidenceStore,
   type TenantRateLimiter,
@@ -583,6 +586,14 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       expectedEnvironment: options?.apiEnvironment ?? null,
     });
 
+  const unifiedAuth = createUnifiedAuthService({
+    apiAuthService,
+    getEnv,
+    ...(options?.apiEnvironment !== undefined
+      ? { overrideEnvironment: options.apiEnvironment }
+      : {}),
+  });
+
   const jobService =
     options?.jobService ??
     createBackgroundJobService(jobStore, {
@@ -707,6 +718,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     })
   );
   app.use('/api', apiTrafficLoggingMiddleware());
+  app.use('/api', unifiedAuth.rejectInternalAlertCredentials());
   app.use('/api', (req, res, next) => apiRateLimiter.middleware(req, res, next));
   app.use('/api/health', (req, res, next) => healthRateLimiter.middleware(req, res, next));
   app.use('/api/admin', express.json({ limit: '64kb' }));
@@ -1051,6 +1063,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       membershipService: organizationMembershipService,
       store: userIdentityStore,
       apiAuthService,
+      unifiedAuth,
       tenantRateLimiter,
       usageMeter,
       dashboardLimiter: dashboardRateLimiter,
@@ -1064,14 +1077,38 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     createOrchestratedApiRouter(apiOrchestrator, {
       version: 'v1',
       heavyLimiter: heavyEndpointLimiter,
+      unifiedAuth,
     })
   );
 
   // Live Evaluation Benchmark API (/api/v1/evaluation/*)
   app.use('/api/v1/evaluation', createEvaluationApiRouter());
 
+  const legacyAuthAndLimit = (scope: ApiScope, endpoint: string) => [
+    unifiedAuth.middleware({ policy: 'external_api_or_session', scope }),
+    (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      const ctx = getRequestContext(req);
+      if (ctx?.apiPrincipal) {
+        const startedMs = Date.now();
+        res.once('finish', () => {
+          usageMeter.record({
+            principal: ctx.apiPrincipal!,
+            endpoint,
+            method: req.method,
+            statusCode: res.statusCode,
+            units: 1,
+            durationMs: Math.max(0, Date.now() - startedMs),
+          });
+        });
+        tenantRateLimiter.middleware()(req, res, next);
+        return;
+      }
+      heavyEndpointLimiter.middleware(req, res, next);
+    },
+  ];
+
   // Intelligent Web Search mode (uses lighter search model + smart cache)
-  app.post('/api/search', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
+  app.post('/api/search', ...legacyAuthAndLimit('search:run', '/api/search'), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.uiLanguage) ?? 'bn';
     const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
     const startedMs = Date.now();
@@ -1166,7 +1203,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   });
 
   // 8-Step Evidence Investigation & Fact Verification Engine
-  app.post('/api/investigate', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
+  app.post('/api/investigate', ...legacyAuthAndLimit('investigate:run', '/api/investigate'), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.uiLanguage) ?? 'bn';
     const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
     const startedMs = Date.now();
@@ -1262,7 +1299,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   });
 
   // Translate existing report while preserving original source titles & URLs
-  app.post('/api/investigate/translate', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
+  app.post('/api/investigate/translate', ...legacyAuthAndLimit('translate:run', '/api/investigate/translate'), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.uiLanguage) ?? 'bn';
     const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
     try {
@@ -1294,7 +1331,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   });
 
   // Context-grounded AI Investigation Assistant
-  app.post('/api/assistant', (req, res, next) => heavyEndpointLimiter.middleware(req, res, next), async (req, res) => {
+  app.post('/api/assistant', ...legacyAuthAndLimit('assistant:run', '/api/assistant'), async (req, res) => {
     const uiLanguage = parseLanguage(req.body?.language) ?? 'bn';
     const correlationId = eventService.resolveOrCreateCorrelationId(req, res);
     try {

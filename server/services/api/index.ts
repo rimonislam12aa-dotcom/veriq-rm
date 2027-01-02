@@ -11,3 +11,4 @@ export * from './apiCredentialRoutes.js';
 export * from './developerApiRoutes.js';
 export * from './apiOrchestrator.js';
 export * from './apiTrafficLogger.js';
+export * from './unifiedAuth.js';

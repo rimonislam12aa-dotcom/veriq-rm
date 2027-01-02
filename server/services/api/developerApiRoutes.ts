@@ -20,6 +20,10 @@ import { sendError, sendSuccess } from './apiResponse.js';
 import { MAX_ROTATION_GRACE_SEC } from './apiTenantStore.js';
 import { getRequestContext } from './requestContext.js';
 import {
+  createUnifiedAuthService,
+  type UnifiedAuthService,
+} from './unifiedAuth.js';
+import {
   assertNoUntrustedOwnershipClaims,
   type OrganizationMembershipService,
   type RolePermissionEntry,
@@ -73,6 +77,7 @@ export interface CreateDeveloperApiRouterOptions {
   membershipService: OrganizationMembershipService;
   store: UserIdentityStore;
   apiAuthService?: ApiKeyAuthService | null;
+  unifiedAuth?: UnifiedAuthService;
   tenantRateLimiter?: TenantRateLimiter | null;
   usageMeter?: ApiUsageMeter | null;
   dashboardLimiter?: {
@@ -543,9 +548,13 @@ export function createDeveloperApiRouter(options: CreateDeveloperApiRouterOption
     setV1NoStoreHeaders(res);
     next();
   });
-  if (apiAuthService) {
-    devRouter.use(apiAuthService.createOptionalAuthMiddleware());
-  }
+  const unifiedAuth =
+    options.unifiedAuth ??
+    createUnifiedAuthService({
+      apiAuthService: apiAuthService ?? null,
+      getEnv,
+    });
+  devRouter.use(unifiedAuth.middleware({ policy: 'external_api_or_session' }));
   if (tenantRateLimiter) {
     devRouter.use(
       tenantRateLimiter.middleware(

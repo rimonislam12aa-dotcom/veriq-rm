@@ -124,6 +124,10 @@ import {
   type ApiVersion,
   type RequestContext,
 } from './requestContext.js';
+import {
+  createUnifiedAuthService,
+  type UnifiedAuthService,
+} from './unifiedAuth.js';
 
 export interface ShutdownStatus {
   state:
@@ -1963,6 +1967,7 @@ export function registerGracefulShutdown(
 export interface CreateOrchestratedApiRouterOptions {
   version?: ApiVersion;
   heavyLimiter?: ReturnType<typeof createRateLimiter>;
+  unifiedAuth?: UnifiedAuthService;
   getEnv?: () => NodeJS.ProcessEnv;
 }
 
@@ -1978,6 +1983,12 @@ export function createOrchestratedApiRouter(
   const getEnv = options?.getEnv ?? orchestrator.getEnvProvider();
   const heavyLimiter =
     options?.heavyLimiter ?? createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
+  const unifiedAuth =
+    options?.unifiedAuth ??
+    createUnifiedAuthService({
+      apiAuthService: orchestrator.apiAuthService,
+      getEnv,
+    });
 
   // 0. Shutdown gate MUST execute before session/auth/DB-backed middleware
   router.use(orchestrator.createShutdownGateMiddleware());
@@ -1991,10 +2002,9 @@ export function createOrchestratedApiRouter(
     })
   );
 
-  // 1b. Authenticate external API credentials when presented (fails closed; passes through when absent)
-  if (orchestrator.apiAuthService) {
-    router.use(orchestrator.apiAuthService.createOptionalAuthMiddleware());
-  }
+  // 1b. Unified authentication entry point (rejects internal alert tokens & conflicting headers;
+  //     strictly authenticates presented external API credentials without session fallback)
+  router.use(unifiedAuth.middleware({ policy: 'external_api_or_session' }));
 
   // 1c. Privacy-preserving usage metering for authenticated external API consumers
   if (orchestrator.usageMeter) {
