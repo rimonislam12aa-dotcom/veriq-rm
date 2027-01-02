@@ -1123,26 +1123,42 @@ export class EventService {
    */
   public resolveOrCreateCorrelationId(req: Request, res?: Response): string {
     const existingOnRes =
-      typeof res?.locals?.veriqCorrelationId === 'string'
+      (typeof res?.locals?.veriqRequestId === 'string'
+        ? sanitizeCorrelationId(res.locals.veriqRequestId)
+        : null) ??
+      (typeof res?.locals?.veriqCorrelationId === 'string'
         ? sanitizeCorrelationId(res.locals.veriqCorrelationId)
-        : null;
-    const rawHeader = req.headers?.[CORRELATION_HEADER];
+        : null);
+    const rawHeader =
+      req.headers?.['x-request-id'] ??
+      req.headers?.['x-correlation-id'] ??
+      req.headers?.[CORRELATION_HEADER];
     const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     const correlationId = existingOnRes ?? sanitizeCorrelationId(headerVal) ?? generateCorrelationId();
 
     if (res) {
       res.locals = res.locals || {};
       res.locals.veriqCorrelationId = correlationId;
-      res.setHeader('X-VERIQ-Correlation-Id', correlationId);
+      res.locals.veriqRequestId = correlationId;
+      if (!res.headersSent) {
+        res.setHeader('X-VERIQ-Correlation-Id', correlationId);
+        res.setHeader('X-Request-Id', correlationId);
+      }
     }
     return correlationId;
   }
 
   public getCorrelationIdFromRequest(req?: Request | null, res?: Response | null): string | null {
+    if (typeof res?.locals?.veriqRequestId === 'string') {
+      return sanitizeCorrelationId(res.locals.veriqRequestId);
+    }
     if (typeof res?.locals?.veriqCorrelationId === 'string') {
       return sanitizeCorrelationId(res.locals.veriqCorrelationId);
     }
-    const rawHeader = req?.headers?.[CORRELATION_HEADER];
+    const rawHeader =
+      req?.headers?.['x-request-id'] ??
+      req?.headers?.['x-correlation-id'] ??
+      req?.headers?.[CORRELATION_HEADER];
     const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     return sanitizeCorrelationId(headerVal);
   }

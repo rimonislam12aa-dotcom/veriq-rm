@@ -379,6 +379,40 @@ export function createUserAuthRouter(options: CreateUserAuthRouterOptions): Rout
   router.get('/session', authService.requireUserAuth, sendCurrentAuthSession);
   router.get('/me', authService.requireUserAuth, sendCurrentAuthSession);
 
+  router.get('/status', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await authService.validateRequestSession(req);
+      if (!result.valid || !result.user || !result.session) {
+        if (result.status === 'account_inactive') {
+          authService.clearSessionCookie(req, res);
+        }
+        sendSuccess(
+          res,
+          {
+            authenticated: false,
+            user: null,
+            session: null,
+          },
+          { req, statusCode: 200 }
+        );
+        return;
+      }
+
+      sendSuccess(
+        res,
+        {
+          authenticated: true,
+          user: toPublicUserSummary(result.user),
+          session: toPublicUserSessionSummary(result.session),
+        },
+        { req, statusCode: 200 }
+      );
+    } catch (err) {
+      sendError(res, err, { req });
+    }
+  });
+
   router.post(
     '/verify-email/request',
     authService.requireCsrf,

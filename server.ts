@@ -87,6 +87,10 @@ import {
   createTenantRateLimiter,
   requestContextMiddleware,
   centralApiErrorHandler,
+  apiTrafficLoggingMiddleware,
+  logApiRequestError,
+  NotFoundError,
+  sendError,
   type ApiCredentialStore,
   type ApiEnvironment,
   type ApiIdempotencyStore,
@@ -702,6 +706,7 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
       resolveSession: false,
     })
   );
+  app.use('/api', apiTrafficLoggingMiddleware());
   app.use('/api', (req, res, next) => apiRateLimiter.middleware(req, res, next));
   app.use('/api/health', (req, res, next) => healthRateLimiter.middleware(req, res, next));
   app.use('/api/admin', express.json({ limit: '64kb' }));
@@ -1338,11 +1343,14 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
   });
 
   // Guarantee unknown /api/* routes always return JSON instead of falling through to SPA HTML
-  app.use('/api', (_req, res) => {
-    res.status(404).json({
-      code: 'API_NOT_FOUND',
-      message: 'The requested API endpoint does not exist.',
-    });
+  app.use('/api', (req, res) => {
+    sendError(
+      res,
+      new NotFoundError('The requested API endpoint does not exist.', {
+        code: 'API_NOT_FOUND',
+      }),
+      { req }
+    );
   });
 
   // Guarantee body-parser or unexpected /api middleware errors always emit JSON (never secret leaks)
@@ -1390,6 +1398,22 @@ export async function createVeriqApp(options?: CreateVeriqAppOptions): Promise<{
     if (res.headersSent) {
       next(err);
       return;
+    }
+    res.locals = res.locals || {};
+    if (!res.locals._apiTrafficErrorLogged && (req.path?.startsWith('/api') || res.locals._apiTrafficStartHr)) {
+      res.locals._apiTrafficErrorLogged = true;
+      const reqId =
+        (typeof res.locals.veriqRequestId === 'string' && res.locals.veriqRequestId) ||
+        (typeof res.locals.veriqCorrelationId === 'string' && res.locals.veriqCorrelationId) ||
+        'unknown_corr';
+      logApiRequestError({
+        requestId: reqId,
+        route: req.originalUrl || req.path || '/',
+        errorCode: 'INTERNAL_SERVER_ERROR',
+        statusCode: 500,
+        message: 'An unexpected error occurred.',
+        stage: 'unhandled',
+      });
     }
     res.status(500).json({
       code: 'INTERNAL_SERVER_ERROR',

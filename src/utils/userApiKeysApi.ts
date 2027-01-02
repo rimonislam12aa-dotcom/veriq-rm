@@ -485,6 +485,21 @@ export async function getEndUserMe(): Promise<{
   return requestJson('/api/auth/me', { method: 'GET' });
 }
 
+export async function getEndUserAuthStatus(): Promise<
+  | {
+      authenticated: true;
+      user: PublicUserSummary;
+      session: PublicUserSessionSummary;
+    }
+  | {
+      authenticated: false;
+      user: null;
+      session: null;
+    }
+> {
+  return requestJson('/api/auth/status', { method: 'GET' });
+}
+
 export async function getMyAccount(): Promise<{
   user: PublicUserSummary;
   session: PublicUserSessionSummary;

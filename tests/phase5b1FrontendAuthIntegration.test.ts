@@ -11,6 +11,7 @@ import { AccountDashboardView } from '../src/components/AccountDashboardView.js'
 import { AuthView } from '../src/components/AuthView.js';
 import {
   UserApiKeysClientError,
+  getEndUserAuthStatus,
   getEndUserMe,
   getMyAccount,
   listMyOrganizations,
@@ -378,7 +379,13 @@ describe('Phase 5B.1: Frontend Auth & Organization-Aware Dashboard Integration',
     }) as typeof fetch;
 
     try {
-      // Unauthenticated dashboard call returns 401
+      // Unauthenticated auth status probe returns 200 authenticated:false without 401 noise
+      const signedOutStatus = await getEndUserAuthStatus();
+      assert.equal(signedOutStatus.authenticated, false);
+      assert.equal(signedOutStatus.user, null);
+      assert.equal(signedOutStatus.session, null);
+
+      // Unauthenticated dashboard call still returns 401
       await assert.rejects(
         () => getEndUserMe(),
         (err: unknown) => err instanceof UserApiKeysClientError && err.status === 401
@@ -393,7 +400,11 @@ describe('Phase 5B.1: Frontend Auth & Organization-Aware Dashboard Integration',
       assert.equal(reg.user.email, 'analyst@veriq.example');
       assert.ok(cookie.startsWith('veriq_user_sid='));
 
-      // Restore session on reload via /api/auth/me
+      // Restore session status on reload via /api/auth/status and /api/auth/me
+      const signedInStatus = await getEndUserAuthStatus();
+      assert.equal(signedInStatus.authenticated, true);
+      assert.equal(signedInStatus.user?.id, reg.user.id);
+
       const restored = await getEndUserMe();
       assert.equal(restored.authenticated, true);
       assert.equal(restored.user.id, reg.user.id);

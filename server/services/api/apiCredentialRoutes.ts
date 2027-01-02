@@ -430,7 +430,7 @@ export function createApiCredentialAdminRouter(
         targetType: 'api_credential',
         targetId: issued.credential.id,
         status: 'success',
-        detail: `Issued API credential prefix=${issued.credential.keyPrefix} env=${issued.credential.environment} org=${issued.credential.organizationId}.`,
+        detail: `Issued API credential env=${issued.credential.environment} org=${issued.credential.organizationId}.`,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Pragma', 'no-cache');

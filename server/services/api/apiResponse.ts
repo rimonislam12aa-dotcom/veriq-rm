@@ -12,6 +12,7 @@ import {
   getRequestContext,
   type RequestContext,
 } from './requestContext.js';
+import { logApiRequestError } from './apiTrafficLogger.js';
 
 export interface ApiResponseMeta {
   correlationId: string;
@@ -85,6 +86,7 @@ function applyStandardHeaders(
 ): void {
   if (!res.headersSent) {
     res.setHeader('X-VERIQ-Correlation-Id', correlationId);
+    res.setHeader('X-Request-Id', correlationId);
     res.setHeader(API_VERSION_HEADER, apiVersion === 'v1' ? '1.0' : 'legacy');
     res.setHeader(API_DURATION_HEADER, String(durationMs));
     if (extraHeaders) {
@@ -160,6 +162,20 @@ export function sendError(
   }
 
   applyStandardHeaders(res, correlationId, durationMs, apiVersion);
+
+  // Emit structured traffic error log exactly once per request
+  res.locals = res.locals || {};
+  if (!res.locals._apiTrafficErrorLogged) {
+    res.locals._apiTrafficErrorLogged = true;
+    const route = req?.originalUrl || req?.path || req?.url || '/';
+    logApiRequestError({
+      requestId: correlationId,
+      route,
+      errorCode: apiError.code,
+      statusCode: apiError.statusCode,
+      message: apiError.safeMessage,
+    });
+  }
 
   if (shouldEnvelope(res, options?.envelope, req)) {
     const body: ApiErrorEnvelope = {

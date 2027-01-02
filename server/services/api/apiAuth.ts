@@ -19,6 +19,11 @@ import {
 import { sendError } from './apiResponse.js';
 import { getRequestContext } from './requestContext.js';
 import type { ApiCredentialStore } from './apiTenantStore.js';
+import {
+  logApiAuthFailed,
+  logApiAuthSuccess,
+  resolveRequestId,
+} from './apiTrafficLogger.js';
 
 export type ApiEnvironment = 'live' | 'test';
 export type ApiCredentialStatus = 'active' | 'rotating' | 'revoked' | 'expired';
@@ -680,7 +685,14 @@ export class ApiKeyAuthService {
       }
 
       const ctx = getRequestContext(req);
+      const reqId = ctx?.correlationId ?? resolveRequestId(req, res);
+
       if (extracted.kind === 'invalid') {
+        logApiAuthFailed({
+          requestId: reqId,
+          reason: extracted.reason,
+          organizationId: null,
+        });
         await this.emitAuthAudit({
           eventType: 'api_auth_malformed',
           status: 'blocked',
@@ -716,8 +728,27 @@ export class ApiKeyAuthService {
         res.locals = res.locals || {};
         res.locals.veriqApiPrincipal = result.principal;
         res.setHeader('X-VERIQ-API-Environment', result.principal.environment);
+
+        logApiAuthSuccess({
+          requestId: reqId,
+          organizationId: result.principal.organizationId,
+          environment: result.principal.environment,
+          consumerId: result.principal.consumerId,
+          scopes: result.principal.scopes,
+        });
+
         next();
       } catch (err) {
+        const errReason =
+          err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : 'INVALID_API_KEY';
+        logApiAuthFailed({
+          requestId: reqId,
+          reason: errReason,
+          organizationId: null,
+        });
+
         if (err instanceof AuthenticationError || err instanceof ForbiddenError || err instanceof RateLimitError || err instanceof ServiceUnavailableError) {
           sendError(res, err, { ctx });
           return;
@@ -747,6 +778,12 @@ export class ApiKeyAuthService {
       const ctx = getRequestContext(req);
       if (ctx?.actorKind === 'api_consumer' || ctx?.apiPrincipal) {
         if (!ctx?.apiPrincipal || !hasApiScope(ctx.apiPrincipal, scope)) {
+          const reqId = ctx?.correlationId ?? resolveRequestId(req, res);
+          logApiAuthFailed({
+            requestId: reqId,
+            reason: 'INSUFFICIENT_API_SCOPE',
+            organizationId: null,
+          });
           sendError(
             res,
             new ForbiddenError(
@@ -776,6 +813,12 @@ export class ApiKeyAuthService {
       await optionalMw(req, res, () => {
         const ctx = getRequestContext(req);
         if (!ctx?.apiPrincipal) {
+          const reqId = ctx?.correlationId ?? resolveRequestId(req, res);
+          logApiAuthFailed({
+            requestId: reqId,
+            reason: 'API_KEY_REQUIRED',
+            organizationId: null,
+          });
           sendError(
             res,
             new AuthenticationError('A valid API credential is required.', {
@@ -786,6 +829,12 @@ export class ApiKeyAuthService {
           return;
         }
         if (options?.scope && !hasApiScope(ctx.apiPrincipal, options.scope)) {
+          const reqId = ctx?.correlationId ?? resolveRequestId(req, res);
+          logApiAuthFailed({
+            requestId: reqId,
+            reason: 'INSUFFICIENT_API_SCOPE',
+            organizationId: null,
+          });
           sendError(
             res,
             new ForbiddenError(

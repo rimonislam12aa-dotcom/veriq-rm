@@ -15,7 +15,7 @@ import { SourcesBottomSheet } from './components/SourcesBottomSheet';
 import { TRANSLATIONS } from './i18n/translations';
 import { apiUrl, parseJsonResponse } from './utils/api';
 import {
-  getEndUserMe,
+  getEndUserAuthStatus,
   type PublicUserSessionSummary,
   type PublicUserSummary,
 } from './utils/userApiKeysApi';
@@ -528,7 +528,7 @@ export default function App() {
   // Restore registered end-user session via HttpOnly cookie independently of anonymous history.
   useEffect(() => {
     let cancelled = false;
-    getEndUserMe()
+    getEndUserAuthStatus()
       .then((res) => {
         if (cancelled) return;
         if (res.authenticated && res.user) {

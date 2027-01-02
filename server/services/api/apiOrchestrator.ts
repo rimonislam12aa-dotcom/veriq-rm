@@ -2232,11 +2232,14 @@ export function createOrchestratedApiRouter(
   );
 
   // 8. 404 handler for unmatched routes inside this router
-  router.use((_req: Request, res: Response) => {
-    res.status(404).json({
-      code: 'API_NOT_FOUND',
-      message: 'The requested API endpoint does not exist.',
-    });
+  router.use((req: Request, res: Response) => {
+    sendError(
+      res,
+      new NotFoundError('The requested API endpoint does not exist.', {
+        code: 'API_NOT_FOUND',
+      }),
+      { req }
+    );
   });
 
   // 9. Centralized Error Handling

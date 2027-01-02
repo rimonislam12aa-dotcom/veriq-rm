@@ -78,21 +78,35 @@ export function resolveApiVersion(req: Request): ApiVersion {
  */
 export function buildSafeCorrelationId(req: Request, res?: Response): string {
   const existingOnLocals =
-    typeof res?.locals?.veriqCorrelationId === 'string'
+    (typeof res?.locals?.veriqRequestId === 'string'
+      ? sanitizeCorrelationId(res.locals.veriqRequestId)
+      : null) ??
+    (typeof res?.locals?.veriqCorrelationId === 'string'
       ? sanitizeCorrelationId(res.locals.veriqCorrelationId)
-      : null;
+      : null);
   if (existingOnLocals) {
+    if (res && !res.headersSent) {
+      res.setHeader('X-VERIQ-Correlation-Id', existingOnLocals);
+      res.setHeader('X-Request-Id', existingOnLocals);
+    }
     return existingOnLocals;
   }
 
-  const rawHeader = req.headers?.[CORRELATION_HEADER];
+  const rawHeader =
+    req.headers?.['x-request-id'] ??
+    req.headers?.['x-correlation-id'] ??
+    req.headers?.[CORRELATION_HEADER];
   const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
   const correlationId = sanitizeCorrelationId(headerVal) ?? generateCorrelationId();
 
   if (res) {
     res.locals = res.locals || {};
     res.locals.veriqCorrelationId = correlationId;
-    res.setHeader('X-VERIQ-Correlation-Id', correlationId);
+    res.locals.veriqRequestId = correlationId;
+    if (!res.headersSent) {
+      res.setHeader('X-VERIQ-Correlation-Id', correlationId);
+      res.setHeader('X-Request-Id', correlationId);
+    }
   }
   return correlationId;
 }
